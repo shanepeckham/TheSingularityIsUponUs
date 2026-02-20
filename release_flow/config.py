@@ -252,15 +252,12 @@ class ReleaseFlowConfig:
         if hasattr(self.operator, 'timeout') and self.operator.timeout <= 0:
             raise ValueError("Operator timeout must be positive")
         
-        # Warn (but allow) when operator and agent share the same model
+        # Keep the Operator independent from the agent it evaluates.
         if self.operator.enabled and self.copilot.model and self.operator.model:
             if self.copilot.model == self.operator.model:
-                import warnings
-                warnings.warn(
-                    f"Operator and agent both use '{self.copilot.model}'. "
-                    f"For independent evaluation consider using a different "
-                    f"--operator-model.",
-                    stacklevel=2,
+                raise ValueError(
+                    f"Operator model must differ from agent model "
+                    f"('{self.copilot.model}')"
                 )
 
 

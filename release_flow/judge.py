@@ -201,16 +201,17 @@ Return your evaluation as structured text.
         self.local_path = Path(config.local_path).resolve()
         self.copilot_client = None
 
-        # Warn (but allow) when operator and agent share the same model
+        # Keep the Operator independent from the agent it evaluates.
         agent_model = config.copilot.model
         operator_model = self.operator_config.model
-        if agent_model and operator_model and agent_model == operator_model:
-            import warnings
-            warnings.warn(
-                f"Operator and agent both use '{agent_model}'. "
-                f"For independent evaluation consider using a different "
-                f"--operator-model.",
-                stacklevel=2,
+        if (
+            self.operator_config.enabled
+            and agent_model
+            and operator_model
+            and agent_model == operator_model
+        ):
+            raise OperatorError(
+                f"Operator model must differ from agent model ('{agent_model}')"
             )
 
         # Load prompt templates from files when configured
