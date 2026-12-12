@@ -39,6 +39,39 @@ See [SECURITY.md](SECURITY.md) for detailed security documentation.
 
 ---
 
+## Disciplined AI Harness adoption
+
+The [agentic SDLC assessment](specs/agentic-sdlc/research.md) records the current
+gaps and a prioritized roadmap. [Inputs](specs/agentic-sdlc/inputs.md),
+[BRD](specs/agentic-sdlc/brd.md), [PRD](specs/agentic-sdlc/prd.md), and
+[plan](specs/agentic-sdlc/plan.md) track the initiative;
+[state](specs/agentic-sdlc/state.json) records decisions and the next step.
+The plan awaits human review before implementation starts.
+
+This workspace is initialized with [dah.json](dah.json). Harness initialization
+does **not** load the plugin into release-flow's Copilot SDK sessions, enforce
+runtime budgets, or change the current merge behavior. Do not enable unattended
+merging on the strength of this setup.
+
+Install the supplied plugin through VS Code's **Chat: Install Plugin from
+Source**, using:
+
+```text
+<path-to>/Disciplined-AI-Harness/plugins/disciplined-ai-harness
+```
+
+Start a new session and verify that DAH PRD Builder, DAH RPI, hooks, and the
+`dah` MCP server are enabled. Use `dah_run` with the absolute project workspace
+and arguments `["status"]` to resume, then continue the RPI loop in manual mode.
+Only a human may approve requirements.
+
+The planned runtime counts premium requests and execution limits per run, plus
+separate issue/PR quotas; autonomous mode never merges. The plugin's instruction-token budget is not a
+runtime spending cap. A validated SDK/plugin bridge and persistent admission
+ledger remain proposed work, not available CLI features.
+
+---
+
 ## Quick Start
 
 ### 1. Install

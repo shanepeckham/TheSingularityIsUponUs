@@ -1,0 +1,24 @@
+{
+  "slug": "agentic-sdlc",
+  "title": "Agentic SDLC",
+  "phase": "plan",
+  "mode": "manual",
+  "owner": "",
+  "created": "2026-12-12",
+  "updated": "2026-12-12",
+  "guidance": "lean",
+  "next": "Human reviews plan.md and protected-path tasks; say 'next' to implement T-001 (baseline restoration).",
+  "decisions": [
+    "DEC-001: Both spend/usage and execution budgets.",
+    "DEC-002: Premium requests per run; defaults 100 requests, 60 calls, 120 min, 5 iterations, 5 issues, 3 PRs.",
+    "DEC-003: Python controller + Copilot SDK sessions loading the Harness plugin.",
+    "DEC-004: Autonomous mode opens issues/PRs, never merges; protected paths need a human.",
+    "DEC-005: Rollout 2027-03-31; 0 overruns over >=10 runs, 0 failed-CI releases, >=3 Refs PRs."
+  ],
+  "blockers": [],
+  "follow_ups": [
+    "F-004: Workspace isolation replacing hard reset (deferred quick lane).",
+    "F-009: Validate SDK child-session plugin loading in T-010 spike."
+  ],
+  "dt": null
+}
