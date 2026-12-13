@@ -11,3 +11,4 @@
 
 ## 2026-12-13 T-002
 - Change: Added `BudgetConfig`, public package export, six non-negative CLI settings, README usage, and tests for defaults, overrides, zero values, negative inputs, and CLI wiring. The CLI and README clarify that enforcement is not implemented yet. Checks: `uv run --locked --extra dev pytest tests/test_config.py -q` (41 passed); `uv run --locked --extra dev pytest -q` (110 passed); `uv run --locked ruff check --isolated --ignore F541 release_flow/config.py release_flow/cli.py release_flow/__init__.py tests/test_config.py`; `dah check`; `dah trace agentic-sdlc`; `git diff --check`. Ruff's project-config invocation could not parse the existing `ruff.toml`; isolated Ruff reported only two pre-existing F541 findings in unchanged CLI code, which were excluded for the targeted lint run.
+- Traceability: Commit `07a5587` implements T-002; a follow-up records its parser-compatible task reference.
