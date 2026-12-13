@@ -29,6 +29,7 @@ __author__ = "Release Flow Contributors"
 
 from .config import (
     ReleaseFlowConfig,
+    BudgetConfig,
     GitConfig,
     CopilotConfig,
     PRConfig,
@@ -65,6 +66,7 @@ __all__ = [
     "__version__",
     # Config classes
     "ReleaseFlowConfig",
+    "BudgetConfig",
     "GitConfig",
     "CopilotConfig",
     "PRConfig",

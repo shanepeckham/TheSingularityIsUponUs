@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 from release_flow.config import (
+    BudgetConfig,
     GitConfig,
     CopilotConfig,
     PRConfig,
@@ -15,6 +16,7 @@ from release_flow.config import (
     ReleaseFlowConfig,
     DEFAULT_PROMPTS,
 )
+from release_flow.cli import create_parser, main
 
 
 class TestGitConfig:
@@ -118,6 +120,126 @@ class TestContinuousConfig:
         assert config.max_iterations == 5
         assert config.delay_between_runs == 1800
         assert config.stop_on_failure is True
+
+
+class TestBudgetConfig:
+    """Tests for per-run budget and publication limits."""
+
+    def test_default_limits(self):
+        config = BudgetConfig()
+
+        assert (
+            config.max_premium_requests,
+            config.max_agent_calls,
+            config.max_runtime_minutes,
+            config.max_iterations,
+            config.max_issues,
+            config.max_pull_requests,
+        ) == (100, 60, 120, 5, 5, 3)
+
+    def test_custom_nonnegative_limits(self):
+        config = BudgetConfig(
+            max_premium_requests=50,
+            max_agent_calls=30,
+            max_runtime_minutes=90,
+            max_iterations=4,
+            max_issues=2,
+            max_pull_requests=1,
+        )
+
+        assert config.max_premium_requests == 50
+        assert config.max_agent_calls == 30
+        assert config.max_runtime_minutes == 90
+        assert config.max_iterations == 4
+        assert config.max_issues == 2
+        assert config.max_pull_requests == 1
+
+    @pytest.mark.parametrize(
+        "limit",
+        [
+            "max_premium_requests",
+            "max_agent_calls",
+            "max_runtime_minutes",
+            "max_iterations",
+            "max_issues",
+            "max_pull_requests",
+        ],
+    )
+    def test_negative_limits_are_rejected(self, limit):
+        with pytest.raises(ValueError, match="non-negative integer"):
+            BudgetConfig(**{limit: -1})
+
+    def test_cli_budget_defaults(self):
+        args = create_parser().parse_args([])
+
+        assert (
+            args.max_premium_requests,
+            args.max_agent_calls,
+            args.max_runtime_minutes,
+            args.budget_iterations,
+            args.max_issues,
+            args.max_pull_requests,
+        ) == (100, 60, 120, 5, 5, 3)
+
+    def test_cli_rejects_negative_limit(self, capsys):
+        with pytest.raises(SystemExit):
+            create_parser().parse_args(["--max-issues", "-1"])
+
+        assert "must be a non-negative integer" in capsys.readouterr().err
+
+    def test_cli_passes_budget_limits_to_flow(self, monkeypatch, tmp_path):
+        captured = {}
+
+        class FakeReleaseFlow:
+            def __init__(self, config):
+                captured["config"] = config
+
+            async def run_single_iteration(self, prompt, auto_merge=False):
+                return {"success": True, "pr_number": None}
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("GITHUB_REPO_OWNER", "owner")
+        monkeypatch.setenv("GITHUB_REPO_NAME", "repo")
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "release-flow",
+                "--prompt",
+                "test",
+                "--max-premium-requests",
+                "50",
+                "--max-agent-calls",
+                "30",
+                "--max-runtime-minutes",
+                "90",
+                "--budget-iterations",
+                "4",
+                "--max-issues",
+                "2",
+                "--max-pull-requests",
+                "1",
+            ],
+        )
+        monkeypatch.setattr("release_flow.core.ReleaseFlow", FakeReleaseFlow)
+
+        main()
+
+        budget = captured["config"].budget
+        assert (
+            budget.max_premium_requests,
+            budget.max_agent_calls,
+            budget.max_runtime_minutes,
+            budget.max_iterations,
+            budget.max_issues,
+            budget.max_pull_requests,
+        ) == (50, 30, 90, 4, 2, 1)
+
+    def test_zero_publication_limits_are_allowed(self):
+        config = BudgetConfig(max_issues=0, max_pull_requests=0)
+
+        assert config.max_issues == 0
+        assert config.max_pull_requests == 0
 
 
 class TestReleaseFlowConfig:

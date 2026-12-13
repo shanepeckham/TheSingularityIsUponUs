@@ -155,6 +155,48 @@ Environment Variables:
         action="store_true",
         help="Stop continuous mode if an iteration fails",
     )
+
+    budget_group = parser.add_argument_group(
+        "Per-run budget and quota configuration",
+        "Values populate configuration only; runtime enforcement is not "
+        "implemented yet. Set zero to disallow work once enforcement is available.",
+    )
+    budget_group.add_argument(
+        "--max-premium-requests",
+        type=_non_negative_int,
+        default=100,
+        help="Maximum Copilot premium requests per run (default: 100)",
+    )
+    budget_group.add_argument(
+        "--max-agent-calls",
+        type=_non_negative_int,
+        default=60,
+        help="Maximum agent calls per run (default: 60)",
+    )
+    budget_group.add_argument(
+        "--max-runtime-minutes",
+        type=_non_negative_int,
+        default=120,
+        help="Maximum run time in minutes (default: 120)",
+    )
+    budget_group.add_argument(
+        "--budget-iterations",
+        type=_non_negative_int,
+        default=5,
+        help="Maximum budgeted iterations per run (default: 5)",
+    )
+    budget_group.add_argument(
+        "--max-issues",
+        type=_non_negative_int,
+        default=5,
+        help="Maximum issues raised per run (default: 5)",
+    )
+    budget_group.add_argument(
+        "--max-pull-requests",
+        type=_non_negative_int,
+        default=3,
+        help="Maximum pull requests raised per run (default: 3)",
+    )
     
     # --- Operator (LLM-as-judge / product owner) options ---
     operator_group = parser.add_argument_group(
@@ -224,6 +266,19 @@ Environment Variables:
     return parser
 
 
+def _non_negative_int(value: str) -> int:
+    """Parse a non-negative integer for CLI limits."""
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a non-negative integer") from exc
+
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("must be a non-negative integer")
+
+    return parsed
+
+
 def load_prompts_from_file(filepath: str) -> list[str]:
     """
     Load prompts from a text file (one per line).
@@ -282,6 +337,7 @@ def main():
     
     # Import here to avoid circular imports
     from .config import (
+        BudgetConfig,
         ReleaseFlowConfig,
         GitConfig,
         CopilotConfig,
@@ -377,6 +433,14 @@ def main():
             max_iterations=args.iterations,
             delay_between_runs=args.delay,
             stop_on_failure=args.stop_on_failure,
+        ),
+        budget=BudgetConfig(
+            max_premium_requests=args.max_premium_requests,
+            max_agent_calls=args.max_agent_calls,
+            max_runtime_minutes=args.max_runtime_minutes,
+            max_iterations=args.budget_iterations,
+            max_issues=args.max_issues,
+            max_pull_requests=args.max_pull_requests,
         ),
         operator=OperatorConfig(
             enabled=operator_enabled,

@@ -46,12 +46,14 @@ gaps and a prioritized roadmap. [Inputs](specs/agentic-sdlc/inputs.md),
 [BRD](specs/agentic-sdlc/brd.md), [PRD](specs/agentic-sdlc/prd.md), and
 [plan](specs/agentic-sdlc/plan.md) track the initiative;
 [state](specs/agentic-sdlc/state.json) records decisions and the next step.
-The plan awaits human review before implementation starts.
+Implementation has started in manual mode. T-001 restored the locked test
+baseline; T-002 adds budget and quota configuration.
 
 This workspace is initialized with [dah.json](dah.json). Harness initialization
-does **not** load the plugin into release-flow's Copilot SDK sessions, enforce
-runtime budgets, or change the current merge behavior. Do not enable unattended
-merging on the strength of this setup.
+does **not** load the plugin into release-flow's Copilot SDK sessions or change
+the current merge behavior. The new budget and quota flags populate
+configuration only; runtime admission enforcement is not implemented yet.
+Do not treat these flags as enforced limits or enable unattended merging.
 
 Install the supplied plugin through VS Code's **Chat: Install Plugin from
 Source**, using:
@@ -124,9 +126,18 @@ uv run python -m release_flow --prompt "Add error handling" --auto-merge
 # Limit to 5 iterations
 uv run python -m release_flow --continuous -i 5 --auto-merge
 
+# Configure per-run limits
+uv run python -m release_flow --prompt "Add tests" \
+  --max-premium-requests 100 --max-agent-calls 60 \
+  --max-runtime-minutes 120 --budget-iterations 5 \
+  --max-issues 5 --max-pull-requests 3
+
 # Use a specific model
 uv run python -m release_flow --continuous --model gpt-4o --auto-merge
 ```
+
+Budget and quota flags currently populate configuration only. Runtime admission
+enforcement is planned separately.
 
 That's it — the agent will analyse your code, create branches, open PRs, wait for CI, and merge.
 
@@ -377,6 +388,7 @@ results = asyncio.run(flow.run_continuous(auto_merge=True))
 from pathlib import Path
 from release_flow import (
     ReleaseFlowConfig,
+    BudgetConfig,
     GitConfig,
     CopilotConfig,
     PRConfig,
@@ -429,6 +441,15 @@ config = ReleaseFlowConfig(
         delay_between_runs=3600,      # 1 hour
         stop_on_failure=False,
     ),
+
+    budget=BudgetConfig(
+        max_premium_requests=100,
+        max_agent_calls=60,
+        max_runtime_minutes=120,
+        max_iterations=5,
+        max_issues=5,
+        max_pull_requests=3,
+    ),
     
     # Operator — optional, disabled by default
     operator=OperatorConfig(
@@ -477,6 +498,9 @@ config = ReleaseFlowConfig(
 ```
 usage: release_flow [-h] [--prompt PROMPT | --continuous | --assess]
                     [--auto-merge] [--iterations N] [--delay SECONDS]
+                    [--max-premium-requests N] [--max-agent-calls N]
+                    [--max-runtime-minutes N] [--budget-iterations N]
+                    [--max-issues N] [--max-pull-requests N]
                     [--path PATH] [--prompts-file FILE] [--main-branch BRANCH]
                     [--no-wait-ci] [--merge-method METHOD] [--timeout SECONDS]
                     [--model MODEL] [--stop-on-failure]
@@ -498,6 +522,15 @@ Agent Options:
   --timeout            Copilot timeout in seconds (default: 300)
   --model              Copilot model (e.g., 'gpt-4o', 'claude-3.5-sonnet')
   --stop-on-failure    Stop if an iteration fails
+
+Per-run Budget and Quota Options:
+  --max-premium-requests  Maximum premium requests (default: 100)
+  --max-agent-calls       Maximum agent calls (default: 60)
+  --max-runtime-minutes   Maximum run time in minutes (default: 120)
+  --budget-iterations     Maximum budgeted iterations (default: 5)
+  --max-issues            Maximum issues raised (default: 5)
+  --max-pull-requests     Maximum pull requests raised (default: 3)
+  Set any limit to 0 to disallow the corresponding work.
 
 Operator Options (all optional):
   --assess             Run Operator assessment only (no agent work)

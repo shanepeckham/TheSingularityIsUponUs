@@ -85,6 +85,31 @@ class ContinuousConfig:
 
 
 @dataclass
+class BudgetConfig:
+    """Configurable spend, execution, and publication limits for one run."""
+
+    max_premium_requests: int = 100
+    max_agent_calls: int = 60
+    max_runtime_minutes: int = 120
+    max_iterations: int = 5
+    max_issues: int = 5
+    max_pull_requests: int = 3
+
+    def __post_init__(self) -> None:
+        for name in (
+            "max_premium_requests",
+            "max_agent_calls",
+            "max_runtime_minutes",
+            "max_iterations",
+            "max_issues",
+            "max_pull_requests",
+        ):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"{name} must be a non-negative integer")
+
+
+@dataclass
 class OperatorConfig:
     """Configuration for the Operator (LLM-as-judge / product owner).
 
@@ -203,6 +228,9 @@ class ReleaseFlowConfig:
     continuous: ContinuousConfig = field(default_factory=ContinuousConfig)
     """Continuous mode configuration."""
     
+    budget: BudgetConfig = field(default_factory=BudgetConfig)
+    """Per-run spend, execution, and publication limits."""
+
     operator: OperatorConfig = field(default_factory=OperatorConfig)
     """Operator (LLM-as-judge / product owner) configuration."""
     
