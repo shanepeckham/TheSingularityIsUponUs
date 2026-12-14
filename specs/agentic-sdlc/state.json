@@ -7,7 +7,7 @@
   "created": "2026-12-12",
   "updated": "2026-12-14",
   "guidance": "full",
-  "next": "T-005 complete. Say 'next' to implement T-006 (CI and merge gates).",
+  "next": "T-006 complete. Say 'next' to implement T-007 (pre-publication Operator review).",
   "decisions": [
     "DEC-001: Both spend/usage and execution budgets.",
     "DEC-002: Premium requests per run; defaults 100 requests, 60 calls, 120 min, 5 iterations, 5 issues, 3 PRs.",

@@ -48,12 +48,16 @@ gaps and a prioritized roadmap. [Inputs](specs/agentic-sdlc/inputs.md),
 [state](specs/agentic-sdlc/state.json) records decisions and the next step.
 Implementation has started in manual mode. T-001 restored the locked test
 baseline, T-002 adds budget and quota configuration, T-004 adds fail-closed
-agent-call admission, and T-005 enforces issue and pull-request quotas.
+agent-call admission, T-005 enforces issue and pull-request quotas, and T-006
+adds fail-closed CI and merge gates.
 
 This workspace is initialized with [dah.json](dah.json). Harness initialization
-does **not** load the plugin into release-flow's Copilot SDK sessions or change
-the current merge behavior. Premium-request, agent-call, runtime, iteration,
-issue, and pull-request limits are recorded in the `.release-flow/` ledger.
+does **not** load the plugin into release-flow's Copilot SDK sessions; that
+bridge remains planned. T-006 makes CI fail closed: absent, failed, or unknown
+checks fail the iteration, and merges require passing checks for the same PR
+head SHA plus GitHub's explicit merged confirmation. Premium-request, agent-call,
+runtime, iteration, issue, and pull-request limits are recorded in the
+`.release-flow/` ledger.
 Publication quota is reserved before each GitHub request; unresolved requests
 remain reserved after restart, and exhausted-quota refusals are recorded.
 Approval gates and the Harness bridge remain planned work. Do not enable
@@ -151,6 +155,9 @@ uv run python -m release_flow --continuous --model gpt-4o --auto-merge
 Budget flags enforce admission for agent calls and bound issue and pull-request
 creation. The ledger records quota reservations, created identifiers, and
 refusals.
+
+Missing, failed, pending, or unknown CI never passes the gate. `--no-wait-ci`
+skips polling only; it does not bypass the requirement for successful checks.
 
 That's it — the agent will analyse your code, create branches, open PRs, wait for CI, and merge.
 

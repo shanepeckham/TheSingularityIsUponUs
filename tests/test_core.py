@@ -248,6 +248,29 @@ def create_publication_flow(
     return flow
 
 
+def configure_ci_results(
+    flow,
+    *,
+    head_sha,
+    check_runs=(),
+    total_statuses=0,
+    status_state=None,
+):
+    pull_request = SimpleNamespace(
+        head=SimpleNamespace(sha=head_sha, ref="feature/test"),
+        merge=Mock(),
+    )
+    commit = Mock()
+    commit.get_check_runs.return_value = list(check_runs)
+    commit.get_combined_status.return_value = SimpleNamespace(
+        total_count=total_statuses,
+        state=status_state,
+    )
+    flow.gh_repo.get_pull.return_value = pull_request
+    flow.gh_repo.get_commit.return_value = commit
+    return pull_request, commit
+
+
 class TestPublicationQuotas:
     def test_given_issue_quota_is_zero_when_creation_requested_then_refuses_and_records(
         self, tmp_path
@@ -327,6 +350,215 @@ class TestPublicationQuotas:
         snapshot = RunLedger("quota-test", directory=tmp_path).restore()
         assert snapshot.pull_request_count == 1
         assert snapshot.pull_request_ids == ("17",)
+
+
+class TestCIGates:
+    def test_given_successful_check_runs_when_waiting_then_passes_current_head(
+        self, tmp_path
+    ):
+        flow = create_publication_flow(tmp_path)
+        configure_ci_results(
+            flow,
+            head_sha="head-1",
+            check_runs=[SimpleNamespace(status="completed", conclusion="success")],
+        )
+
+        assert flow.wait_for_checks(17) is True
+        flow.gh_repo.get_commit.assert_called_once_with("head-1")
+
+    def test_given_no_ci_when_waiting_then_fails_closed(self, tmp_path):
+        flow = create_publication_flow(tmp_path)
+        configure_ci_results(flow, head_sha="head-1")
+
+        assert flow.wait_for_checks(17) is False
+
+    def test_given_unknown_check_conclusion_when_waiting_then_fails_closed(self, tmp_path):
+        flow = create_publication_flow(tmp_path)
+        configure_ci_results(
+            flow,
+            head_sha="head-1",
+            check_runs=[SimpleNamespace(status="completed", conclusion="skipped")],
+        )
+
+        assert flow.wait_for_checks(17) is False
+
+    def test_given_failed_commit_status_when_waiting_then_fails_even_if_checks_pass(
+        self, tmp_path
+    ):
+        flow = create_publication_flow(tmp_path)
+        configure_ci_results(
+            flow,
+            head_sha="head-1",
+            check_runs=[SimpleNamespace(status="completed", conclusion="success")],
+            total_statuses=1,
+            status_state="failure",
+        )
+
+        assert flow.wait_for_checks(17) is False
+
+    def test_given_successful_commit_status_without_check_runs_when_waiting_then_passes(
+        self, tmp_path
+    ):
+        flow = create_publication_flow(tmp_path)
+        configure_ci_results(
+            flow,
+            head_sha="head-1",
+            total_statuses=1,
+            status_state="success",
+        )
+
+        assert flow.wait_for_checks(17) is True
+
+    def test_given_pending_checks_when_wait_disabled_then_fails_immediately(self, tmp_path):
+        flow = create_publication_flow(tmp_path)
+        flow.config.pr.wait_for_ci = False
+        configure_ci_results(
+            flow,
+            head_sha="head-1",
+            check_runs=[SimpleNamespace(status="in_progress", conclusion=None)],
+        )
+
+        assert flow.wait_for_checks(17) is False
+
+    def test_given_pending_checks_when_timeout_expires_then_fails(self, tmp_path, monkeypatch):
+        flow = create_publication_flow(tmp_path)
+        flow.config.pr.ci_timeout = 1
+        configure_ci_results(
+            flow,
+            head_sha="head-1",
+            check_runs=[SimpleNamespace(status="in_progress", conclusion=None)],
+        )
+        elapsed = [0.0]
+        monkeypatch.setattr("release_flow.core.time.monotonic", lambda: elapsed[0])
+        monkeypatch.setattr(
+            "release_flow.core.time.sleep",
+            lambda seconds: elapsed.__setitem__(0, elapsed[0] + seconds),
+        )
+
+        assert flow.wait_for_checks(17) is False
+
+    def test_given_head_changes_after_checks_when_waiting_then_checks_new_head(
+        self, tmp_path
+    ):
+        flow = create_publication_flow(tmp_path)
+        first_pr = SimpleNamespace(head=SimpleNamespace(sha="head-1"))
+        second_pr = SimpleNamespace(head=SimpleNamespace(sha="head-2"))
+        first_commit = Mock()
+        first_commit.get_check_runs.return_value = [
+            SimpleNamespace(status="completed", conclusion="success")
+        ]
+        first_commit.get_combined_status.return_value = SimpleNamespace(
+            total_count=0,
+            state=None,
+        )
+        second_commit = Mock()
+        second_commit.get_check_runs.return_value = [
+            SimpleNamespace(status="completed", conclusion="success")
+        ]
+        second_commit.get_combined_status.return_value = SimpleNamespace(
+            total_count=0,
+            state=None,
+        )
+        flow.gh_repo.get_pull.side_effect = [
+            first_pr,
+            second_pr,
+            second_pr,
+            second_pr,
+        ]
+        flow.gh_repo.get_commit.side_effect = [first_commit, second_commit]
+
+        assert flow.wait_for_checks(17) is True
+        assert [call.args[0] for call in flow.gh_repo.get_commit.call_args_list] == [
+            "head-1",
+            "head-2",
+        ]
+
+    def test_given_passing_ci_when_merge_response_confirms_merged_then_returns_true(
+        self, tmp_path
+    ):
+        flow = create_publication_flow(tmp_path)
+        flow.config.pr.delete_branch_after_merge = False
+        pull_request, _ = configure_ci_results(
+            flow,
+            head_sha="head-1",
+            check_runs=[SimpleNamespace(status="completed", conclusion="success")],
+        )
+        pull_request.merge.return_value = SimpleNamespace(merged=True)
+
+        assert flow.merge_pull_request(17, auto_merge=True) is True
+
+        pull_request.merge.assert_called_once()
+        assert pull_request.merge.call_args.kwargs["sha"] == "head-1"
+
+    def test_given_merge_response_does_not_confirm_merged_when_merge_requested_then_fails(
+        self, tmp_path
+    ):
+        flow = create_publication_flow(tmp_path)
+        pull_request, _ = configure_ci_results(
+            flow,
+            head_sha="head-1",
+            check_runs=[SimpleNamespace(status="completed", conclusion="success")],
+        )
+        pull_request.merge.return_value = SimpleNamespace(merged=False)
+
+        assert flow.merge_pull_request(17, auto_merge=True) is False
+        flow.gh_repo.get_git_ref.assert_not_called()
+
+    def test_given_ci_fails_when_merge_requested_then_does_not_call_github_merge(
+        self, tmp_path
+    ):
+        flow = create_publication_flow(tmp_path)
+        pull_request = SimpleNamespace(
+            head=SimpleNamespace(sha="head-1"),
+            merge=Mock(),
+        )
+        flow.gh_repo.get_pull.return_value = pull_request
+        flow.wait_for_checks = Mock(return_value=False)
+
+        assert flow.merge_pull_request(17, auto_merge=True) is False
+        pull_request.merge.assert_not_called()
+
+    def test_given_head_changes_after_ci_when_merge_requested_then_does_not_merge(
+        self, tmp_path
+    ):
+        flow = create_publication_flow(tmp_path)
+        original_pr = SimpleNamespace(
+            head=SimpleNamespace(sha="head-1"),
+            merge=Mock(),
+        )
+        updated_pr = SimpleNamespace(head=SimpleNamespace(sha="head-2"))
+        flow.gh_repo.get_pull.side_effect = [original_pr, updated_pr]
+        flow.wait_for_checks = Mock(return_value=True)
+
+        assert flow.merge_pull_request(17, auto_merge=True) is False
+        original_pr.merge.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_given_ci_fails_when_iteration_finishes_then_iteration_is_unsuccessful(
+    tmp_path,
+):
+    flow = create_publication_flow(tmp_path)
+    flow.budget_manager.begin_iteration = Mock()
+    flow.initialize_copilot = AsyncMock()
+    flow.ensure_clean_state = Mock()
+    flow.create_branch = Mock(return_value="feature/test")
+    flow.evaluate_and_implement = AsyncMock(
+        return_value={"files_changed": ["file.py"], "summary": "change"}
+    )
+    flow.commit_changes = Mock(return_value=True)
+    flow.push_branch = Mock()
+    flow.create_pull_request = Mock(return_value=17)
+    flow.request_review = Mock()
+    flow.wait_for_checks = Mock(return_value=False)
+    flow.close_copilot = AsyncMock()
+    flow.operator = None
+
+    result = await flow.run_single_iteration("prompt")
+
+    assert result["success"] is False
+    assert "CI checks failed" in result["error"]
+    flow.close_copilot.assert_awaited_once()
 
 
 @pytest.mark.asyncio

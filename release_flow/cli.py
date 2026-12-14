@@ -125,7 +125,7 @@ Environment Variables:
     parser.add_argument(
         "--no-wait-ci",
         action="store_true",
-        help="Don't wait for CI checks",
+        help="Do not poll; fail unless CI has already passed",
     )
     
     parser.add_argument(

@@ -848,89 +848,98 @@ Run ID: {self.run_id}
         """
         Wait for CI checks to complete.
         
-        Handles both GitHub Actions (check runs) and legacy commit statuses.
+        Checks the current pull-request head using check runs and commit statuses.
         
         Args:
             pr_number: The PR number.
             
         Returns:
-            True if checks passed, False otherwise.
+            True only when at least one CI source reports success and no source
+            reports a pending, failed, missing, or unknown result.
         """
-        if not self.config.pr.wait_for_ci:
-            return True
-        
         print(f"⏳ Waiting for CI checks on PR #{pr_number}...")
-        
-        pr = self.gh_repo.get_pull(pr_number)
-        start_time = time.time()
+        start_time = time.monotonic()
         timeout = self.config.pr.ci_timeout
-        
-        while time.time() - start_time < timeout:
-            commits = list(pr.get_commits())
-            if not commits:
-                time.sleep(10)
-                continue
-            
-            last_commit = commits[-1]
-            
-            # Check GitHub Actions check runs first (modern CI)
+        while True:
+            if time.monotonic() - start_time >= timeout:
+                print("⚠️ Timeout waiting for checks")
+                return False
+
+            pr = self.gh_repo.get_pull(pr_number)
+            head_sha = getattr(getattr(pr, "head", None), "sha", None)
+            if not isinstance(head_sha, str) or not head_sha:
+                print("❌ Pull request has no verifiable head SHA")
+                return False
+
+            commit = self.gh_repo.get_commit(head_sha)
+            check_runs = []
+            check_run_state = None
             try:
-                check_runs = list(last_commit.get_check_runs())
-                if check_runs:
-                    # Count by conclusion
-                    conclusions = [cr.conclusion for cr in check_runs]
-                    statuses = [cr.status for cr in check_runs]
-                    
-                    # Check if any are still running
-                    if any(s in ("queued", "in_progress") for s in statuses):
-                        running = sum(1 for s in statuses if s in ("queued", "in_progress"))
-                        print(f"   Check runs: {running} still running...")
-                        time.sleep(30)
-                        continue
-                    
-                    # All complete - check conclusions
-                    if all(c == "success" for c in conclusions):
-                        print("✅ All check runs passed")
-                        return True
-                    elif any(c in ("failure", "cancelled", "timed_out") for c in conclusions):
-                        failed = [cr.name for cr in check_runs if cr.conclusion in ("failure", "cancelled", "timed_out")]
-                        print(f"❌ Check runs failed: {', '.join(failed)}")
-                        return False
-                    elif all(c in ("success", "skipped", "neutral") for c in conclusions):
-                        print("✅ All check runs passed (some skipped)")
-                        return True
+                check_runs = list(commit.get_check_runs())
             except GithubException as e:
-                # Token might not have checks permission - fall back to status API
-                if e.status == 403:
+                if getattr(e, "status", None) == 403:
                     logger.debug("No permission to read check runs, falling back to status API")
                 else:
                     logger.warning(f"Error checking check runs: {e}")
-            
-            # Fall back to legacy commit status API
-            combined_status = last_commit.get_combined_status()
-            total_statuses = combined_status.total_count
-            
-            if total_statuses == 0:
-                # No check runs AND no commit statuses = no CI configured
-                print("ℹ️ No CI checks configured, proceeding...")
-                return True
-            
-            if combined_status.state == "success":
-                print("✅ All status checks passed")
-                return True
-            elif combined_status.state == "failure":
-                print("❌ Status checks failed")
+                    return False
+
+            if check_runs:
+                if any(run.status in ("queued", "in_progress") for run in check_runs):
+                    check_run_state = "pending"
+                elif all(
+                    run.status == "completed" and run.conclusion == "success"
+                    for run in check_runs
+                ):
+                    check_run_state = "success"
+                else:
+                    print("❌ Check runs failed or reported an unknown result")
+                    return False
+
+            try:
+                combined_status = commit.get_combined_status()
+            except GithubException as e:
+                logger.warning(f"Error checking commit status: {e}")
                 return False
-            elif combined_status.state == "pending":
-                print(f"   Status checks: pending ({total_statuses} checks)...")
-                time.sleep(30)
-            else:
-                # Unknown state, proceed
-                print(f"ℹ️ Unknown status state '{combined_status.state}', proceeding...")
-                return True
-        
-        print("⚠️ Timeout waiting for checks")
-        return False
+
+            total_statuses = getattr(combined_status, "total_count", None)
+            if type(total_statuses) is not int or total_statuses < 0:
+                print("❌ Commit status returned an unknown result")
+                return False
+
+            status_state = None
+            if total_statuses:
+                state = getattr(combined_status, "state", None)
+                if state in ("success", "pending"):
+                    status_state = state
+                else:
+                    print(f"❌ Commit status reported an unknown or failed state: {state}")
+                    return False
+
+            if check_run_state == "pending" or status_state == "pending":
+                if not self.config.pr.wait_for_ci:
+                    print("⏸️ CI checks are still pending")
+                    return False
+                remaining = timeout - (time.monotonic() - start_time)
+                if remaining <= 0:
+                    print("⚠️ Timeout waiting for checks")
+                    return False
+                time.sleep(min(30, remaining))
+                continue
+
+            if check_run_state != "success" and status_state != "success":
+                print("❌ No successful CI checks were reported")
+                return False
+
+            current_pr = self.gh_repo.get_pull(pr_number)
+            current_head_sha = getattr(getattr(current_pr, "head", None), "sha", None)
+            if current_head_sha != head_sha:
+                if not self.config.pr.wait_for_ci:
+                    print("❌ Pull request head changed while checking CI")
+                    return False
+                continue
+
+            print("✅ CI checks passed for the current pull-request head")
+            return True
     
     def merge_pull_request(self, pr_number: int, auto_merge: bool = False) -> bool:
         """
@@ -948,14 +957,31 @@ Run ID: {self.run_id}
             return False
         
         print(f"🔀 Merging PR #{pr_number}...")
-        
         pr = self.gh_repo.get_pull(pr_number)
+        head_sha = getattr(getattr(pr, "head", None), "sha", None)
+        if not isinstance(head_sha, str) or not head_sha:
+            print("❌ Cannot merge a pull request without a verifiable head SHA")
+            return False
+
+        if not self.wait_for_checks(pr_number):
+            print("❌ Pull request cannot be merged without passing CI checks")
+            return False
+
+        pr = self.gh_repo.get_pull(pr_number)
+        current_head_sha = getattr(getattr(pr, "head", None), "sha", None)
+        if current_head_sha != head_sha:
+            print("❌ Pull request head changed after CI checks")
+            return False
         
         try:
-            pr.merge(
+            merge_result = pr.merge(
                 merge_method=self.config.pr.merge_method,
                 commit_message=f"🤖 Merged Release Flow improvement (Run: {self.run_id})",
+                sha=head_sha,
             )
+            if getattr(merge_result, "merged", None) is not True:
+                print("⚠️ GitHub did not confirm that the PR was merged")
+                return False
             print("✅ PR merged successfully")
             
             if self.config.pr.delete_branch_after_merge:
@@ -1040,13 +1066,18 @@ Run ID: {self.run_id}
                 result["pr_number"] = pr_number
                 
                 self.request_review(pr_number)
-                
-                checks_passed = self.wait_for_checks(pr_number)
-                
-                if checks_passed and auto_merge:
+
+                if auto_merge:
                     result["merged"] = self.merge_pull_request(pr_number, auto_merge=True)
-                    if result["merged"]:
-                        self.run_build()
+                    if not result["merged"]:
+                        raise ReleaseFlowError(
+                            "CI or GitHub merge confirmation failed; iteration is not successful."
+                        )
+                    self.run_build()
+                elif not self.wait_for_checks(pr_number):
+                    raise ReleaseFlowError(
+                        "CI checks failed, are missing, unknown, or timed out."
+                    )
             
             result["success"] = True
             
