@@ -127,7 +127,7 @@ class OperatorConfig:
     """Timeout in seconds for Operator LLM calls."""
 
     judge_after_iteration: bool = True
-    """When True, the Operator judges every iteration's changes."""
+    """When True, the Operator reviews each candidate before publication."""
 
     generate_prompts_before_run: bool = True
     """When True, the Operator runs a full assessment and writes prompts.txt

@@ -67,9 +67,10 @@ Each SDK call reserves 1.0 premium-request unit, then settles against the SDK's
 reported cumulative usage. A call may exceed its reservation; once actual usage
 reaches a limit, the run stops. Missing usage stops the authoring iteration
 before publication. The CLI fallback is also budget-admitted, then stops the
-iteration because it does not expose equivalent per-call telemetry. Operator
-post-judging still runs after publication; T-007 will move that gate ahead of
-publishing. Runtime admission reserves the configured call timeout; the SDK
+iteration because it does not expose equivalent per-call telemetry. When
+Operator judging is enabled, it reviews the candidate diff, changed files, and
+pytest output before commit/push/PR creation; any verdict other than PASS blocks
+publication. Runtime admission reserves the configured call timeout; the SDK
 timeout is not a guaranteed cancellation of in-flight work.
 
 Install the supplied plugin through VS Code's **Chat: Install Plugin from
@@ -216,8 +217,8 @@ uv run python -m release_flow --continuous --with-operator \
 | Command | What it does |
 |---|---|
 | `--assess` | Operator-only — assess codebase, define roadmap, write `prompts.txt`. No agent work. |
-| `--with-operator` | Enable Operator for continuous mode — assess before, judge after each iteration. |
-| `--no-operator-judge` | Disable post-iteration judging (keep assessment + prompt generation only). |
+| `--with-operator` | Enable Operator for continuous mode — assess before and judge each candidate before publication. |
+| `--no-operator-judge` | Disable pre-publication judging (keep assessment + prompt generation only). |
 | `--stop-on-fail-verdict` | Stop the continuous run if the Operator gives a FAIL verdict. |
 
 ### Operator pipeline
@@ -267,7 +268,7 @@ The directory should contain one or more of these files:
 | `assess.md` | Assessment prompt | `{local_path}` |
 | `roadmap.md` | Roadmap prompt | `{local_path}`, `{assessment}` |
 | `generate_prompts.md` | Prompt-generation prompt | `{roadmap}` |
-| `judge.md` | Judging prompt | `{agent_prompt}`, `{changes_summary}`, `{files_changed}` |
+| `judge.md` | Judging prompt | `{agent_prompt}`, `{changes_summary}`, `{files_changed}`, `{candidate_diff}`, `{test_evidence}` |
 
 Any file that is missing is silently skipped — the built-in default is used instead.
 A starter set of templates is provided in the `operator_prompts/` directory.

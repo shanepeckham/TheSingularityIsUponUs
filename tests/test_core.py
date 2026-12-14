@@ -248,6 +248,41 @@ def create_publication_flow(
     return flow
 
 
+def test_capture_candidate_diff_includes_untracked_files(tmp_path):
+    flow = object.__new__(ReleaseFlow)
+    flow.local_path = tmp_path
+    flow.run_git("init")
+    flow.run_git("config", "user.email", "test@example.com")
+    flow.run_git("config", "user.name", "Test")
+    (tmp_path / "tracked.py").write_text("value = 1\n", encoding="utf-8")
+    flow.run_git("add", "tracked.py")
+    flow.run_git("commit", "-m", "initial")
+    (tmp_path / "new.py").write_text("value = 2\n", encoding="utf-8")
+
+    candidate_diff = flow.capture_candidate_diff()
+
+    assert "new.py" in candidate_diff
+    assert "+value = 2" in candidate_diff
+
+
+def test_run_prepublication_tests_returns_command_and_result(tmp_path):
+    flow = object.__new__(ReleaseFlow)
+    flow.local_path = tmp_path
+    completed = SimpleNamespace(
+        returncode=1,
+        stdout="1 failed",
+        stderr="failure details",
+    )
+    with patch("release_flow.core.subprocess.run", return_value=completed) as run:
+        evidence = flow.run_prepublication_tests()
+
+    assert run.call_args.args[0][-2:] == ["-v", "--tb=short"]
+    assert run.call_args.kwargs["cwd"] == tmp_path
+    assert "Exit code: 1" in evidence
+    assert "1 failed" in evidence
+    assert "failure details" in evidence
+
+
 def configure_ci_results(
     flow,
     *,
@@ -559,6 +594,46 @@ async def test_given_ci_fails_when_iteration_finishes_then_iteration_is_unsucces
     assert result["success"] is False
     assert "CI checks failed" in result["error"]
     flow.close_copilot.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_given_operator_rejects_candidate_when_iteration_runs_then_publication_is_blocked(
+    tmp_path,
+):
+    flow = create_publication_flow(tmp_path)
+    flow.budget_manager.begin_iteration = Mock()
+    flow.initialize_copilot = AsyncMock()
+    flow.ensure_clean_state = Mock()
+    flow.create_branch = Mock(return_value="feature/test")
+    flow.evaluate_and_implement = AsyncMock(
+        return_value={"files_changed": ["file.py"], "summary": "change"}
+    )
+    flow.capture_candidate_diff = Mock(return_value="candidate diff")
+    flow.run_prepublication_tests = Mock(return_value="pytest exit code: 0")
+    flow.commit_changes = Mock(return_value=True)
+    flow.push_branch = Mock()
+    flow.create_pull_request = Mock(return_value=17)
+    flow.close_copilot = AsyncMock()
+    flow.operator = Mock()
+    flow.operator.post_iteration_review = AsyncMock(
+        return_value={
+            "verdict": "FAIL",
+            "evaluation": "Candidate does not meet the requirements.",
+            "follow_up": [],
+        }
+    )
+
+    result = await flow.run_single_iteration("prompt")
+
+    assert result["success"] is False
+    assert result["operator_verdict"] == "FAIL"
+    flow.operator.post_iteration_review.assert_awaited_once()
+    review_input = flow.operator.post_iteration_review.await_args.args[0]
+    assert review_input["candidate_diff"] == "candidate diff"
+    assert review_input["test_evidence"] == "pytest exit code: 0"
+    flow.commit_changes.assert_not_called()
+    flow.push_branch.assert_not_called()
+    flow.create_pull_request.assert_not_called()
 
 
 @pytest.mark.asyncio

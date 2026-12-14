@@ -25,3 +25,7 @@
 
 ## 2026-12-14 T-006
 - Change: CI checks now resolve the current PR head SHA, fail closed for absent, failed, pending-at-timeout, or unknown results, and re-check the head before passing. Merges require passing checks for the unchanged SHA, send that SHA as GitHub's merge precondition, and succeed only when the API returns `merged: true`. A failed gate marks the iteration unsuccessful; `--no-wait-ci` no longer bypasses CI. Checks: `.venv/bin/pytest tests/test_core.py -q` (41 passed); `.venv/bin/pytest -q` (169 passed); isolated Ruff on the changed test file excluding pre-existing F401/F841 findings; `git diff --check`. Verified PyGithub's merge signature accepts the `sha` precondition.
+
+## 2026-12-14 T-007
+- Change: Operator review now receives the full candidate diff, changed-file list, and captured pytest command/output before commit or publication. Non-PASS and unavailable judgements block commit, push, PR creation, and merge; legacy custom judge templates still receive the evidence. Checks: `.venv/bin/pytest tests/test_operator.py tests/test_core.py -q` (72 passed); `.venv/bin/pytest -q` (174 passed); isolated Ruff excluding pre-existing F541/F401/F841/E722 findings; `git diff --check`; DAH check PASS. Mypy reports 16 existing errors in `core.py` and `judge.py`; Black reports all changed Python files were already unformatted at HEAD. Deviation: none.
+- Traceability: T-007 implementation commit carries `Refs: agentic-sdlc/T-007`.

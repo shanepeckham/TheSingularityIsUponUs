@@ -731,6 +731,49 @@ Run ID: {self.run_id}
         self.run_git("push", "-u", "origin", branch_name)
         print("✅ Branch pushed")
 
+    def capture_candidate_diff(self) -> str:
+        """Return the full candidate diff, including new untracked files."""
+        untracked_output = self.run_git(
+            "ls-files", "--others", "--exclude-standard", "-z"
+        ).stdout
+        if not isinstance(untracked_output, str):
+            raise GitOperationError("Git did not return text while listing untracked files.")
+        untracked_files = untracked_output.split("\0")
+        untracked_files = [path for path in untracked_files if path]
+        if untracked_files:
+            self.run_git("add", "--intent-to-add", "--", *untracked_files)
+
+        candidate_diff = self.run_git(
+            "diff", "--no-ext-diff", "--binary", "HEAD"
+        ).stdout
+        if not isinstance(candidate_diff, str):
+            raise GitOperationError("Git did not return text for the candidate diff.")
+        return candidate_diff
+
+    def run_prepublication_tests(self) -> str:
+        """Run the project test suite on the candidate and return its evidence."""
+        command = [sys.executable, "-m", "pytest", "-v", "--tb=short"]
+        result = subprocess.run(
+            command,
+            cwd=self.local_path,
+            capture_output=True,
+            text=True,
+        )
+        stdout = result.stdout
+        stderr = result.stderr
+        output_limit = 12000
+        if len(stdout) > output_limit:
+            stdout = "[Earlier output truncated]\n" + stdout[-output_limit:]
+        if len(stderr) > output_limit:
+            stderr = "[Earlier output truncated]\n" + stderr[-output_limit:]
+
+        return (
+            f"Command: {' '.join(command)}\n"
+            f"Exit code: {result.returncode}\n"
+            f"stdout:\n{stdout or '(empty)'}\n"
+            f"stderr:\n{stderr or '(empty)'}"
+        )
+
     def _release_confirmed_publication_rejection(
         self, action: str, reservation_id: str, error: Exception
     ) -> None:
@@ -1056,6 +1099,28 @@ Run ID: {self.run_id}
             result["branch"] = branch_name
             
             changes = await self.evaluate_and_implement(prompt)
+            result["summary"] = changes["summary"]
+            result["files_changed"] = changes["files_changed"]
+
+            if self.operator and self.config.operator.judge_after_iteration:
+                candidate_diff = self.capture_candidate_diff()
+                test_evidence = self.run_prepublication_tests()
+                judgement = await self.operator.post_iteration_review(
+                    {
+                        "prompt": prompt,
+                        "summary": changes["summary"],
+                        "files_changed": changes["files_changed"],
+                        "candidate_diff": candidate_diff,
+                        "test_evidence": test_evidence,
+                    }
+                )
+                result["operator_verdict"] = judgement.get("verdict", "UNKNOWN")
+                result["operator_evaluation"] = judgement.get("evaluation", "")
+                result["operator_follow_up"] = judgement.get("follow_up", [])
+                if result["operator_verdict"] != "PASS":
+                    raise ReleaseFlowError(
+                        "Operator judgement did not pass; publication is blocked."
+                    )
             
             if self.commit_changes(prompt, changes["files_changed"]):
                 self.push_branch(branch_name)
@@ -1094,32 +1159,6 @@ Run ID: {self.run_id}
         
         finally:
             await self.close_copilot()
-        
-        # --- Operator post-iteration judging ---
-        if (
-            self.operator
-            and self.config.operator.judge_after_iteration
-            and result["success"]
-        ):
-            try:
-                judgement = await self.operator.post_iteration_review(result)
-                result["operator_verdict"] = judgement.get("verdict", "UNKNOWN")
-                result["operator_evaluation"] = judgement.get("evaluation", "")
-                result["operator_follow_up"] = judgement.get("follow_up", [])
-
-                if (
-                    judgement.get("verdict") == "FAIL"
-                    and self.config.operator.stop_on_fail_verdict
-                ):
-                    print("⛔ Operator gave FAIL verdict — stopping.")
-                    result["success"] = False
-            except Exception as e:
-                if isinstance(e, BudgetLimitError):
-                    result["budget_stop_reason"] = e.limit_name
-                    result["success"] = False
-                logger.warning(f"Operator post-iteration review failed: {e}")
-                result["operator_verdict"] = "ERROR"
-                result["operator_evaluation"] = str(e)
         
         return result
     
