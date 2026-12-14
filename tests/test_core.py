@@ -156,7 +156,7 @@ class TestReleaseFlowInit:
     @patch('release_flow.core.Github')
     @patch('release_flow.core._ensure_github')
     @patch.dict('os.environ', {'GITHUB_TOKEN': 'test_token'}, clear=True)
-    def test_init_with_valid_config(self, mock_ensure, mock_github_class):
+    def test_init_with_valid_config(self, mock_ensure, mock_github_class, tmp_path):
         """Test initialization with valid configuration."""
         mock_github = Mock()
         mock_repo = Mock()
@@ -165,7 +165,7 @@ class TestReleaseFlowInit:
         
         config = ReleaseFlowConfig(
             repo="owner/repo",
-            local_path=Path.cwd(),
+            local_path=tmp_path,
             github_token="test_token"
         )
         
@@ -174,6 +174,9 @@ class TestReleaseFlowInit:
         assert flow.repo == "owner/repo"
         assert flow.github_token == "test_token"
         assert flow.local_path.is_absolute()
+        gitignore = (tmp_path / ".gitignore").read_text(encoding="utf-8")
+        assert ".release-flow/" in gitignore
+        assert "prompts.txt" not in gitignore
     
     @patch.dict('os.environ', {'GITHUB_TOKEN': 'test_token'}, clear=True)
     def test_init_with_invalid_repo(self):
@@ -201,7 +204,7 @@ class TestReleaseFlowInit:
     @patch('release_flow.core.Github')
     @patch('release_flow.core._ensure_github')
     @patch.dict('os.environ', {'GITHUB_TOKEN': 'test_token'}, clear=True)
-    def test_init_with_dict_config(self, mock_ensure, mock_github_class):
+    def test_init_with_dict_config(self, mock_ensure, mock_github_class, tmp_path):
         """Test initialization with dictionary configuration."""
         mock_github = Mock()
         mock_repo = Mock()
@@ -210,7 +213,7 @@ class TestReleaseFlowInit:
         
         config_dict = {
             "repo": "owner/repo",
-            "local_path": Path.cwd(),
+            "local_path": tmp_path,
             "github_token": "test_token"
         }
         

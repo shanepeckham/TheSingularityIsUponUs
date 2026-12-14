@@ -42,6 +42,63 @@ class TestRunLedger:
             ("merge_pr", False, "reviewer"),
         ]
 
+    def test_given_call_reservation_when_settled_then_restores_fractional_usage(self, tmp_path):
+        ledger = RunLedger("run-call", directory=tmp_path)
+        ledger.record_reservation(
+            reservation_id="call-1",
+            premium_requests=1.0,
+            agent_calls=1,
+            runtime_seconds=30,
+        )
+        ledger.record_call_usage(
+            reservation_id="call-1",
+            premium_requests=0.25,
+            agent_calls=1,
+            runtime_seconds=2.5,
+        )
+
+        snapshot = RunLedger("run-call", directory=tmp_path).restore()
+
+        assert snapshot.premium_requests == 0.25
+        assert snapshot.agent_calls == 1
+        assert snapshot.runtime_seconds == 2.5
+        assert snapshot.pending_reservations == ()
+        assert snapshot.usage_unknown is False
+
+    def test_given_call_without_usage_when_settled_then_restore_marks_usage_unknown(self, tmp_path):
+        ledger = RunLedger("run-unknown", directory=tmp_path)
+        ledger.record_reservation(
+            reservation_id="call-1",
+            premium_requests=1.0,
+            agent_calls=1,
+            runtime_seconds=30,
+        )
+        ledger.record_unknown_usage(
+            reservation_id="call-1",
+            agent_calls=1,
+            runtime_seconds=2.5,
+            reason="SDK did not report premium request usage",
+        )
+
+        snapshot = ledger.restore()
+
+        assert snapshot.agent_calls == 1
+        assert snapshot.usage_unknown is True
+        assert snapshot.pending_reservations == ()
+
+    def test_given_interrupted_call_when_restored_then_reservation_remains_pending(self, tmp_path):
+        ledger = RunLedger("run-pending", directory=tmp_path)
+        ledger.record_reservation(
+            reservation_id="call-1",
+            premium_requests=1.0,
+            agent_calls=1,
+            runtime_seconds=30,
+        )
+
+        snapshot = RunLedger("run-pending", directory=tmp_path).restore()
+
+        assert snapshot.pending_reservations[0].reservation_id == "call-1"
+
     def test_given_recorded_events_when_appended_then_writes_durable_jsonl(self, tmp_path):
         ledger = RunLedger("run-3", directory=tmp_path)
         ledger.record_issue("issue-31")

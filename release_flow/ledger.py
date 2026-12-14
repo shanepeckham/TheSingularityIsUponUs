@@ -13,7 +13,16 @@ from pathlib import Path
 
 SCHEMA_VERSION = 1
 _RUN_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z")
-_EVENT_TYPES = {"usage", "issue_created", "pull_request_created", "approval"}
+_EVENT_TYPES = {
+    "iteration_started",
+    "usage",
+    "reservation",
+    "call_usage",
+    "usage_unknown",
+    "issue_created",
+    "pull_request_created",
+    "approval",
+}
 
 
 class LedgerCorruptionError(ValueError):
@@ -30,15 +39,29 @@ class ApprovalRecord:
 
 
 @dataclass(frozen=True)
+class CallReservation:
+    """Persisted allowance held while an agent call is in flight."""
+
+    reservation_id: str
+    premium_requests: float
+    agent_calls: int
+    runtime_seconds: float
+
+
+@dataclass(frozen=True)
 class LedgerSnapshot:
     """Aggregated state restored from a run ledger."""
 
-    premium_requests: int = 0
+    premium_requests: float = 0.0
     agent_calls: int = 0
     runtime_seconds: float = 0.0
     issue_ids: tuple[str, ...] = ()
     pull_request_ids: tuple[str, ...] = ()
     approvals: tuple[ApprovalRecord, ...] = ()
+    pending_reservations: tuple[CallReservation, ...] = ()
+    usage_unknown: bool = False
+    first_event_timestamp: str | None = None
+    iteration_count: int = 0
 
     @property
     def issue_count(self) -> int:
@@ -85,7 +108,7 @@ class RunLedger:
     def record_usage(
         self,
         *,
-        premium_requests: int,
+        premium_requests: int | float,
         agent_calls: int,
         runtime_seconds: int | float,
     ) -> None:
@@ -100,7 +123,8 @@ class RunLedger:
             ValueError: If a usage value is negative or has an invalid type.
             OSError: If the ledger cannot be durably appended.
         """
-        _validate_nonnegative_int("premium_requests", premium_requests)
+        if not _is_nonnegative_number(premium_requests):
+            raise ValueError("premium_requests must be a non-negative finite number")
         _validate_nonnegative_int("agent_calls", agent_calls)
         if not _is_nonnegative_number(runtime_seconds):
             raise ValueError("runtime_seconds must be a non-negative finite number")
@@ -111,6 +135,95 @@ class RunLedger:
                 "premium_requests": premium_requests,
                 "agent_calls": agent_calls,
                 "runtime_seconds": runtime_seconds,
+            },
+        )
+
+    def record_iteration_start(self) -> None:
+        """Persist the start of one bounded release-flow iteration."""
+        self._append("iteration_started", {})
+
+    def record_reservation(
+        self,
+        *,
+        reservation_id: str,
+        premium_requests: int | float,
+        agent_calls: int,
+        runtime_seconds: int | float,
+    ) -> None:
+        """Persist a call reservation before invoking the agent.
+
+        Args:
+            reservation_id: Unique identifier used to settle the reservation.
+            premium_requests: Premium-request units held for the call.
+            agent_calls: Agent calls held for the reservation.
+            runtime_seconds: Runtime held for the call, in seconds.
+
+        Raises:
+            ValueError: If the reservation fields are invalid or its identifier
+                has already been used.
+            OSError: If the reservation cannot be durably appended.
+        """
+        _validate_nonempty_text("reservation_id", reservation_id)
+        _validate_usage_values(premium_requests, agent_calls, runtime_seconds)
+        reservation_id = reservation_id.strip()
+
+        with self._lock:
+            if any(
+                event.event_type == "reservation"
+                and event.payload["reservation_id"] == reservation_id
+                for event in self._events
+            ):
+                raise ValueError(f"reservation_id already recorded: {reservation_id}")
+            self._append_locked(
+                "reservation",
+                {
+                    "reservation_id": reservation_id,
+                    "premium_requests": premium_requests,
+                    "agent_calls": agent_calls,
+                    "runtime_seconds": runtime_seconds,
+                },
+            )
+
+    def record_call_usage(
+        self,
+        *,
+        reservation_id: str,
+        premium_requests: int | float,
+        agent_calls: int,
+        runtime_seconds: int | float,
+    ) -> None:
+        """Settle a persisted reservation with measured usage."""
+        self._record_reservation_result(
+            "call_usage",
+            reservation_id,
+            {
+                "reservation_id": reservation_id,
+                "premium_requests": premium_requests,
+                "agent_calls": agent_calls,
+                "runtime_seconds": runtime_seconds,
+            },
+        )
+
+    def record_unknown_usage(
+        self,
+        *,
+        reservation_id: str,
+        agent_calls: int,
+        runtime_seconds: int | float,
+        reason: str,
+    ) -> None:
+        """Settle a reservation when premium-request usage is unavailable."""
+        _validate_nonnegative_int("agent_calls", agent_calls)
+        _validate_nonnegative_number_value("runtime_seconds", runtime_seconds)
+        _validate_nonempty_text("reason", reason)
+        self._record_reservation_result(
+            "usage_unknown",
+            reservation_id,
+            {
+                "reservation_id": reservation_id,
+                "agent_calls": agent_calls,
+                "runtime_seconds": runtime_seconds,
+                "reason": reason.strip(),
             },
         )
 
@@ -146,18 +259,57 @@ class RunLedger:
 
     def restore(self) -> LedgerSnapshot:
         """Aggregate persisted events into state suitable for resuming a run."""
-        premium_requests = 0
+        premium_requests = 0.0
         agent_calls = 0
         runtime_seconds = 0.0
         issue_ids: list[str] = []
         pull_request_ids: list[str] = []
         approvals: list[ApprovalRecord] = []
+        pending_reservations: dict[str, CallReservation] = {}
+        reservation_ids: set[str] = set()
+        usage_unknown = False
+        iteration_count = 0
 
         for event in self._events:
-            if event.event_type == "usage":
-                premium_requests += _payload_int(event.payload, "premium_requests")
+            if event.event_type == "iteration_started":
+                iteration_count += 1
+            elif event.event_type == "usage":
+                premium_requests += _payload_number(event.payload, "premium_requests")
                 agent_calls += _payload_int(event.payload, "agent_calls")
                 runtime_seconds += _payload_number(event.payload, "runtime_seconds")
+            elif event.event_type == "reservation":
+                reservation_id = _payload_text(event.payload, "reservation_id")
+                if reservation_id in reservation_ids:
+                    raise LedgerCorruptionError(
+                        f"{self.path}: reservation identifier is duplicated"
+                    )
+                reservation_ids.add(reservation_id)
+                pending_reservations[reservation_id] = CallReservation(
+                    reservation_id=reservation_id,
+                    premium_requests=_payload_number(event.payload, "premium_requests"),
+                    agent_calls=_payload_int(event.payload, "agent_calls"),
+                    runtime_seconds=_payload_number(event.payload, "runtime_seconds"),
+                )
+            elif event.event_type == "call_usage":
+                reservation_id = _payload_text(event.payload, "reservation_id")
+                if reservation_id not in pending_reservations:
+                    raise LedgerCorruptionError(
+                        f"{self.path}: call usage has no pending reservation"
+                    )
+                del pending_reservations[reservation_id]
+                premium_requests += _payload_number(event.payload, "premium_requests")
+                agent_calls += _payload_int(event.payload, "agent_calls")
+                runtime_seconds += _payload_number(event.payload, "runtime_seconds")
+            elif event.event_type == "usage_unknown":
+                reservation_id = _payload_text(event.payload, "reservation_id")
+                if reservation_id not in pending_reservations:
+                    raise LedgerCorruptionError(
+                        f"{self.path}: unknown usage has no pending reservation"
+                    )
+                del pending_reservations[reservation_id]
+                agent_calls += _payload_int(event.payload, "agent_calls")
+                runtime_seconds += _payload_number(event.payload, "runtime_seconds")
+                usage_unknown = True
             elif event.event_type == "issue_created":
                 issue_ids.append(_payload_text(event.payload, "identifier"))
             elif event.event_type == "pull_request_created":
@@ -178,7 +330,33 @@ class RunLedger:
             issue_ids=tuple(issue_ids),
             pull_request_ids=tuple(pull_request_ids),
             approvals=tuple(approvals),
+            pending_reservations=tuple(pending_reservations.values()),
+            usage_unknown=usage_unknown,
+            first_event_timestamp=self._events[0].timestamp if self._events else None,
+            iteration_count=iteration_count,
         )
+
+    def _record_reservation_result(
+        self,
+        event_type: str,
+        reservation_id: str,
+        payload: dict[str, object],
+    ) -> None:
+        _validate_nonempty_text("reservation_id", reservation_id)
+        payload["reservation_id"] = reservation_id.strip()
+        with self._lock:
+            pending_ids = {
+                event.payload["reservation_id"]
+                for event in self._events
+                if event.event_type == "reservation"
+            } - {
+                event.payload["reservation_id"]
+                for event in self._events
+                if event.event_type in {"call_usage", "usage_unknown"}
+            }
+            if payload["reservation_id"] not in pending_ids:
+                raise ValueError(f"no pending reservation: {payload['reservation_id']}")
+            self._append_locked(event_type, payload)
 
     def _record_identifier(self, event_type: str, identifier: str) -> None:
         _validate_nonempty_text("identifier", identifier)
@@ -311,7 +489,21 @@ def _validate_payload(
     sequence: int,
 ) -> None:
     expected_fields = {
+        "iteration_started": set(),
         "usage": {"premium_requests", "agent_calls", "runtime_seconds"},
+        "reservation": {
+            "reservation_id",
+            "premium_requests",
+            "agent_calls",
+            "runtime_seconds",
+        },
+        "call_usage": {
+            "reservation_id",
+            "premium_requests",
+            "agent_calls",
+            "runtime_seconds",
+        },
+        "usage_unknown": {"reservation_id", "agent_calls", "runtime_seconds", "reason"},
         "issue_created": {"identifier"},
         "pull_request_created": {"identifier"},
         "approval": {"action", "approved", "actor"},
@@ -321,15 +513,31 @@ def _validate_payload(
 
     if event_type == "usage":
         if (
-            not _is_nonnegative_int(payload["premium_requests"])
+            not _is_nonnegative_number(payload["premium_requests"])
             or not _is_nonnegative_int(payload["agent_calls"])
             or not _is_nonnegative_number(payload["runtime_seconds"])
         ):
             raise LedgerCorruptionError(f"{path}:{sequence}: invalid usage values")
+    elif event_type in {"reservation", "call_usage"}:
+        if (
+            not _is_nonempty_text(payload["reservation_id"])
+            or not _is_nonnegative_number(payload["premium_requests"])
+            or not _is_nonnegative_int(payload["agent_calls"])
+            or not _is_nonnegative_number(payload["runtime_seconds"])
+        ):
+            raise LedgerCorruptionError(f"{path}:{sequence}: invalid reservation values")
+    elif event_type == "usage_unknown":
+        if (
+            not _is_nonempty_text(payload["reservation_id"])
+            or not _is_nonnegative_int(payload["agent_calls"])
+            or not _is_nonnegative_number(payload["runtime_seconds"])
+            or not _is_nonempty_text(payload["reason"])
+        ):
+            raise LedgerCorruptionError(f"{path}:{sequence}: invalid unknown usage values")
     elif event_type in {"issue_created", "pull_request_created"}:
         if not _is_nonempty_text(payload["identifier"]):
             raise LedgerCorruptionError(f"{path}:{sequence}: identifier must be non-empty text")
-    elif (
+    elif event_type == "approval" and (
         not _is_nonempty_text(payload["action"])
         or type(payload["approved"]) is not bool
         or not _is_nonempty_text(payload["actor"])
@@ -366,6 +574,21 @@ def _is_nonempty_text(value: object) -> bool:
 def _validate_nonnegative_int(name: str, value: int) -> None:
     if not _is_nonnegative_int(value):
         raise ValueError(f"{name} must be a non-negative integer")
+
+
+def _validate_nonnegative_number_value(name: str, value: int | float) -> None:
+    if not _is_nonnegative_number(value):
+        raise ValueError(f"{name} must be a non-negative finite number")
+
+
+def _validate_usage_values(
+    premium_requests: int | float,
+    agent_calls: int,
+    runtime_seconds: int | float,
+) -> None:
+    _validate_nonnegative_number_value("premium_requests", premium_requests)
+    _validate_nonnegative_int("agent_calls", agent_calls)
+    _validate_nonnegative_number_value("runtime_seconds", runtime_seconds)
 
 
 def _validate_nonempty_text(name: str, value: str) -> None:

@@ -18,11 +18,14 @@ import os
 import re
 import subprocess
 import sys
+import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
 from .config import OperatorConfig, ReleaseFlowConfig
+from .budget import BudgetLimitError, BudgetManager
+from .ledger import RunLedger
 
 logger = logging.getLogger(__name__)
 
@@ -186,7 +189,12 @@ Return your evaluation as structured text.
     # Initialisation
     # ------------------------------------------------------------------ #
 
-    def __init__(self, config: ReleaseFlowConfig):
+    def __init__(
+        self,
+        config: ReleaseFlowConfig,
+        *,
+        budget_manager: BudgetManager | None = None,
+    ):
         """
         Initialise the Operator.
 
@@ -200,6 +208,13 @@ Return your evaluation as structured text.
         self.operator_config: OperatorConfig = config.operator
         self.local_path = Path(config.local_path).resolve()
         self.copilot_client = None
+        self.budget_manager = budget_manager or BudgetManager(
+            config.budget,
+            RunLedger(
+                uuid.uuid4().hex,
+                directory=self.local_path / ".release-flow",
+            ),
+        )
 
         # Keep the Operator independent from the agent it evaluates.
         agent_model = config.copilot.model
@@ -383,13 +398,14 @@ Return your evaluation as structured text.
         if self.operator_config.model:
             session_config["model"] = self.operator_config.model
 
+        session = None
         try:
             session = await self.copilot_client.create_session(session_config)
-            response = await session.send_and_wait(
-                {"prompt": prompt},
+            response = await self.budget_manager.send_and_wait(
+                session,
+                prompt,
                 timeout=self.operator_config.timeout,
             )
-            await session.destroy()
 
             if response and hasattr(response, "data"):
                 if hasattr(response.data, "content"):
@@ -397,8 +413,18 @@ Return your evaluation as structured text.
                 return str(response.data)
             return str(response) if response else ""
 
+        except BudgetLimitError:
+            raise
         except Exception as e:
             raise OperatorError(f"Operator LLM call failed: {e}") from e
+        finally:
+            if session is not None:
+                try:
+                    await session.destroy()
+                except Exception as cleanup_error:
+                    if sys.exc_info()[0] is None:
+                        raise
+                    logger.warning("Failed to destroy Operator session: %s", cleanup_error)
 
     # ------------------------------------------------------------------ #
     # Core capabilities

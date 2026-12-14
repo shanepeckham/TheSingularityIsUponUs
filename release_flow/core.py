@@ -18,10 +18,14 @@ import re
 import subprocess
 import sys
 import time
+import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Optional, Dict, List, Any, Tuple
+
+from .budget import BudgetLimitError, BudgetManager
+from .ledger import RunLedger
 
 # Configure logging
 logging.basicConfig(
@@ -333,6 +337,12 @@ class ReleaseFlow:
         
         # Run tracking
         self.run_id = datetime.now().strftime("%Y%m%d-%H%M%S")
+        self.budget_run_id = uuid.uuid4().hex
+        self.ledger = RunLedger(
+            self.budget_run_id,
+            directory=self.local_path / ".release-flow",
+        )
+        self.budget_manager = BudgetManager(config.budget, self.ledger)
         
         # Use default prompts if none provided
         if not config.prompts:
@@ -342,19 +352,24 @@ class ReleaseFlow:
         self.operator = None
         if config.operator.enabled:
             from .judge import Operator
-            self.operator = Operator(config)
+            self.operator = Operator(config, budget_manager=self.budget_manager)
             logger.info(
                 f"Operator enabled (model: {config.operator.model or 'default'}, "
                 f"agent model: {config.copilot.model or 'default'})"
             )
 
-            # Ensure release flow artefacts are git-ignored in the target repo
-            if config.operator.manage_gitignore:
-                self._ensure_gitignore()
+        # Keep generated run data out of subsequent release-flow changes.
+        if config.operator.manage_gitignore:
+            ignore_patterns = (
+                config.operator.gitignore_patterns
+                if config.operator.enabled
+                else [".release-flow/"]
+            )
+            self._ensure_gitignore(ignore_patterns)
         
         logger.info(f"Initialized ReleaseFlow for repository: {self.repo}")
     
-    def _ensure_gitignore(self) -> None:
+    def _ensure_gitignore(self, patterns: Optional[list[str]] = None) -> None:
         """Ensure release flow artefacts are listed in the target repo's .gitignore.
 
         Files in .gitignore are not affected by ``git stash --include-untracked``
@@ -363,7 +378,7 @@ class ReleaseFlow:
         ``ensure_clean_state()``.
         """
         gitignore_path = self.local_path / ".gitignore"
-        patterns = self.config.operator.gitignore_patterns
+        patterns = patterns or self.config.operator.gitignore_patterns
         if not patterns:
             return
 
@@ -572,6 +587,7 @@ After making changes, provide a summary of:
 - Any breaking changes (should be none)
 """
         
+        session = None
         try:
             session_config = {
                 "working_directory": str(self.local_path),
@@ -581,12 +597,11 @@ After making changes, provide a summary of:
             
             session = await self.copilot_client.create_session(session_config)
             
-            response = await session.send_and_wait(
-                {"prompt": full_prompt},
-                timeout=self.config.copilot.timeout
+            response = await self.budget_manager.send_and_wait(
+                session,
+                full_prompt,
+                timeout=self.config.copilot.timeout,
             )
-            
-            await session.destroy()
             
             print("📝 Copilot response received")
             
@@ -611,11 +626,24 @@ After making changes, provide a summary of:
                 "recommendations": prompt,
             }
             
+        except BudgetLimitError:
+            raise
         except Exception as e:
             print(f"⚠️ Copilot evaluation failed: {e}")
             if self.config.copilot.fallback_to_cli:
-                return await self._fallback_copilot_cli(prompt)
+                return await self.budget_manager.run_unmeasured_call(
+                    lambda: self._fallback_copilot_cli(prompt),
+                    timeout=self.config.copilot.timeout,
+                )
             raise
+        finally:
+            if session is not None:
+                try:
+                    await session.destroy()
+                except Exception as cleanup_error:
+                    if sys.exc_info()[0] is None:
+                        raise
+                    logger.warning("Failed to destroy Copilot session: %s", cleanup_error)
     
     async def _fallback_copilot_cli(self, prompt: str) -> dict:
         """Fallback method using Copilot CLI directly."""
@@ -955,6 +983,7 @@ Run ID: {self.run_id}
         }
         
         try:
+            self.budget_manager.begin_iteration()
             await self.initialize_copilot()
             self.ensure_clean_state()
             
@@ -984,6 +1013,8 @@ Run ID: {self.run_id}
             
         except Exception as e:
             result["error"] = str(e)
+            if isinstance(e, BudgetLimitError):
+                result["budget_stop_reason"] = e.limit_name
             print(f"❌ Error: {e}")
             
             if self.config.on_error:
@@ -1013,6 +1044,9 @@ Run ID: {self.run_id}
                     print("⛔ Operator gave FAIL verdict — stopping.")
                     result["success"] = False
             except Exception as e:
+                if isinstance(e, BudgetLimitError):
+                    result["budget_stop_reason"] = e.limit_name
+                    result["success"] = False
                 logger.warning(f"Operator post-iteration review failed: {e}")
                 result["operator_verdict"] = "ERROR"
                 result["operator_evaluation"] = str(e)
@@ -1035,7 +1069,11 @@ Run ID: {self.run_id}
             List of result dicts for each iteration.
         """
         prompts = prompts or self.config.prompts
-        max_iterations = self.config.continuous.max_iterations
+        remaining_budget_iterations = self.budget_manager.remaining_iterations
+        max_iterations = min(
+            self.config.continuous.max_iterations,
+            remaining_budget_iterations,
+        )
         delay = self.config.continuous.delay_between_runs
         
         print("\n" + "=" * 60)
@@ -1048,6 +1086,11 @@ Run ID: {self.run_id}
         print("=" * 60 + "\n")
         
         results = []
+        if remaining_budget_iterations == 0:
+            print("⛔ Budget limit max_iterations reached; no iterations remain.")
+            return results
+        if max_iterations == 0:
+            return results
         
         # --- Operator pre-run: assess codebase and generate prompts ---
         # Skip when prompts are already loaded (e.g. from a prior --assess run).
@@ -1069,6 +1112,8 @@ Run ID: {self.run_id}
                 if operator_result.get("prompts"):
                     prompts = operator_result["prompts"]
                     print(f"📋 Operator provided {len(prompts)} prioritised prompts")
+            except BudgetLimitError:
+                raise
             except Exception as e:
                 logger.warning(f"Operator pre-run assessment failed: {e}")
                 print(f"⚠️  Operator assessment failed, using existing prompts: {e}")
@@ -1091,11 +1136,20 @@ Run ID: {self.run_id}
                 prompt=prompt,
                 auto_merge=auto_merge,
             )
+            if (
+                not result.get("budget_stop_reason")
+                and self.budget_manager.remaining_iterations == 0
+            ):
+                result["budget_stop_reason"] = "max_iterations"
             results.append(result)
             
             if self.config.on_iteration_end:
                 self.config.on_iteration_end(iteration, result)
             
+            if result.get("budget_stop_reason"):
+                print(f"⛔ Stopping at budget limit {result['budget_stop_reason']}")
+                break
+
             if not result["success"] and self.config.continuous.stop_on_failure:
                 print("⛔ Stopping due to failure")
                 break

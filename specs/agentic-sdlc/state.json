@@ -7,13 +7,14 @@
   "created": "2026-12-12",
   "updated": "2026-12-14",
   "guidance": "full",
-  "next": "T-003 complete. Say 'next' to implement T-004 (budget admission).",
+  "next": "T-004 complete. Say 'next' to implement T-005 (issue and pull request quotas).",
   "decisions": [
     "DEC-001: Both spend/usage and execution budgets.",
     "DEC-002: Premium requests per run; defaults 100 requests, 60 calls, 120 min, 5 iterations, 5 issues, 3 PRs.",
     "DEC-003: Python controller + Copilot SDK sessions loading the Harness plugin.",
     "DEC-004: Autonomous mode opens issues/PRs, never merges; protected paths need a human.",
-    "DEC-005: Rollout 2027-03-31; 0 overruns over >=10 runs, 0 failed-CI releases, >=3 Refs PRs."
+    "DEC-005: Rollout 2027-03-31; 0 overruns over >=10 runs, 0 failed-CI releases, >=3 Refs PRs.",
+    "DEC-006: User selected a fixed 1.0 premium-request reservation per agent call; one call may overrun it, and missing usage blocks later calls."
   ],
   "blockers": [],
   "follow_ups": [

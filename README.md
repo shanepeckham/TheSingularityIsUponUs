@@ -47,13 +47,24 @@ gaps and a prioritized roadmap. [Inputs](specs/agentic-sdlc/inputs.md),
 [plan](specs/agentic-sdlc/plan.md) track the initiative;
 [state](specs/agentic-sdlc/state.json) records decisions and the next step.
 Implementation has started in manual mode. T-001 restored the locked test
-baseline; T-002 adds budget and quota configuration.
+baseline, T-002 adds budget and quota configuration, and T-004 adds
+fail-closed agent-call admission.
 
 This workspace is initialized with [dah.json](dah.json). Harness initialization
 does **not** load the plugin into release-flow's Copilot SDK sessions or change
-the current merge behavior. The new budget and quota flags populate
-configuration only; runtime admission enforcement is not implemented yet.
-Do not treat these flags as enforced limits or enable unattended merging.
+the current merge behavior. Premium-request, agent-call, runtime, and iteration
+limits are checked for SDK calls and recorded in the `.release-flow/` ledger;
+issue/PR quotas and the Harness bridge remain planned work. Do not enable
+unattended merging.
+
+Each SDK call reserves 1.0 premium-request unit, then settles against the SDK's
+reported cumulative usage. A call may exceed its reservation; once actual usage
+reaches a limit, the run stops. Missing usage stops the authoring iteration
+before publication. The CLI fallback is also budget-admitted, then stops the
+iteration because it does not expose equivalent per-call telemetry. Operator
+post-judging still runs after publication; T-007 will move that gate ahead of
+publishing. Runtime admission reserves the configured call timeout; the SDK
+timeout is not a guaranteed cancellation of in-flight work.
 
 Install the supplied plugin through VS Code's **Chat: Install Plugin from
 Source**, using:
@@ -67,10 +78,10 @@ Start a new session and verify that DAH PRD Builder, DAH RPI, hooks, and the
 and arguments `["status"]` to resume, then continue the RPI loop in manual mode.
 Only a human may approve requirements.
 
-The planned runtime counts premium requests and execution limits per run, plus
-separate issue/PR quotas; autonomous mode never merges. The plugin's instruction-token budget is not a
-runtime spending cap. A validated SDK/plugin bridge and persistent admission
-ledger remain proposed work, not available CLI features.
+The eventual workflow also includes separate issue/PR quotas and human approval
+gates; autonomous mode must never merge. The plugin's instruction-token budget
+is not a runtime spending cap. Harness PRD/RPI session loading remains planned
+work.
 
 ---
 
@@ -136,7 +147,7 @@ uv run python -m release_flow --prompt "Add tests" \
 uv run python -m release_flow --continuous --model gpt-4o --auto-merge
 ```
 
-Budget and quota flags currently populate configuration only. Runtime admission
+Budget flags enforce admission for agent calls. Issue and pull request quota
 enforcement is planned separately.
 
 That's it — the agent will analyse your code, create branches, open PRs, wait for CI, and merge.

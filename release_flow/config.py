@@ -168,6 +168,7 @@ class OperatorConfig:
                 "prompts.txt",
                 "operator_prompts/",
                 "validation_report.txt",
+                ".release-flow/",
             ]
 
 
