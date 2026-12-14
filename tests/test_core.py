@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch, MagicMock, AsyncMock
 import asyncio
 
+from release_flow.approval import ApprovalPolicy
 from release_flow.core import (
     _sanitize_branch_name,
     _sanitize_input,
@@ -247,7 +248,10 @@ def create_publication_flow(
     flow.budget_manager = BudgetManager(config.budget, flow.ledger)
     flow.approval_policy = Mock(mode="human")
     flow.approval_policy.authorize.return_value = True
+    flow.approval_policy.authorize_protected_changes.return_value = True
     flow.gh_repo = Mock()
+    flow.capture_candidate_diff = Mock(return_value="")
+    flow.get_candidate_changed_files = Mock(return_value=[])
     return flow
 
 
@@ -266,6 +270,29 @@ def test_capture_candidate_diff_includes_untracked_files(tmp_path):
 
     assert "new.py" in candidate_diff
     assert "+value = 2" in candidate_diff
+
+
+def test_get_candidate_changed_files_includes_renames_and_paths_with_spaces(tmp_path):
+    flow = object.__new__(ReleaseFlow)
+    flow.local_path = tmp_path
+    flow.run_git("init")
+    flow.run_git("config", "user.email", "test@example.com")
+    flow.run_git("config", "user.name", "Test")
+    (tmp_path / "tracked.py").write_text("value = 1\n", encoding="utf-8")
+    flow.run_git("add", "tracked.py")
+    flow.run_git("commit", "-m", "initial")
+    flow.run_git("mv", "tracked.py", "pyproject.toml")
+    spaced_path = tmp_path / "new dir" / "new file.py"
+    spaced_path.parent.mkdir()
+    spaced_path.write_text("value = 2\n", encoding="utf-8")
+
+    flow.capture_candidate_diff()
+
+    assert set(flow.get_candidate_changed_files()) == {
+        "tracked.py",
+        "pyproject.toml",
+        "new dir/new file.py",
+    }
 
 
 def test_run_prepublication_tests_returns_command_and_result(tmp_path):
@@ -584,6 +611,7 @@ async def test_given_ci_fails_when_iteration_finishes_then_iteration_is_unsucces
     flow.evaluate_and_implement = AsyncMock(
         return_value={"files_changed": ["file.py"], "summary": "change"}
     )
+    flow.get_candidate_changed_files.return_value = ["file.py"]
     flow.commit_changes = Mock(return_value=True)
     flow.push_branch = Mock()
     flow.create_pull_request = Mock(return_value=17)
@@ -611,6 +639,7 @@ async def test_given_operator_rejects_candidate_when_iteration_runs_then_publica
     flow.evaluate_and_implement = AsyncMock(
         return_value={"files_changed": ["file.py"], "summary": "change"}
     )
+    flow.get_candidate_changed_files.return_value = ["file.py"]
     flow.capture_candidate_diff = Mock(return_value="candidate diff")
     flow.run_prepublication_tests = Mock(return_value="pytest exit code: 0")
     flow.commit_changes = Mock(return_value=True)
@@ -637,6 +666,45 @@ async def test_given_operator_rejects_candidate_when_iteration_runs_then_publica
     flow.commit_changes.assert_not_called()
     flow.push_branch.assert_not_called()
     flow.create_pull_request.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_given_protected_path_rejected_when_iteration_runs_then_publication_is_blocked(
+    tmp_path, monkeypatch
+):
+    flow = create_publication_flow(tmp_path)
+    flow.config.approval_mode = "autonomous"
+    flow.approval_policy = ApprovalPolicy(
+        "autonomous", flow.ledger, flow.config.protected_paths
+    )
+    flow.budget_manager.begin_iteration = Mock()
+    flow.initialize_copilot = AsyncMock()
+    flow.ensure_clean_state = Mock()
+    flow.create_branch = Mock(return_value="feature/test")
+    flow.evaluate_and_implement = AsyncMock(
+        return_value={"files_changed": ["pyproject.toml"], "summary": "change"}
+    )
+    flow.get_candidate_changed_files.return_value = ["pyproject.toml"]
+    flow.commit_changes = Mock(return_value=True)
+    flow.push_branch = Mock()
+    flow.create_pull_request = Mock(return_value=17)
+    flow.close_copilot = AsyncMock()
+    flow.operator = None
+    monkeypatch.setattr("builtins.input", lambda prompt: "no")
+
+    result = await flow.run_single_iteration("prompt")
+
+    assert result["success"] is False
+    assert "approval was rejected" in result["error"]
+    flow.commit_changes.assert_not_called()
+    flow.push_branch.assert_not_called()
+    flow.create_pull_request.assert_not_called()
+    approval = flow.ledger.restore().approvals[0]
+    assert (approval.action, approval.approved, approval.actor) == (
+        "protected_path_change",
+        False,
+        "human",
+    )
 
 
 @pytest.mark.asyncio

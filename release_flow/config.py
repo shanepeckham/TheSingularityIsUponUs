@@ -6,8 +6,17 @@ making it easy to customize for different projects.
 """
 
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Literal, Optional, Callable
+
+DEFAULT_PROTECTED_PATHS = (
+    "release_flow/**",
+    ".github/workflows/**",
+    "dah.json",
+    "specs/**/state.json",
+    "pyproject.toml",
+    "uv.lock",
+)
 
 
 @dataclass
@@ -235,6 +244,9 @@ class ReleaseFlowConfig:
     approval_mode: Literal["autonomous", "human"] = "autonomous"
     """Approval policy for issue, pull-request, and merge actions."""
 
+    protected_paths: list[str] = field(default_factory=list)
+    """Additional repository-relative glob patterns requiring human approval."""
+
     operator: OperatorConfig = field(default_factory=OperatorConfig)
     """Operator (LLM-as-judge / product owner) configuration."""
     
@@ -259,6 +271,25 @@ class ReleaseFlowConfig:
         if self.approval_mode not in {"autonomous", "human"}:
             raise ValueError("approval_mode must be 'autonomous' or 'human'")
         
+        if not isinstance(self.protected_paths, list):
+            raise ValueError("protected_paths must be a list of relative glob patterns")
+        for pattern in self.protected_paths:
+            if (
+                not isinstance(pattern, str)
+                or not pattern
+                or pattern != pattern.strip()
+                or "\\" in pattern
+                or any(part in {"", ".", ".."} for part in pattern.split("/"))
+                or PurePosixPath(pattern).is_absolute()
+            ):
+                raise ValueError(
+                    "protected_paths entries must be non-empty repository-relative POSIX "
+                    "glob patterns without '.' or '..' segments"
+                )
+        self.protected_paths = list(
+            dict.fromkeys((*DEFAULT_PROTECTED_PATHS, *self.protected_paths))
+        )
+
         # Validate repository format
         if self.repo:
             import re

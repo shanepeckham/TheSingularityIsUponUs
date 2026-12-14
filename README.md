@@ -176,6 +176,14 @@ or pull-request creation and after CI passes before a merge. Each approval or
 rejection is written to the run ledger before the requested action; rejecting
 an issue or PR also releases its reserved quota slot.
 
+Changes matching protected paths always require human approval before commit
+or publication, even in autonomous mode. The built-in repository-relative
+patterns are `release_flow/**`, `.github/workflows/**`, `dah.json`,
+`specs/**/state.json`, `pyproject.toml`, and `uv.lock`. Configure additional
+POSIX glob patterns with `ReleaseFlowConfig(protected_paths=[...])`; `*`
+matches within one path segment and `**` matches zero or more segments. The
+built-in patterns cannot be removed by configuration.
+
 ---
 
 ## Operator Setup (Optional)

@@ -7,7 +7,7 @@ import pytest
 from release_flow.approval import ApprovalPolicy
 from release_flow.budget import BudgetManager
 from release_flow.cli import create_parser
-from release_flow.config import ReleaseFlowConfig
+from release_flow.config import DEFAULT_PROTECTED_PATHS, ReleaseFlowConfig
 from release_flow.core import ReleaseFlow, ReleaseFlowError
 from release_flow.ledger import RunLedger
 
@@ -195,3 +195,67 @@ def test_cli_and_config_select_approval_mode():
 
     with pytest.raises(ValueError, match="approval_mode"):
         ReleaseFlowConfig(approval_mode="automatic")
+
+
+@pytest.mark.parametrize("mode", ["autonomous", "human"])
+def test_protected_paths_require_human_approval_in_every_mode(tmp_path, monkeypatch, mode):
+    flow = create_approval_flow(tmp_path, mode)
+    monkeypatch.setattr("builtins.input", lambda prompt: "yes")
+
+    assert flow.approval_policy.authorize_protected_changes(["release_flow/core.py", "README.md"])
+
+    approval = flow.ledger.restore().approvals[0]
+    assert (approval.action, approval.approved, approval.actor) == (
+        "protected_path_change",
+        True,
+        "human",
+    )
+
+
+def test_unprotected_paths_do_not_prompt_or_record_approval(tmp_path, monkeypatch):
+    flow = create_approval_flow(tmp_path, "autonomous")
+    monkeypatch.setattr("builtins.input", Mock(side_effect=AssertionError("unexpected prompt")))
+
+    assert flow.approval_policy.authorize_protected_changes(["README.md"])
+    assert flow.ledger.restore().approvals == ()
+
+
+def test_protected_path_globs_match_recursive_directories(tmp_path, monkeypatch):
+    flow = create_approval_flow(tmp_path, "autonomous")
+    flow.config.protected_paths = ["specs/**/state.json"]
+    flow.approval_policy = ApprovalPolicy("autonomous", flow.ledger, flow.config.protected_paths)
+    monkeypatch.setattr("builtins.input", lambda prompt: "yes")
+
+    assert flow.approval_policy.authorize_protected_changes(["specs/agentic-sdlc/state.json"])
+    approval = flow.ledger.restore().approvals[0]
+    assert approval.action == "protected_path_change"
+
+
+def test_single_star_does_not_match_across_directory_segments(tmp_path, monkeypatch):
+    flow = create_approval_flow(tmp_path, "autonomous")
+    flow.approval_policy = ApprovalPolicy("autonomous", flow.ledger, ["infra/*.bicep"])
+    monkeypatch.setattr("builtins.input", Mock(side_effect=AssertionError("unexpected prompt")))
+
+    assert flow.approval_policy.authorize_protected_changes(["infra/modules/network.bicep"])
+    assert flow.ledger.restore().approvals == ()
+
+
+def test_config_accepts_custom_relative_protected_path_patterns():
+    config = ReleaseFlowConfig(protected_paths=["infra/**/*.bicep"])
+
+    assert config.protected_paths == [
+        *DEFAULT_PROTECTED_PATHS,
+        "infra/**/*.bicep",
+    ]
+
+
+def test_config_keeps_required_protected_paths_when_custom_paths_are_empty():
+    config = ReleaseFlowConfig(protected_paths=[])
+
+    assert config.protected_paths == list(DEFAULT_PROTECTED_PATHS)
+
+
+@pytest.mark.parametrize("pattern", ["", "../secrets", "/absolute/path", "a\\b"])
+def test_config_rejects_invalid_protected_path_patterns(pattern):
+    with pytest.raises(ValueError, match="protected_paths"):
+        ReleaseFlowConfig(protected_paths=[pattern])

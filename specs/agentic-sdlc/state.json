@@ -7,14 +7,15 @@
   "created": "2026-12-12",
   "updated": "2026-12-14",
   "guidance": "full",
-  "next": "T-008 complete. Say 'next' to implement T-009 (protected-path approval gates).",
+  "next": "T-009 complete. Say 'next' to implement T-010 (Harness plugin session loading).",
   "decisions": [
     "DEC-001: Both spend/usage and execution budgets.",
     "DEC-002: Premium requests per run; defaults 100 requests, 60 calls, 120 min, 5 iterations, 5 issues, 3 PRs.",
     "DEC-003: Python controller + Copilot SDK sessions loading the Harness plugin.",
     "DEC-004: Autonomous mode opens issues/PRs, never merges; protected paths need a human.",
     "DEC-005: Rollout 2027-03-31; 0 overruns over >=10 runs, 0 failed-CI releases, >=3 Refs PRs.",
-    "DEC-006: User selected a fixed 1.0 premium-request reservation per agent call; one call may overrun it, and missing usage blocks later calls."
+    "DEC-006: User selected a fixed 1.0 premium-request reservation per agent call; one call may overrun it, and missing usage blocks later calls.",
+    "DEC-007: User chose repository-relative POSIX glob patterns for protected paths with built-in control-surface defaults."
   ],
   "blockers": [],
   "follow_ups": [

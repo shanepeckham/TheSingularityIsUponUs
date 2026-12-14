@@ -344,7 +344,11 @@ class ReleaseFlow:
             directory=self.local_path / ".release-flow",
         )
         self.budget_manager = BudgetManager(config.budget, self.ledger)
-        self.approval_policy = ApprovalPolicy(config.approval_mode, self.ledger)
+        self.approval_policy = ApprovalPolicy(
+            config.approval_mode,
+            self.ledger,
+            config.protected_paths,
+        )
         
         # Use default prompts if none provided
         if not config.prompts:
@@ -752,6 +756,15 @@ Run ID: {self.run_id}
             raise GitOperationError("Git did not return text for the candidate diff.")
         return candidate_diff
 
+    def get_candidate_changed_files(self) -> list[str]:
+        """Return changed repository-relative paths, including rename sources."""
+        output = self.run_git(
+            "diff", "--name-only", "--no-renames", "-z", "HEAD"
+        ).stdout
+        if not isinstance(output, str):
+            raise GitOperationError("Git did not return text for changed candidate paths.")
+        return [path for path in output.split("\0") if path]
+
     def run_prepublication_tests(self) -> str:
         """Run the project test suite on the candidate and return its evidence."""
         command = [sys.executable, "-m", "pytest", "-v", "--tb=short"]
@@ -1131,16 +1144,17 @@ Run ID: {self.run_id}
             
             changes = await self.evaluate_and_implement(prompt)
             result["summary"] = changes["summary"]
-            result["files_changed"] = changes["files_changed"]
+            candidate_diff = self.capture_candidate_diff()
+            candidate_files = self.get_candidate_changed_files()
+            result["files_changed"] = candidate_files
 
             if self.operator and self.config.operator.judge_after_iteration:
-                candidate_diff = self.capture_candidate_diff()
                 test_evidence = self.run_prepublication_tests()
                 judgement = await self.operator.post_iteration_review(
                     {
                         "prompt": prompt,
                         "summary": changes["summary"],
-                        "files_changed": changes["files_changed"],
+                        "files_changed": candidate_files,
                         "candidate_diff": candidate_diff,
                         "test_evidence": test_evidence,
                     }
@@ -1152,8 +1166,13 @@ Run ID: {self.run_id}
                     raise ReleaseFlowError(
                         "Operator judgement did not pass; publication is blocked."
                     )
+
+            if not self.approval_policy.authorize_protected_changes(candidate_files):
+                raise ReleaseFlowError(
+                    "Human approval was rejected; protected changes were not published."
+                )
             
-            if self.commit_changes(prompt, changes["files_changed"]):
+            if self.commit_changes(prompt, candidate_files):
                 self.push_branch(branch_name)
                 
                 pr_number = self.create_pull_request(
