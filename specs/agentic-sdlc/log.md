@@ -39,3 +39,4 @@
 
 ## 2026-12-14 T-010
 - Change: Added configurable plugin-root loading for all DAH agents and skills, shared rules, and the bundled local MCP server; wired session options and DAH workflow guidance into authoring sessions; persisted loaded assets and load failures. Invalid local assets fail before budget admission or Operator work; SDK session-creation failures are recorded, block CLI fallback, and stop continuous retries. Checks: focused Harness/core/config/ledger tests (118 passed); full suite (205 passed); local probe loaded 8 agents and 10 skills from the supplied plugin; Black, isolated Ruff, mypy for Harness/ledger, `git diff --check`, and `dah check` passed. Deviation: live SDK spike is deferred because it would transmit repository context to an external model; F-009 remains.
+- Traceability: Implementation commit `5c4bdd5`; this follow-up records the parser-recognized `Refs` trailer without rewriting implementation history.
