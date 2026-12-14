@@ -99,6 +99,57 @@ class TestRunLedger:
 
         assert snapshot.pending_reservations[0].reservation_id == "call-1"
 
+    def test_given_interrupted_publication_when_restored_then_quota_remains_reserved(
+        self, tmp_path
+    ):
+        ledger = RunLedger("run-publication", directory=tmp_path)
+        ledger.record_publication_reservation(
+            action="pull_request",
+            reservation_id="publication-1",
+        )
+
+        resumed = RunLedger("run-publication", directory=tmp_path).restore()
+
+        assert resumed.pull_request_count == 1
+        assert resumed.pending_publications[0].reservation_id == "publication-1"
+
+    def test_given_publication_reservation_when_created_then_restores_identifier_once(
+        self, tmp_path
+    ):
+        ledger = RunLedger("run-publication-result", directory=tmp_path)
+        ledger.record_publication_reservation(
+            action="issue",
+            reservation_id="publication-1",
+        )
+        ledger.record_publication_created(
+            action="issue",
+            reservation_id="publication-1",
+            identifier="issue-17",
+        )
+
+        snapshot = RunLedger("run-publication-result", directory=tmp_path).restore()
+
+        assert snapshot.issue_count == 1
+        assert snapshot.issue_ids == ("issue-17",)
+        assert snapshot.pending_publications == ()
+
+    def test_given_publication_refusal_when_recorded_then_writes_durable_event(self, tmp_path):
+        ledger = RunLedger("run-publication-refusal", directory=tmp_path)
+
+        ledger.record_publication_refusal(
+            action="issue",
+            configured_limit=0,
+            observed_count=0,
+        )
+
+        record = json.loads(ledger.path.read_text(encoding="utf-8").splitlines()[0])
+        assert record["event_type"] == "publication_refused"
+        assert record["payload"] == {
+            "action": "issue",
+            "configured_limit": 0,
+            "observed_count": 0,
+        }
+
     def test_given_recorded_events_when_appended_then_writes_durable_jsonl(self, tmp_path):
         ledger = RunLedger("run-3", directory=tmp_path)
         ledger.record_issue("issue-31")

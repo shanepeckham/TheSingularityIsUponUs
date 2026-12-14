@@ -21,6 +21,10 @@ _EVENT_TYPES = {
     "usage_unknown",
     "issue_created",
     "pull_request_created",
+    "publication_reserved",
+    "publication_created",
+    "publication_released",
+    "publication_refused",
     "approval",
 }
 
@@ -49,6 +53,14 @@ class CallReservation:
 
 
 @dataclass(frozen=True)
+class PublicationReservation:
+    """Persisted quota held while an issue or pull request is being created."""
+
+    reservation_id: str
+    action: str
+
+
+@dataclass(frozen=True)
 class LedgerSnapshot:
     """Aggregated state restored from a run ledger."""
 
@@ -57,6 +69,7 @@ class LedgerSnapshot:
     runtime_seconds: float = 0.0
     issue_ids: tuple[str, ...] = ()
     pull_request_ids: tuple[str, ...] = ()
+    pending_publications: tuple[PublicationReservation, ...] = ()
     approvals: tuple[ApprovalRecord, ...] = ()
     pending_reservations: tuple[CallReservation, ...] = ()
     usage_unknown: bool = False
@@ -65,13 +78,17 @@ class LedgerSnapshot:
 
     @property
     def issue_count(self) -> int:
-        """Return the number of unique issue identifiers recorded."""
-        return len(self.issue_ids)
+        """Return created issues plus unresolved issue reservations."""
+        return len(self.issue_ids) + sum(
+            reservation.action == "issue" for reservation in self.pending_publications
+        )
 
     @property
     def pull_request_count(self) -> int:
-        """Return the number of unique pull request identifiers recorded."""
-        return len(self.pull_request_ids)
+        """Return created pull requests plus unresolved reservations."""
+        return len(self.pull_request_ids) + sum(
+            reservation.action == "pull_request" for reservation in self.pending_publications
+        )
 
 
 @dataclass(frozen=True)
@@ -235,6 +252,91 @@ class RunLedger:
         """Persist a created pull request identifier before taking another action."""
         self._record_identifier("pull_request_created", pull_request_id)
 
+    def record_publication_reservation(self, *, action: str, reservation_id: str) -> None:
+        """Persist a quota reservation before requesting an external publication."""
+        _validate_publication_action(action)
+        _validate_nonempty_text("reservation_id", reservation_id)
+        reservation_id = reservation_id.strip()
+        with self._lock:
+            if any(
+                event.event_type == "publication_reserved"
+                and event.payload["reservation_id"] == reservation_id
+                for event in self._events
+            ):
+                raise ValueError(f"publication reservation already recorded: {reservation_id}")
+            self._append_locked(
+                "publication_reserved",
+                {"action": action, "reservation_id": reservation_id},
+            )
+
+    def record_publication_created(
+        self, *, action: str, reservation_id: str, identifier: str
+    ) -> None:
+        """Settle a publication reservation with the created GitHub identifier."""
+        _validate_publication_action(action)
+        _validate_nonempty_text("reservation_id", reservation_id)
+        _validate_nonempty_text("identifier", identifier)
+        reservation_id = reservation_id.strip()
+        identifier = identifier.strip()
+        with self._lock:
+            self._ensure_pending_publication(action, reservation_id)
+            identifier_event = "issue_created" if action == "issue" else "pull_request_created"
+            if any(
+                (event.event_type == identifier_event and event.payload["identifier"] == identifier)
+                or (
+                    event.event_type == "publication_created"
+                    and event.payload["action"] == action
+                    and event.payload["identifier"] == identifier
+                )
+                for event in self._events
+            ):
+                raise ValueError(f"{identifier_event} identifier already recorded: {identifier}")
+            self._append_locked(
+                "publication_created",
+                {
+                    "action": action,
+                    "reservation_id": reservation_id,
+                    "identifier": identifier,
+                },
+            )
+
+    def release_publication_reservation(
+        self, *, action: str, reservation_id: str, reason: str
+    ) -> None:
+        """Release quota only when the external service confirms no creation."""
+        _validate_publication_action(action)
+        _validate_nonempty_text("reservation_id", reservation_id)
+        _validate_nonempty_text("reason", reason)
+        reservation_id = reservation_id.strip()
+        with self._lock:
+            self._ensure_pending_publication(action, reservation_id)
+            self._append_locked(
+                "publication_released",
+                {
+                    "action": action,
+                    "reservation_id": reservation_id,
+                    "reason": reason.strip(),
+                },
+            )
+
+    def record_publication_refusal(
+        self, *, action: str, configured_limit: int, observed_count: int
+    ) -> None:
+        """Record a publication refused because its configured quota is exhausted."""
+        _validate_publication_action(action)
+        _validate_nonnegative_int("configured_limit", configured_limit)
+        _validate_nonnegative_int("observed_count", observed_count)
+        if observed_count < configured_limit:
+            raise ValueError("observed_count must meet or exceed configured_limit")
+        self._append(
+            "publication_refused",
+            {
+                "action": action,
+                "configured_limit": configured_limit,
+                "observed_count": observed_count,
+            },
+        )
+
     def record_approval(self, *, action: str, approved: bool, actor: str) -> None:
         """Persist an approval or rejection decision.
 
@@ -264,6 +366,8 @@ class RunLedger:
         runtime_seconds = 0.0
         issue_ids: list[str] = []
         pull_request_ids: list[str] = []
+        pending_publications: dict[str, PublicationReservation] = {}
+        publication_reservation_ids: set[str] = set()
         approvals: list[ApprovalRecord] = []
         pending_reservations: dict[str, CallReservation] = {}
         reservation_ids: set[str] = set()
@@ -314,6 +418,28 @@ class RunLedger:
                 issue_ids.append(_payload_text(event.payload, "identifier"))
             elif event.event_type == "pull_request_created":
                 pull_request_ids.append(_payload_text(event.payload, "identifier"))
+            elif event.event_type == "publication_reserved":
+                reservation_id = _payload_text(event.payload, "reservation_id")
+                if reservation_id in publication_reservation_ids:
+                    raise LedgerCorruptionError(
+                        f"{self.path}: publication reservation identifier is duplicated"
+                    )
+                publication_reservation_ids.add(reservation_id)
+                pending_publications[reservation_id] = PublicationReservation(
+                    reservation_id=reservation_id,
+                    action=_payload_text(event.payload, "action"),
+                )
+            elif event.event_type == "publication_created":
+                self._settle_publication(
+                    event,
+                    pending_publications,
+                    issue_ids,
+                    pull_request_ids,
+                )
+            elif event.event_type == "publication_released":
+                self._release_publication(event, pending_publications)
+            elif event.event_type == "publication_refused":
+                continue
             else:
                 approvals.append(
                     ApprovalRecord(
@@ -329,12 +455,60 @@ class RunLedger:
             runtime_seconds=runtime_seconds,
             issue_ids=tuple(issue_ids),
             pull_request_ids=tuple(pull_request_ids),
+            pending_publications=tuple(pending_publications.values()),
             approvals=tuple(approvals),
             pending_reservations=tuple(pending_reservations.values()),
             usage_unknown=usage_unknown,
             first_event_timestamp=self._events[0].timestamp if self._events else None,
             iteration_count=iteration_count,
         )
+
+    def _ensure_pending_publication(self, action: str, reservation_id: str) -> None:
+        pending_action: str | None = None
+        for event in self._events:
+            if event.event_type == "publication_reserved":
+                if event.payload["reservation_id"] == reservation_id:
+                    pending_action = _payload_text(event.payload, "action")
+            elif event.event_type in {"publication_created", "publication_released"}:
+                if event.payload["reservation_id"] == reservation_id:
+                    pending_action = None
+        if pending_action != action:
+            raise ValueError(f"no pending {action} publication reservation: {reservation_id}")
+
+    def _settle_publication(
+        self,
+        event: _LedgerEvent,
+        pending_publications: dict[str, PublicationReservation],
+        issue_ids: list[str],
+        pull_request_ids: list[str],
+    ) -> None:
+        reservation_id = _payload_text(event.payload, "reservation_id")
+        action = _payload_text(event.payload, "action")
+        reservation = pending_publications.get(reservation_id)
+        if reservation is None or reservation.action != action:
+            raise LedgerCorruptionError(
+                f"{self.path}: publication result has no matching reservation"
+            )
+        del pending_publications[reservation_id]
+        identifiers = issue_ids if action == "issue" else pull_request_ids
+        identifier = _payload_text(event.payload, "identifier")
+        if identifier in identifiers:
+            raise LedgerCorruptionError(f"{self.path}: publication identifier is duplicated")
+        identifiers.append(identifier)
+
+    def _release_publication(
+        self,
+        event: _LedgerEvent,
+        pending_publications: dict[str, PublicationReservation],
+    ) -> None:
+        reservation_id = _payload_text(event.payload, "reservation_id")
+        action = _payload_text(event.payload, "action")
+        reservation = pending_publications.get(reservation_id)
+        if reservation is None or reservation.action != action:
+            raise LedgerCorruptionError(
+                f"{self.path}: publication release has no matching reservation"
+            )
+        del pending_publications[reservation_id]
 
     def _record_reservation_result(
         self,
@@ -361,9 +535,15 @@ class RunLedger:
     def _record_identifier(self, event_type: str, identifier: str) -> None:
         _validate_nonempty_text("identifier", identifier)
         value = identifier.strip()
+        action = "issue" if event_type == "issue_created" else "pull_request"
         with self._lock:
             if any(
-                event.event_type == event_type and event.payload["identifier"] == value
+                (event.event_type == event_type and event.payload["identifier"] == value)
+                or (
+                    event.event_type == "publication_created"
+                    and event.payload["action"] == action
+                    and event.payload["identifier"] == value
+                )
                 for event in self._events
             ):
                 raise ValueError(f"{event_type} identifier already recorded: {value}")
@@ -506,6 +686,10 @@ def _validate_payload(
         "usage_unknown": {"reservation_id", "agent_calls", "runtime_seconds", "reason"},
         "issue_created": {"identifier"},
         "pull_request_created": {"identifier"},
+        "publication_reserved": {"action", "reservation_id"},
+        "publication_created": {"action", "reservation_id", "identifier"},
+        "publication_released": {"action", "reservation_id", "reason"},
+        "publication_refused": {"action", "configured_limit", "observed_count"},
         "approval": {"action", "approved", "actor"},
     }[event_type]
     if set(payload) != expected_fields:
@@ -537,6 +721,27 @@ def _validate_payload(
     elif event_type in {"issue_created", "pull_request_created"}:
         if not _is_nonempty_text(payload["identifier"]):
             raise LedgerCorruptionError(f"{path}:{sequence}: identifier must be non-empty text")
+    elif event_type in {"publication_reserved", "publication_created", "publication_released"}:
+        if (
+            not _is_publication_action(payload["action"])
+            or not _is_nonempty_text(payload["reservation_id"])
+            or (
+                event_type == "publication_created" and not _is_nonempty_text(payload["identifier"])
+            )
+            or (event_type == "publication_released" and not _is_nonempty_text(payload["reason"]))
+        ):
+            raise LedgerCorruptionError(f"{path}:{sequence}: invalid publication values")
+    elif event_type == "publication_refused":
+        configured_limit = payload["configured_limit"]
+        observed_count = payload["observed_count"]
+        if (
+            not _is_publication_action(payload["action"])
+            or type(configured_limit) is not int
+            or configured_limit < 0
+            or type(observed_count) is not int
+            or observed_count < configured_limit
+        ):
+            raise LedgerCorruptionError(f"{path}:{sequence}: invalid publication refusal values")
     elif event_type == "approval" and (
         not _is_nonempty_text(payload["action"])
         or type(payload["approved"]) is not bool
@@ -594,6 +799,15 @@ def _validate_usage_values(
 def _validate_nonempty_text(name: str, value: str) -> None:
     if not _is_nonempty_text(value):
         raise ValueError(f"{name} must be non-empty text")
+
+
+def _is_publication_action(value: object) -> bool:
+    return isinstance(value, str) and value in {"issue", "pull_request"}
+
+
+def _validate_publication_action(value: str) -> None:
+    if not _is_publication_action(value):
+        raise ValueError("action must be 'issue' or 'pull_request'")
 
 
 def _payload_int(payload: dict[str, object], name: str) -> int:

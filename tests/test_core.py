@@ -2,9 +2,11 @@
 Comprehensive unit tests for core.py module.
 """
 
+import json
 import pytest
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch, MagicMock, AsyncMock
 import asyncio
 
@@ -21,7 +23,9 @@ from release_flow.core import (
     PROperationError,
     copilot_session,
 )
-from release_flow.config import ReleaseFlowConfig
+from release_flow.budget import BudgetLimitError, BudgetManager
+from release_flow.config import BudgetConfig, ReleaseFlowConfig
+from release_flow.ledger import RunLedger
 
 
 class TestSanitization:
@@ -219,6 +223,110 @@ class TestReleaseFlowInit:
         
         flow = ReleaseFlow(config_dict)
         assert flow.repo == "owner/repo"
+
+
+def create_publication_flow(
+    tmp_path,
+    *,
+    max_issues=5,
+    max_pull_requests=3,
+):
+    config = ReleaseFlowConfig(
+        repo="owner/repo",
+        local_path=tmp_path,
+        budget=BudgetConfig(
+            max_issues=max_issues,
+            max_pull_requests=max_pull_requests,
+        ),
+    )
+    flow = object.__new__(ReleaseFlow)
+    flow.config = config
+    flow.run_id = "quota-test"
+    flow.ledger = RunLedger("quota-test", directory=tmp_path)
+    flow.budget_manager = BudgetManager(config.budget, flow.ledger)
+    flow.gh_repo = Mock()
+    return flow
+
+
+class TestPublicationQuotas:
+    def test_given_issue_quota_is_zero_when_creation_requested_then_refuses_and_records(
+        self, tmp_path
+    ):
+        flow = create_publication_flow(tmp_path, max_issues=0)
+
+        with pytest.raises(BudgetLimitError, match="max_issues"):
+            flow.create_issue("title", "body")
+
+        flow.gh_repo.create_issue.assert_not_called()
+        refusal = json.loads(flow.ledger.path.read_text(encoding="utf-8").splitlines()[0])
+        assert refusal["event_type"] == "publication_refused"
+        assert refusal["payload"]["action"] == "issue"
+
+    def test_given_issue_quota_available_when_issue_created_then_refuses_the_next_issue(
+        self, tmp_path
+    ):
+        flow = create_publication_flow(tmp_path, max_issues=1)
+        flow.gh_repo.create_issue.return_value = SimpleNamespace(number=23)
+
+        assert flow.create_issue("title", "body") == 23
+        with pytest.raises(BudgetLimitError, match="max_issues"):
+            flow.create_issue("another title", "another body")
+
+        flow.gh_repo.create_issue.assert_called_once_with(title="title", body="body")
+        snapshot = RunLedger("quota-test", directory=tmp_path).restore()
+        assert snapshot.issue_count == 1
+        assert snapshot.issue_ids == ("23",)
+
+    def test_given_github_rejects_issue_when_creation_fails_then_releases_quota(
+        self, tmp_path, monkeypatch
+    ):
+        class GithubRejected(Exception):
+            status = 422
+
+        monkeypatch.setattr("release_flow.core.GithubException", GithubRejected)
+        flow = create_publication_flow(tmp_path, max_issues=1)
+        flow.gh_repo.create_issue.side_effect = GithubRejected("invalid issue")
+
+        with pytest.raises(ReleaseFlowError, match="Failed to create issue"):
+            flow.create_issue("title", "body")
+
+        assert flow.ledger.restore().issue_count == 0
+
+    def test_given_issue_creation_outcome_is_unknown_when_retried_then_reservation_blocks(
+        self, tmp_path, monkeypatch
+    ):
+        class GithubRejected(Exception):
+            status = 422
+
+        monkeypatch.setattr("release_flow.core.GithubException", GithubRejected)
+        flow = create_publication_flow(tmp_path, max_issues=1)
+        flow.gh_repo.create_issue.side_effect = TimeoutError("request timed out")
+
+        with pytest.raises(TimeoutError, match="request timed out"):
+            flow.create_issue("title", "body")
+        with pytest.raises(BudgetLimitError, match="max_issues"):
+            flow.create_issue("title", "body")
+
+        assert flow.gh_repo.create_issue.call_count == 1
+        assert flow.ledger.restore().issue_count == 1
+
+    def test_given_pull_request_quota_is_reached_when_creation_requested_then_refuses(
+        self, tmp_path
+    ):
+        flow = create_publication_flow(tmp_path, max_pull_requests=1)
+        flow.gh_repo.create_pull.return_value = SimpleNamespace(
+            number=17,
+            html_url="https://example.test/pull/17",
+        )
+
+        assert flow.create_pull_request("branch", "prompt", "summary") == 17
+        with pytest.raises(BudgetLimitError, match="max_pull_requests"):
+            flow.create_pull_request("branch-2", "prompt", "summary")
+
+        flow.gh_repo.create_pull.assert_called_once()
+        snapshot = RunLedger("quota-test", directory=tmp_path).restore()
+        assert snapshot.pull_request_count == 1
+        assert snapshot.pull_request_ids == ("17",)
 
 
 @pytest.mark.asyncio

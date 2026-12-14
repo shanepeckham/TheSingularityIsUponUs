@@ -74,6 +74,25 @@ def create_manager(tmp_path, clock, **budget):
     )
 
 
+def test_given_interrupted_publication_when_manager_resumes_then_quota_stays_reserved(
+    tmp_path,
+):
+    config = BudgetConfig(max_issues=1)
+    ledger = RunLedger("publication-budget", directory=tmp_path)
+    manager = BudgetManager(config, ledger)
+    manager.reserve_publication("issue")
+
+    resumed = BudgetManager(
+        config,
+        RunLedger("publication-budget", directory=tmp_path),
+    )
+
+    with pytest.raises(BudgetLimitError, match="max_issues"):
+        resumed.reserve_publication("issue")
+
+    assert resumed.ledger.restore().issue_count == 1
+
+
 @pytest.mark.asyncio
 async def test_given_usage_event_when_call_completes_then_settles_fractional_usage(tmp_path):
     clock = FakeClock()

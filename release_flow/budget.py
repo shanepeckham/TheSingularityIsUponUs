@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import math
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
-from typing import Awaitable, Callable, NoReturn, Protocol
+from typing import Awaitable, Callable, Literal, NoReturn, Protocol
 
 from .config import BudgetConfig
 from .ledger import LedgerSnapshot, RunLedger
+
+PublicationAction = Literal["issue", "pull_request"]
 
 
 class BudgetLimitError(RuntimeError):
@@ -77,8 +80,47 @@ class BudgetManager:
         self.config = config
         self.ledger = ledger
         self._clock = clock
+        self._publication_lock = threading.Lock()
         snapshot = ledger.restore()
         self._started_monotonic = self._restored_start(snapshot)
+
+    def reserve_publication(self, action: PublicationAction) -> str:
+        """Reserve one issue or pull request slot before calling GitHub.
+
+        An unresolved reservation continues to count against its quota after
+        restart, preventing an interrupted request from admitting another one.
+        """
+        if action == "issue":
+            limit_name = "max_issues"
+            limit = self.config.max_issues
+            count_name = "issue_count"
+        elif action == "pull_request":
+            limit_name = "max_pull_requests"
+            limit = self.config.max_pull_requests
+            count_name = "pull_request_count"
+        else:
+            raise ValueError("action must be 'issue' or 'pull_request'")
+
+        with self._publication_lock:
+            count = getattr(self.ledger.restore(), count_name)
+            if count >= limit:
+                self.ledger.record_publication_refusal(
+                    action=action,
+                    configured_limit=limit,
+                    observed_count=count,
+                )
+                raise BudgetLimitError(
+                    limit_name,
+                    f"Quota limit {limit_name} reached ({count} / {limit}); "
+                    f"{action.replace('_', ' ')} creation was refused.",
+                )
+
+            reservation_id = uuid.uuid4().hex
+            self.ledger.record_publication_reservation(
+                action=action,
+                reservation_id=reservation_id,
+            )
+            return reservation_id
 
     @property
     def remaining_iterations(self) -> int:
