@@ -28,4 +28,4 @@
 
 ## 2026-12-14 T-007
 - Change: Operator review now receives the full candidate diff, changed-file list, and captured pytest command/output before commit or publication. Non-PASS and unavailable judgements block commit, push, PR creation, and merge; legacy custom judge templates still receive the evidence. Checks: `.venv/bin/pytest tests/test_operator.py tests/test_core.py -q` (72 passed); `.venv/bin/pytest -q` (174 passed); isolated Ruff excluding pre-existing F541/F401/F841/E722 findings; `git diff --check`; DAH check PASS. Mypy reports 16 existing errors in `core.py` and `judge.py`; Black reports all changed Python files were already unformatted at HEAD. Deviation: none.
-- Traceability: T-007 implementation commit carries `Refs: agentic-sdlc/T-007`.
+- Traceability: Implementation commit `e583aec` carries the reference text outside the parser's trailer block; a follow-up records the recognized `Refs` trailer without rewriting history.
