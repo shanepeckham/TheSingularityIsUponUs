@@ -231,6 +231,9 @@ class ReleaseFlowConfig:
     
     copilot: CopilotConfig = field(default_factory=CopilotConfig)
     """Copilot SDK configuration."""
+
+    harness_plugin_path: Optional[Path] = None
+    """Optional path to the Disciplined AI Harness plugin root."""
     
     pr: PRConfig = field(default_factory=PRConfig)
     """Pull request configuration."""
@@ -267,6 +270,12 @@ class ReleaseFlowConfig:
         """Validate configuration after initialization."""
         if isinstance(self.local_path, str):
             self.local_path = Path(self.local_path)
+        if isinstance(self.harness_plugin_path, str):
+            self.harness_plugin_path = Path(self.harness_plugin_path)
+        elif self.harness_plugin_path is not None and not isinstance(
+            self.harness_plugin_path, Path
+        ):
+            raise ValueError("harness_plugin_path must be a filesystem path or None")
 
         if self.approval_mode not in {"autonomous", "human"}:
             raise ValueError("approval_mode must be 'autonomous' or 'human'")

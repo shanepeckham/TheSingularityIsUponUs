@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from release_flow.ledger import LedgerCorruptionError, RunLedger
+from release_flow.ledger import HarnessLoadRecord, LedgerCorruptionError, RunLedger
 
 
 class TestRunLedger:
@@ -41,6 +41,34 @@ class TestRunLedger:
             ("publish_pr", True, "reviewer"),
             ("merge_pr", False, "reviewer"),
         ]
+
+    def test_given_harness_load_events_when_reopened_then_restores_assets_and_failure(
+        self, tmp_path
+    ):
+        ledger = RunLedger("run-harness", directory=tmp_path)
+        ledger.record_harness_loaded(
+            plugin_path="/plugins/dah",
+            agents=("dah-prd-builder", "dah-rpi"),
+            skills=("dah-prd", "dah-rpi"),
+        )
+        ledger.record_harness_load_failed(
+            plugin_path="/plugins/missing",
+            reason="required PRD agent is missing",
+        )
+
+        snapshot = RunLedger("run-harness", directory=tmp_path).restore()
+
+        assert snapshot.harness_loads == (
+            HarnessLoadRecord(
+                plugin_path="/plugins/dah",
+                agents=("dah-prd-builder", "dah-rpi"),
+                skills=("dah-prd", "dah-rpi"),
+            ),
+            HarnessLoadRecord(
+                plugin_path="/plugins/missing",
+                failure_reason="required PRD agent is missing",
+            ),
+        )
 
     def test_given_call_reservation_when_settled_then_restores_fractional_usage(self, tmp_path):
         ledger = RunLedger("run-call", directory=tmp_path)

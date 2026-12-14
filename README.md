@@ -54,16 +54,26 @@ adds fail-closed CI and merge gates. T-008 adds autonomous and human approval
 modes, with all decisions recorded in the ledger.
 
 This workspace is initialized with [dah.json](dah.json). Harness initialization
-does **not** load the plugin into release-flow's Copilot SDK sessions; that
-bridge remains planned. T-006 makes CI fail closed: absent, failed, or unknown
-checks fail the iteration, and merges require passing checks for the same PR
-head SHA plus GitHub's explicit merged confirmation. Premium-request, agent-call,
-runtime, iteration, issue, and pull-request limits are recorded in the
-`.release-flow/` ledger.
+can be loaded into release-flow's primary Copilot SDK authoring session by
+setting `DAH_PLUGIN_PATH` to the plugin root or passing
+`--harness-plugin-path`. The loader supplies the plugin's custom agents,
+including DAH PRD Builder and DAH RPI, its skills and shared rules, and the
+local `dah` MCP server. Invalid local plugin assets stop the iteration before
+budget admission or agent work; a failed SDK session is recorded and never
+falls back to the CLI. Loaded assets and load failures are recorded in the
+`.release-flow/` ledger. The separate Operator judge does not receive the
+write-capable DAH MCP tools. If no plugin path is configured, release-flow
+continues without Harness integration.
+
+T-006 makes CI fail closed: absent, failed, or unknown checks fail the
+iteration, and merges require passing checks for the same PR head SHA plus
+GitHub's explicit merged confirmation. Premium-request, agent-call, runtime,
+iteration, issue, and pull-request limits are recorded in the `.release-flow/`
+ledger.
 Publication quota is reserved before each GitHub request; unresolved requests
 remain reserved after restart, and exhausted-quota refusals are recorded.
-Protected-path approvals and the Harness bridge remain planned work. Autonomous
-mode never merges; human mode prompts before each issue, pull request, and merge.
+DAH integration is opt-in when no plugin path is configured. Autonomous mode
+never merges; human mode prompts before each issue, pull request, and merge.
 
 Each SDK call reserves 1.0 premium-request unit, then settles against the SDK's
 reported cumulative usage. A call may exceed its reservation; once actual usage
@@ -75,20 +85,18 @@ pytest output before commit/push/PR creation; any verdict other than PASS blocks
 publication. Runtime admission reserves the configured call timeout; the SDK
 timeout is not a guaranteed cancellation of in-flight work.
 
-Install the supplied plugin through VS Code's **Chat: Install Plugin from
-Source**, using:
+For Copilot SDK integration, point release-flow at the supplied plugin root:
 
 ```text
-<path-to>/Disciplined-AI-Harness/plugins/disciplined-ai-harness
+DAH_PLUGIN_PATH=<path-to>/Disciplined-AI-Harness/plugins/disciplined-ai-harness
 ```
 
-Start a new session and verify that DAH PRD Builder, DAH RPI, hooks, and the
-`dah` MCP server are enabled. Use `dah_run` with the absolute project workspace
-and arguments `["status"]` to resume, then continue the RPI loop in manual mode.
-Only a human may approve requirements.
+The same path can be supplied with `--harness-plugin-path`. The plugin is
+loaded into new authoring sessions; use `dah_run` with the absolute project
+workspace and arguments `["status"]` to resume the project workflow. Only a
+human may approve requirements.
 
-The plugin's instruction-token budget is not a runtime spending cap. Harness
-PRD/RPI session loading remains planned work.
+The plugin's instruction-token budget is not a runtime spending cap.
 
 ---
 
@@ -119,6 +127,8 @@ Edit `.env`:
 GITHUB_TOKEN=your_token_here        # or run: gh auth login
 GITHUB_REPO_OWNER=your-username
 GITHUB_REPO_NAME=your-repo
+# Optional: enable the local Disciplined AI Harness plugin in SDK sessions
+DAH_PLUGIN_PATH=/path/to/Disciplined-AI-Harness/plugins/disciplined-ai-harness
 ```
 
 ### 3. Create prompts
@@ -149,7 +159,8 @@ uv run python -m release_flow --continuous -i 5
 uv run python -m release_flow --prompt "Add tests" \
   --max-premium-requests 100 --max-agent-calls 60 \
   --max-runtime-minutes 120 --budget-iterations 5 \
-  --max-issues 5 --max-pull-requests 3
+  --max-issues 5 --max-pull-requests 3 \
+  --harness-plugin-path /path/to/disciplined-ai-harness
 
 # Use a specific model and human approval before merges
 uv run python -m release_flow --continuous --model gpt-4o \

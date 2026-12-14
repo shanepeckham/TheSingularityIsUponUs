@@ -600,6 +600,47 @@ class TestCIGates:
 
 
 @pytest.mark.asyncio
+async def test_given_invalid_harness_plugin_when_iteration_starts_then_fails_before_sdk(
+    tmp_path,
+):
+    flow = create_publication_flow(tmp_path)
+    flow.config.harness_plugin_path = tmp_path / "missing-plugin"
+    flow.budget_manager.begin_iteration = Mock()
+    flow.initialize_copilot = AsyncMock()
+    flow.close_copilot = AsyncMock()
+
+    result = await flow.run_single_iteration("prompt")
+
+    assert result["success"] is False
+    assert "cannot be resolved" in result["error"]
+    assert result["fatal_stop_reason"] == "harness_plugin_load"
+    flow.budget_manager.begin_iteration.assert_not_called()
+    flow.initialize_copilot.assert_not_awaited()
+    failure = flow.ledger.restore().harness_loads[0]
+    assert failure.failure_reason == result["error"]
+
+
+@pytest.mark.asyncio
+async def test_given_invalid_harness_plugin_in_continuous_mode_then_run_stops_immediately(
+    tmp_path,
+):
+    flow = create_publication_flow(tmp_path)
+    flow.config.harness_plugin_path = tmp_path / "missing-plugin"
+    flow.config.continuous.max_iterations = 2
+    flow.config.continuous.delay_between_runs = 0
+    flow.config.operator.generate_prompts_before_run = True
+    flow.operator = SimpleNamespace(run_full_assessment=AsyncMock())
+    flow.budget_manager.begin_iteration = Mock()
+
+    results = await flow.run_continuous()
+
+    assert len(results) == 1
+    assert results[0]["fatal_stop_reason"] == "harness_plugin_load"
+    flow.operator.run_full_assessment.assert_not_awaited()
+    flow.budget_manager.begin_iteration.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_given_ci_fails_when_iteration_finishes_then_iteration_is_unsuccessful(
     tmp_path,
 ):

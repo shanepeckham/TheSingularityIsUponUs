@@ -219,6 +219,8 @@ class TestBudgetConfig:
                 "2",
                 "--max-pull-requests",
                 "1",
+                "--harness-plugin-path",
+                "/tmp/dah-plugin",
                 "--approval-mode",
                 "human",
             ],
@@ -229,6 +231,7 @@ class TestBudgetConfig:
 
         budget = captured["config"].budget
         assert captured["config"].approval_mode == "human"
+        assert captured["config"].harness_plugin_path == Path("/tmp/dah-plugin")
         assert (
             budget.max_premium_requests,
             budget.max_agent_calls,
@@ -276,8 +279,17 @@ class TestReleaseFlowConfig:
         config = ReleaseFlowConfig(
             repo="owner/repo",
             local_path=".",
+            harness_plugin_path="/tmp/dah-plugin",
         )
         assert isinstance(config.local_path, Path)
+        assert config.harness_plugin_path == Path("/tmp/dah-plugin")
+
+    def test_cli_uses_harness_plugin_environment_default(self, monkeypatch):
+        monkeypatch.setenv("DAH_PLUGIN_PATH", "/tmp/dah-plugin")
+
+        args = create_parser().parse_args([])
+
+        assert args.harness_plugin_path == "/tmp/dah-plugin"
     
     def test_negative_timeout_validation(self):
         """Test negative timeout validation."""

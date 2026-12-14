@@ -26,6 +26,8 @@ _EVENT_TYPES = {
     "publication_released",
     "publication_refused",
     "approval",
+    "harness_loaded",
+    "harness_load_failed",
 }
 
 
@@ -40,6 +42,16 @@ class ApprovalRecord:
     action: str
     approved: bool
     actor: str
+
+
+@dataclass(frozen=True)
+class HarnessLoadRecord:
+    """Harness assets loaded for a session, or the reason loading failed."""
+
+    plugin_path: str
+    agents: tuple[str, ...] = ()
+    skills: tuple[str, ...] = ()
+    failure_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -71,6 +83,7 @@ class LedgerSnapshot:
     pull_request_ids: tuple[str, ...] = ()
     pending_publications: tuple[PublicationReservation, ...] = ()
     approvals: tuple[ApprovalRecord, ...] = ()
+    harness_loads: tuple[HarnessLoadRecord, ...] = ()
     pending_reservations: tuple[CallReservation, ...] = ()
     usage_unknown: bool = False
     first_event_timestamp: str | None = None
@@ -359,6 +372,35 @@ class RunLedger:
             {"action": action.strip(), "approved": approved, "actor": actor.strip()},
         )
 
+    def record_harness_loaded(
+        self,
+        *,
+        plugin_path: str,
+        agents: tuple[str, ...] | list[str],
+        skills: tuple[str, ...] | list[str],
+    ) -> None:
+        """Persist the Harness assets attached to a Copilot SDK session."""
+        _validate_nonempty_text("plugin_path", plugin_path)
+        if not _is_nonempty_text_list(agents) or not _is_nonempty_text_list(skills):
+            raise ValueError("agents and skills must be non-empty sequences of non-empty text")
+        self._append(
+            "harness_loaded",
+            {
+                "plugin_path": plugin_path.strip(),
+                "agents": [agent.strip() for agent in agents],
+                "skills": [skill.strip() for skill in skills],
+            },
+        )
+
+    def record_harness_load_failed(self, *, plugin_path: str, reason: str) -> None:
+        """Persist why a configured Harness plugin could not be loaded."""
+        _validate_nonempty_text("plugin_path", plugin_path)
+        _validate_nonempty_text("reason", reason)
+        self._append(
+            "harness_load_failed",
+            {"plugin_path": plugin_path.strip(), "reason": reason.strip()},
+        )
+
     def restore(self) -> LedgerSnapshot:
         """Aggregate persisted events into state suitable for resuming a run."""
         premium_requests = 0.0
@@ -369,6 +411,7 @@ class RunLedger:
         pending_publications: dict[str, PublicationReservation] = {}
         publication_reservation_ids: set[str] = set()
         approvals: list[ApprovalRecord] = []
+        harness_loads: list[HarnessLoadRecord] = []
         pending_reservations: dict[str, CallReservation] = {}
         reservation_ids: set[str] = set()
         usage_unknown = False
@@ -440,7 +483,22 @@ class RunLedger:
                 self._release_publication(event, pending_publications)
             elif event.event_type == "publication_refused":
                 continue
-            else:
+            elif event.event_type == "harness_loaded":
+                harness_loads.append(
+                    HarnessLoadRecord(
+                        plugin_path=_payload_text(event.payload, "plugin_path"),
+                        agents=tuple(_payload_text_list(event.payload, "agents")),
+                        skills=tuple(_payload_text_list(event.payload, "skills")),
+                    )
+                )
+            elif event.event_type == "harness_load_failed":
+                harness_loads.append(
+                    HarnessLoadRecord(
+                        plugin_path=_payload_text(event.payload, "plugin_path"),
+                        failure_reason=_payload_text(event.payload, "reason"),
+                    )
+                )
+            elif event.event_type == "approval":
                 approvals.append(
                     ApprovalRecord(
                         action=_payload_text(event.payload, "action"),
@@ -457,6 +515,7 @@ class RunLedger:
             pull_request_ids=tuple(pull_request_ids),
             pending_publications=tuple(pending_publications.values()),
             approvals=tuple(approvals),
+            harness_loads=tuple(harness_loads),
             pending_reservations=tuple(pending_reservations.values()),
             usage_unknown=usage_unknown,
             first_event_timestamp=self._events[0].timestamp if self._events else None,
@@ -691,6 +750,8 @@ def _validate_payload(
         "publication_released": {"action", "reservation_id", "reason"},
         "publication_refused": {"action", "configured_limit", "observed_count"},
         "approval": {"action", "approved", "actor"},
+        "harness_loaded": {"plugin_path", "agents", "skills"},
+        "harness_load_failed": {"plugin_path", "reason"},
     }[event_type]
     if set(payload) != expected_fields:
         raise LedgerCorruptionError(f"{path}:{sequence}: payload fields do not match event")
@@ -748,6 +809,32 @@ def _validate_payload(
         or not _is_nonempty_text(payload["actor"])
     ):
         raise LedgerCorruptionError(f"{path}:{sequence}: invalid approval values")
+    elif event_type == "harness_loaded" and (
+        not _is_nonempty_text(payload["plugin_path"])
+        or not _is_nonempty_text_list(payload["agents"])
+        or not _is_nonempty_text_list(payload["skills"])
+    ):
+        raise LedgerCorruptionError(f"{path}:{sequence}: invalid Harness asset values")
+    elif event_type == "harness_load_failed" and (
+        not _is_nonempty_text(payload["plugin_path"]) or not _is_nonempty_text(payload["reason"])
+    ):
+        raise LedgerCorruptionError(f"{path}:{sequence}: invalid Harness failure values")
+
+
+def _is_nonempty_text_list(value: object) -> bool:
+    return (
+        isinstance(value, (list, tuple))
+        and bool(value)
+        and all(_is_nonempty_text(item) for item in value)
+        and len(value) == len(set(value))
+    )
+
+
+def _payload_text_list(payload: dict[str, object], key: str) -> list[str]:
+    value = payload[key]
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise LedgerCorruptionError(f"ledger payload field {key!r} must be a text list")
+    return value
 
 
 def _is_timezone_aware_timestamp(value: str) -> bool:

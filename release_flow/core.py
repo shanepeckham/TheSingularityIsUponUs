@@ -26,6 +26,7 @@ from typing import Optional, Dict, List, Any, Tuple
 
 from .approval import ApprovalPolicy
 from .budget import BudgetLimitError, BudgetManager
+from .harness import HarnessPlugin, HarnessPluginError, load_harness_plugin
 from .ledger import RunLedger
 
 # Configure logging
@@ -335,6 +336,8 @@ class ReleaseFlow:
         
         # Copilot client (initialized lazily)
         self.copilot_client = None
+        self._harness_plugin: HarnessPlugin | None = None
+        self._harness_load_attempted = False
         
         # Run tracking
         self.run_id = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -470,6 +473,25 @@ class ReleaseFlow:
                 logger.error(f"Error closing Copilot SDK: {e}")
             finally:
                 self.copilot_client = None
+
+    def _prepare_harness_plugin(self) -> HarnessPlugin | None:
+        """Load configured Harness assets once before creating an SDK session."""
+        if getattr(self, "_harness_load_attempted", False):
+            return getattr(self, "_harness_plugin", None)
+        self._harness_load_attempted = True
+        plugin_path = getattr(self.config, "harness_plugin_path", None)
+        if plugin_path is None:
+            return None
+
+        try:
+            self._harness_plugin = load_harness_plugin(plugin_path)
+        except HarnessPluginError as error:
+            self.ledger.record_harness_load_failed(
+                plugin_path=str(plugin_path),
+                reason=str(error),
+            )
+            raise
+        return self._harness_plugin
     
     def run_git(self, *args: str, check: bool = True, timeout: int = 30) -> subprocess.CompletedProcess:
         """
@@ -569,6 +591,7 @@ class ReleaseFlow:
         """
         # Sanitize prompt to prevent injection
         prompt = _sanitize_input(prompt, max_length=2000)
+        harness_plugin = self._prepare_harness_plugin()
         model_info = f" (model: {self.config.copilot.model})" if self.config.copilot.model else ""
         print(f"\n🤖 Evaluating codebase with Copilot{model_info}...")
         print(f"   Prompt: '{prompt[:100]}{'...' if len(prompt) > 100 else ''}'")
@@ -592,16 +615,44 @@ After making changes, provide a summary of:
 - Testing recommendations
 - Any breaking changes (should be none)
 """
+        if harness_plugin is not None:
+            full_prompt += """
+
+Follow the configured Disciplined AI Harness rules. For requirements-backed work,
+use the DAH RPI workflow and resume its current phase; use DAH PRD Builder when a
+PRD is needed. Keep one-sentence changes in the Harness quick lane.
+"""
         
         session = None
         try:
-            session_config = {
+            session_config: dict[str, object] = {
                 "working_directory": str(self.local_path),
             }
             if self.config.copilot.model:
                 session_config["model"] = self.config.copilot.model
+            if harness_plugin is not None:
+                session_config.update(harness_plugin.session_options())
             
-            session = await self.copilot_client.create_session(session_config)
+            try:
+                session = await self.copilot_client.create_session(session_config)
+            except Exception as error:
+                if harness_plugin is not None:
+                    reason = (
+                        "Copilot SDK session creation failed with "
+                        f"{type(error).__name__}"
+                    )
+                    self.ledger.record_harness_load_failed(
+                        plugin_path=str(harness_plugin.root),
+                        reason=reason,
+                    )
+                    raise HarnessPluginError(reason) from error
+                raise
+            if harness_plugin is not None:
+                self.ledger.record_harness_loaded(
+                    plugin_path=str(harness_plugin.root),
+                    agents=harness_plugin.agent_names,
+                    skills=harness_plugin.skill_names,
+                )
             
             response = await self.budget_manager.send_and_wait(
                 session,
@@ -632,10 +683,12 @@ After making changes, provide a summary of:
                 "recommendations": prompt,
             }
             
-        except BudgetLimitError:
+        except (BudgetLimitError, HarnessPluginError):
             raise
         except Exception as e:
             print(f"⚠️ Copilot evaluation failed: {e}")
+            if harness_plugin is not None:
+                raise
             if self.config.copilot.fallback_to_cli:
                 return await self.budget_manager.run_unmeasured_call(
                     lambda: self._fallback_copilot_cli(prompt),
@@ -1135,6 +1188,9 @@ Run ID: {self.run_id}
         }
         
         try:
+            self._harness_plugin = None
+            self._harness_load_attempted = False
+            self._prepare_harness_plugin()
             self.budget_manager.begin_iteration()
             await self.initialize_copilot()
             self.ensure_clean_state()
@@ -1200,6 +1256,8 @@ Run ID: {self.run_id}
             result["error"] = str(e)
             if isinstance(e, BudgetLimitError):
                 result["budget_stop_reason"] = e.limit_name
+            elif isinstance(e, HarnessPluginError):
+                result["fatal_stop_reason"] = "harness_plugin_load"
             print(f"❌ Error: {e}")
             
             if self.config.on_error:
@@ -1249,6 +1307,27 @@ Run ID: {self.run_id}
             print("⛔ Budget limit max_iterations reached; no iterations remain.")
             return results
         if max_iterations == 0:
+            return results
+
+        self._harness_plugin = None
+        self._harness_load_attempted = False
+        try:
+            self._prepare_harness_plugin()
+        except HarnessPluginError as error:
+            failure_result = {
+                "prompt": prompts[0] if prompts else "",
+                "run_id": self.run_id,
+                "branch": None,
+                "pr_number": None,
+                "merged": False,
+                "success": False,
+                "error": str(error),
+                "fatal_stop_reason": "harness_plugin_load",
+            }
+            if self.config.on_error and not self.config.on_error(error):
+                raise
+            results.append(failure_result)
+            self._print_summary(results)
             return results
         
         # --- Operator pre-run: assess codebase and generate prompts ---
@@ -1305,6 +1384,10 @@ Run ID: {self.run_id}
             if self.config.on_iteration_end:
                 self.config.on_iteration_end(iteration, result)
             
+            if result.get("fatal_stop_reason"):
+                print(f"⛔ Stopping due to {result['fatal_stop_reason']}")
+                break
+
             if result.get("budget_stop_reason"):
                 print(f"⛔ Stopping at budget limit {result['budget_stop_reason']}")
                 break

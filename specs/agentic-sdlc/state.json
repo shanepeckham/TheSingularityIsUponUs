@@ -7,7 +7,7 @@
   "created": "2026-12-12",
   "updated": "2026-12-14",
   "guidance": "full",
-  "next": "T-009 complete. Say 'next' to implement T-010 (Harness plugin session loading).",
+  "next": "T-010 complete. Say 'next' to implement T-011 (commit trace trailers).",
   "decisions": [
     "DEC-001: Both spend/usage and execution budgets.",
     "DEC-002: Premium requests per run; defaults 100 requests, 60 calls, 120 min, 5 iterations, 5 issues, 3 PRs.",
@@ -20,7 +20,7 @@
   "blockers": [],
   "follow_ups": [
     "F-004: Workspace isolation replacing hard reset (deferred quick lane).",
-    "F-009: Validate SDK child-session plugin loading in T-010 spike."
+    "F-009: Run a live SDK plugin-loading spike after explicit authorization for external model access; mocked session configuration and local plugin loading pass."
   ],
   "dt": null
 }

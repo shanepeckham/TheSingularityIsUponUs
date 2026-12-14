@@ -58,6 +58,7 @@ Environment Variables:
   GITHUB_TOKEN       GitHub personal access token (or use 'gh auth login')
   GITHUB_REPO_OWNER  Repository owner (e.g., 'microsoft')
   GITHUB_REPO_NAME   Repository name (e.g., 'vscode')
+  DAH_PLUGIN_PATH    Optional Disciplined AI Harness plugin root
 """
     )
     
@@ -114,6 +115,13 @@ Environment Variables:
         type=str,
         default=".",
         help="Local path to the repository (default: current directory)",
+    )
+
+    parser.add_argument(
+        "--harness-plugin-path",
+        type=str,
+        default=os.environ.get("DAH_PLUGIN_PATH"),
+        help="Disciplined AI Harness plugin root (default: DAH_PLUGIN_PATH)",
     )
     
     parser.add_argument(
@@ -433,6 +441,7 @@ def main():
             timeout=args.timeout,
             model=None if args.assess else args.model,
         ),
+        harness_plugin_path=args.harness_plugin_path,
         pr=PRConfig(
             merge_method=args.merge_method,
             wait_for_ci=not args.no_wait_ci,
