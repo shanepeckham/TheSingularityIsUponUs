@@ -5,9 +5,9 @@
   "mode": "manual",
   "owner": "",
   "created": "2026-12-12",
-  "updated": "2026-12-13",
+  "updated": "2026-12-14",
   "guidance": "full",
-  "next": "T-002 complete. Say 'next' to implement T-003 (run ledger).",
+  "next": "T-003 complete. Say 'next' to implement T-004 (budget admission).",
   "decisions": [
     "DEC-001: Both spend/usage and execution budgets.",
     "DEC-002: Premium requests per run; defaults 100 requests, 60 calls, 120 min, 5 iterations, 5 issues, 3 PRs.",
