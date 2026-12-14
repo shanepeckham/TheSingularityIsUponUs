@@ -234,6 +234,7 @@ def create_publication_flow(
     config = ReleaseFlowConfig(
         repo="owner/repo",
         local_path=tmp_path,
+        approval_mode="human",
         budget=BudgetConfig(
             max_issues=max_issues,
             max_pull_requests=max_pull_requests,
@@ -244,6 +245,8 @@ def create_publication_flow(
     flow.run_id = "quota-test"
     flow.ledger = RunLedger("quota-test", directory=tmp_path)
     flow.budget_manager = BudgetManager(config.budget, flow.ledger)
+    flow.approval_policy = Mock(mode="human")
+    flow.approval_policy.authorize.return_value = True
     flow.gh_repo = Mock()
     return flow
 

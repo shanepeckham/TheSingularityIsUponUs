@@ -7,7 +7,7 @@ making it easy to customize for different projects.
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional, Callable
+from typing import Literal, Optional, Callable
 
 
 @dataclass
@@ -232,6 +232,9 @@ class ReleaseFlowConfig:
     budget: BudgetConfig = field(default_factory=BudgetConfig)
     """Per-run spend, execution, and publication limits."""
 
+    approval_mode: Literal["autonomous", "human"] = "autonomous"
+    """Approval policy for issue, pull-request, and merge actions."""
+
     operator: OperatorConfig = field(default_factory=OperatorConfig)
     """Operator (LLM-as-judge / product owner) configuration."""
     
@@ -252,6 +255,9 @@ class ReleaseFlowConfig:
         """Validate configuration after initialization."""
         if isinstance(self.local_path, str):
             self.local_path = Path(self.local_path)
+
+        if self.approval_mode not in {"autonomous", "human"}:
+            raise ValueError("approval_mode must be 'autonomous' or 'human'")
         
         # Validate repository format
         if self.repo:

@@ -3,13 +3,13 @@
 > **⚠️ Experimental — Use with caution**
 >
 > This framework uses **unmanaged AI** to autonomously modify code, create branches,
-> open pull requests, and optionally merge them — **without human approval in the loop**
-> when auto-merge is enabled. AI-generated changes may introduce bugs, security
+> and open pull requests. Autonomous mode never merges; human mode requires approval
+> before issues, pull requests, and merges. AI-generated changes may introduce bugs, security
 > vulnerabilities, or unintended behaviour. **Always review PRs before merging in
 > production repositories.** Run in a sandboxed or non-critical repo until you are
 > confident in the workflow.
 
-A self-contained, pluggable framework for automated code improvement using GitHub Copilot SDK. This framework creates a continuous improvement loop that evaluates your codebase, implements changes, raises PRs, and optionally auto-merges them.
+A self-contained, pluggable framework for automated code improvement using GitHub Copilot SDK. This framework creates a continuous improvement loop that evaluates your codebase, implements changes, raises PRs, and can request merges in human approval mode.
 
 An optional **Operator** (a second LLM acting as product owner and judge) can be enabled to assess the codebase, define a roadmap, generate prompts, and evaluate the agent's work — all using a different model for independent oversight.
 
@@ -31,6 +31,7 @@ See [SECURITY.md](SECURITY.md) for detailed security documentation.
 - **Operator (Optional, LLM-as-Judge)**: A second LLM acts as product owner — assesses the codebase, defines a roadmap, generates prompts, and judges the agent's changes
 - **Model Separation**: The Operator deliberately uses a different model from the agent to avoid echo-chamber effects
 - **PR Workflow**: Automatically create branches, commits, and pull requests
+- **Approval Modes**: Select autonomous issue/PR publication without prompts or human approval before each external action; autonomous mode never merges
 - **CI Integration**: Wait for CI checks before merging
 - **Continuous Mode**: Run multiple improvement iterations automatically
 - **Highly Configurable**: Customize every aspect of the workflow
@@ -49,7 +50,8 @@ gaps and a prioritized roadmap. [Inputs](specs/agentic-sdlc/inputs.md),
 Implementation has started in manual mode. T-001 restored the locked test
 baseline, T-002 adds budget and quota configuration, T-004 adds fail-closed
 agent-call admission, T-005 enforces issue and pull-request quotas, and T-006
-adds fail-closed CI and merge gates.
+adds fail-closed CI and merge gates. T-008 adds autonomous and human approval
+modes, with all decisions recorded in the ledger.
 
 This workspace is initialized with [dah.json](dah.json). Harness initialization
 does **not** load the plugin into release-flow's Copilot SDK sessions; that
@@ -60,8 +62,8 @@ runtime, iteration, issue, and pull-request limits are recorded in the
 `.release-flow/` ledger.
 Publication quota is reserved before each GitHub request; unresolved requests
 remain reserved after restart, and exhausted-quota refusals are recorded.
-Approval gates and the Harness bridge remain planned work. Do not enable
-unattended merging.
+Protected-path approvals and the Harness bridge remain planned work. Autonomous
+mode never merges; human mode prompts before each issue, pull request, and merge.
 
 Each SDK call reserves 1.0 premium-request unit, then settles against the SDK's
 reported cumulative usage. A call may exceed its reservation; once actual usage
@@ -85,9 +87,8 @@ Start a new session and verify that DAH PRD Builder, DAH RPI, hooks, and the
 and arguments `["status"]` to resume, then continue the RPI loop in manual mode.
 Only a human may approve requirements.
 
-The eventual workflow also includes human approval gates; autonomous mode must
-never merge. The plugin's instruction-token budget is not a runtime spending
-cap. Harness PRD/RPI session loading remains planned work.
+The plugin's instruction-token budget is not a runtime spending cap. Harness
+PRD/RPI session loading remains planned work.
 
 ---
 
@@ -134,14 +135,15 @@ Improve test coverage for edge cases
 ### 4. Run the agent
 
 ```bash
-# Continuous mode — reads prompts.txt, creates PRs for each
-uv run python -m release_flow --continuous --auto-merge
+# Autonomous mode — reads prompts.txt and creates PRs without merging
+uv run python -m release_flow --continuous
 
-# Single prompt
-uv run python -m release_flow --prompt "Add error handling" --auto-merge
+# Human mode — pause before publishing and merging
+uv run python -m release_flow --prompt "Add error handling" \
+  --approval-mode human --auto-merge
 
 # Limit to 5 iterations
-uv run python -m release_flow --continuous -i 5 --auto-merge
+uv run python -m release_flow --continuous -i 5
 
 # Configure per-run limits
 uv run python -m release_flow --prompt "Add tests" \
@@ -149,8 +151,9 @@ uv run python -m release_flow --prompt "Add tests" \
   --max-runtime-minutes 120 --budget-iterations 5 \
   --max-issues 5 --max-pull-requests 3
 
-# Use a specific model
-uv run python -m release_flow --continuous --model gpt-4o --auto-merge
+# Use a specific model and human approval before merges
+uv run python -m release_flow --continuous --model gpt-4o \
+  --approval-mode human --auto-merge
 ```
 
 Budget flags enforce admission for agent calls and bound issue and pull-request
@@ -160,7 +163,18 @@ refusals.
 Missing, failed, pending, or unknown CI never passes the gate. `--no-wait-ci`
 skips polling only; it does not bypass the requirement for successful checks.
 
-That's it — the agent will analyse your code, create branches, open PRs, wait for CI, and merge.
+By default, the agent analyses your code, creates branches and PRs, and waits
+for CI without merging. Select `--approval-mode human --auto-merge` to request
+approval before issue/PR publication and merge.
+
+## Approval modes
+
+`--approval-mode autonomous` is the default: issues and pull requests are
+created without prompts, while merge attempts are always refused, including
+when `--auto-merge` is set. `--approval-mode human` prompts before each issue
+or pull-request creation and after CI passes before a merge. Each approval or
+rejection is written to the run ledger before the requested action; rejecting
+an issue or PR also releases its reserved quota slot.
 
 ---
 
@@ -209,7 +223,7 @@ By default the Operator uses `claude-3.5-sonnet` and the agent uses whatever
 uv run python -m release_flow --continuous --with-operator \
   --model gpt-4o \
   --operator-model claude-3.5-sonnet \
-  --auto-merge
+  --approval-mode human --auto-merge
 ```
 
 ### Operator modes
@@ -375,7 +389,6 @@ flow = ReleaseFlow(config)
 
 result = asyncio.run(flow.run_single_iteration(
     prompt="Improve error handling",
-    auto_merge=True,
 ))
 print(f"PR: #{result['pr_number']}")
 ```
@@ -393,6 +406,7 @@ from release_flow import (
 
 config = ReleaseFlowConfig(
     repo="owner/repo",
+    approval_mode="human",  # prompts before issue/PR publication and merging
     copilot=CopilotConfig(model="gpt-4o"),
     operator=OperatorConfig(
         enabled=True,
@@ -518,7 +532,8 @@ config = ReleaseFlowConfig(
 
 ```
 usage: release_flow [-h] [--prompt PROMPT | --continuous | --assess]
-                    [--auto-merge] [--iterations N] [--delay SECONDS]
+                    [--auto-merge] [--approval-mode {autonomous,human}]
+                    [--iterations N] [--delay SECONDS]
                     [--max-premium-requests N] [--max-agent-calls N]
                     [--max-runtime-minutes N] [--budget-iterations N]
                     [--max-issues N] [--max-pull-requests N]
@@ -532,7 +547,9 @@ usage: release_flow [-h] [--prompt PROMPT | --continuous | --assess]
 Agent Options:
   --prompt, -p         Single improvement prompt
   --continuous, -c     Run in continuous mode
-  --auto-merge, -m     Auto-merge PRs after CI passes
+  --approval-mode {autonomous,human}
+                       autonomous (default) or human
+  --auto-merge, -m     Request merge after CI; autonomous mode refuses
   --iterations, -i     Max iterations (default: 10)
   --delay, -d          Delay between iterations in seconds (default: 3600)
   --path               Local repo path (default: .)
@@ -627,16 +644,18 @@ flowchart TD
     C --> D[Create Branch\nFeature branch from main]
     D --> E[Evaluate\nSend prompt to Copilot · modify code]
     E --> F[Commit & Push]
-    F --> G[Create PR]
-    G --> H[Request Review\nCopilot reviews the PR]
-    H --> I{Wait for CI}
-    I -- passes --> J{Auto-merge?}
-    I -- fails --> K([Done — manual fix needed])
-    J -- yes --> L[Squash Merge]
-    J -- no --> K2([Done — PR ready for review])
-    L --> M{More prompts?}
-    M -- yes --> C
-    M -- no --> N([Done])
+    F --> G{Approve PR creation?}
+    G -- autonomous or approved --> H[Create PR]
+    G -- rejected --> K2([Done — PR not created])
+    H --> I[Request Review\nCopilot reviews the PR]
+    I --> J{Wait for CI}
+    J -- fails --> K([Done — manual fix needed])
+    J -- passes --> L{Human merge approval?}
+    L -- approved --> M[Squash Merge]
+    L -- autonomous, disabled, or rejected --> K3([Done — PR ready for review])
+    M --> N{More prompts?}
+    N -- yes --> C
+    N -- no --> O([Done])
 ```
 
 ### With Operator enabled
@@ -649,21 +668,23 @@ flowchart TD
     OP3 --> C[Clean State\nStash · checkout main · pull]
     C --> D[Create Branch]
     D --> E[Evaluate\nSend prompt to Copilot · modify code]
-    E --> F[Commit & Push]
-    F --> G[Create PR]
-    G --> H[Request Review]
-    H --> OP4{Operator: Judge Changes}
-    OP4 -- PASS --> I{Wait for CI}
+    E --> OP4{Operator: Judge candidate}
+    OP4 -- PASS --> F[Commit & Push]
     OP4 -- NEEDS_WORK --> E
     OP4 -- FAIL --> STOP([Stop — fail verdict])
-    I -- passes --> J{Auto-merge?}
-    I -- fails --> K([Done — manual fix needed])
-    J -- yes --> L[Squash Merge]
-    J -- no --> K2([Done — PR ready for review])
-    L --> M{More prompts?}
-    M -- yes --> C
-    M -- no --> OP5[Operator: Post-Run\nAppend follow-ups to prompts.txt]
-    OP5 --> N([Done])
+    F --> G{Approve PR creation?}
+    G -- autonomous or approved --> H[Create PR]
+    G -- rejected --> K2([Done — PR not created])
+    H --> I[Request Review]
+    I --> J{Wait for CI}
+    J -- fails --> K([Done — manual fix needed])
+    J -- passes --> L{Human merge approval?}
+    L -- approved --> M[Squash Merge]
+    L -- autonomous, disabled, or rejected --> K3([Done — PR ready for review])
+    M --> N{More prompts?}
+    N -- yes --> C
+    N -- no --> OP5[Operator: Post-Run\nAppend follow-ups to prompts.txt]
+    OP5 --> O([Done])
 
     style OP1 fill:#e0d4fc,stroke:#7c3aed
     style OP2 fill:#e0d4fc,stroke:#7c3aed
@@ -714,10 +735,10 @@ jobs:
         run: |
           if [ -n "${{ github.event.inputs.prompt }}" ]; then
             python -m release_flow \
-              --prompt "${{ github.event.inputs.prompt }}" --auto-merge
+              --prompt "${{ github.event.inputs.prompt }}"
           else
             python -m release_flow \
-              --continuous --iterations 1 --auto-merge
+              --continuous --iterations 1
           fi
 ```
 
@@ -732,7 +753,7 @@ jobs:
         run: |
           python -m release_flow --continuous --with-operator \
             --model gpt-4o --operator-model claude-3.5-sonnet \
-            --iterations 3 --auto-merge
+            --iterations 3
 ```
 
 ### Programmatic Integration

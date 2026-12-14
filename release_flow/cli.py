@@ -84,7 +84,15 @@ Environment Variables:
     parser.add_argument(
         "--auto-merge", "-m",
         action="store_true",
-        help="Automatically merge PRs after CI passes",
+        help="Request a merge after CI passes; autonomous approval mode always refuses",
+    )
+
+    parser.add_argument(
+        "--approval-mode",
+        choices=["autonomous", "human"],
+        default="autonomous",
+        help="Approval policy: autonomous publishes issues/PRs but never merges; "
+             "human prompts before each issue, PR, or merge",
     )
     
     parser.add_argument(
@@ -442,6 +450,7 @@ def main():
             max_issues=args.max_issues,
             max_pull_requests=args.max_pull_requests,
         ),
+        approval_mode=args.approval_mode,
         operator=OperatorConfig(
             enabled=operator_enabled,
             model=operator_model,

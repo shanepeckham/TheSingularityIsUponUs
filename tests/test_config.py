@@ -219,6 +219,8 @@ class TestBudgetConfig:
                 "2",
                 "--max-pull-requests",
                 "1",
+                "--approval-mode",
+                "human",
             ],
         )
         monkeypatch.setattr("release_flow.core.ReleaseFlow", FakeReleaseFlow)
@@ -226,6 +228,7 @@ class TestBudgetConfig:
         main()
 
         budget = captured["config"].budget
+        assert captured["config"].approval_mode == "human"
         assert (
             budget.max_premium_requests,
             budget.max_agent_calls,

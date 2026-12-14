@@ -24,6 +24,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional, Dict, List, Any, Tuple
 
+from .approval import ApprovalPolicy
 from .budget import BudgetLimitError, BudgetManager
 from .ledger import RunLedger
 
@@ -343,6 +344,7 @@ class ReleaseFlow:
             directory=self.local_path / ".release-flow",
         )
         self.budget_manager = BudgetManager(config.budget, self.ledger)
+        self.approval_policy = ApprovalPolicy(config.approval_mode, self.ledger)
         
         # Use default prompts if none provided
         if not config.prompts:
@@ -790,6 +792,13 @@ Run ID: {self.run_id}
         issue_title = _sanitize_input(title, max_length=256)
         issue_body = _sanitize_input(body, max_length=5000)
         reservation_id = self.budget_manager.reserve_publication("issue")
+        if not self.approval_policy.authorize("create_issue"):
+            self.ledger.release_publication_reservation(
+                action="issue",
+                reservation_id=reservation_id,
+                reason="Human approval was rejected",
+            )
+            raise ReleaseFlowError("Human approval was rejected; issue creation was skipped.")
 
         try:
             issue = self.gh_repo.create_issue(title=issue_title, body=issue_body)
@@ -847,6 +856,13 @@ Run ID: {self.run_id}
 """
 
         reservation_id = self.budget_manager.reserve_publication("pull_request")
+        if not self.approval_policy.authorize("create_pull_request"):
+            self.ledger.release_publication_reservation(
+                action="pull_request",
+                reservation_id=reservation_id,
+                reason="Human approval was rejected",
+            )
+            raise ReleaseFlowError("Human approval was rejected; PR creation was skipped.")
         try:
             pr = self.gh_repo.create_pull(
                 title=pr_title,
@@ -998,6 +1014,11 @@ Run ID: {self.run_id}
         if not auto_merge:
             print(f"ℹ️ Auto-merge disabled. Please review PR #{pr_number} manually.")
             return False
+
+        if self.approval_policy.mode == "autonomous":
+            self.approval_policy.authorize("merge_pull_request")
+            print("⛔ Autonomous approval mode never merges pull requests.")
+            return False
         
         print(f"🔀 Merging PR #{pr_number}...")
         pr = self.gh_repo.get_pull(pr_number)
@@ -1014,6 +1035,16 @@ Run ID: {self.run_id}
         current_head_sha = getattr(getattr(pr, "head", None), "sha", None)
         if current_head_sha != head_sha:
             print("❌ Pull request head changed after CI checks")
+            return False
+
+        if not self.approval_policy.authorize("merge_pull_request"):
+            print("⛔ Human approval was rejected; pull request was not merged.")
+            return False
+
+        pr = self.gh_repo.get_pull(pr_number)
+        approved_head_sha = getattr(getattr(pr, "head", None), "sha", None)
+        if approved_head_sha != head_sha:
+            print("❌ Pull request head changed while waiting for approval")
             return False
         
         try:
