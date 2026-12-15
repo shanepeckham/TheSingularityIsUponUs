@@ -68,3 +68,8 @@
 
 - Change (DEC-008, DEC-010): Show pause and run activity per lane. Reject paused starts before scheduling, while allowing reconciliation of uncertain drafts.
 - Checks: 30 dashboard, spec-run, and pilot tests passed. No live job or GitHub state changed.
+
+## 2026-12-15 T-019
+
+- Change: Poll authenticated worker status without reloading forms. Show recorded execution on run cards and explain how to reconnect when the target or state directory is missing.
+- Checks: 22 targeted tests, scoped Black, Ruff, and mypy. Edge confirmed a synthetic run changed status without a page reload. No live job or GitHub state changed.

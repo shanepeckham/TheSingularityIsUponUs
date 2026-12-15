@@ -252,7 +252,8 @@ one-session password printed in the terminal. The dashboard shares the CLI
 backlog and ledger, and keeps `GITHUB_TOKEN` in the server process. Use it to
 configure a proposal and run limits, enable or pause the pilot, start or
 resume a run, inspect Markdown and approve or deny its candidate tree, and
-view PR links and pilot metrics. Refresh to see a running operation's result.
+view PR links and pilot metrics. Run progress and errors update automatically.
+Refresh to load new candidate details and PR links.
 Stop pauses new preparation and publication; it does not cancel a GitHub
 request already in flight. Do not expose the dashboard through a proxy or port
 forward. GitHub still owns PR review and merge.
@@ -329,10 +330,12 @@ In the **Spec runs** section of the dashboard:
 2. Enter the spec path, the allowed paths (one glob per line), the test command,
    and the approval mode.
 3. Select **Queue spec run**, then **Start / resume** with a draft quota,
-   runtime limit, and premium request budget. Use **Refresh spec run status**
-   to see progress or errors in the same section.
+   runtime limit, and premium request budget. Watch progress or errors in
+   the **Spec runs** section. Each queued run shows execution evidence saved
+   in its ledger.
 4. In human mode, inspect the candidate patch and the RPI summary, approve or
-   deny, and resume to publish.
+   deny, and resume to publish. Use **Refresh spec run status** to load new
+   candidate details and PR links.
 
 The same flow is available from the CLI with `spec-enable`, `spec-enqueue
 --spec … --allowed-paths … --test-command …`, `spec-run RUN_ID`, `spec-decide

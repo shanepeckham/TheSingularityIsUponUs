@@ -1,6 +1,7 @@
 """Loopback-only browser controls for the docs pilot and spec-run lane."""
 
 import base64
+import hashlib
 import json
 import os
 import secrets
@@ -20,6 +21,7 @@ from github import Auth, Github, GithubException
 from .backlog import Backlog, WorkItem
 from .budget import BudgetLimitError
 from .config import BudgetConfig
+from .harness import HarnessPluginError
 from .ledger import LedgerCorruptionError, RunLedger
 from .pilot import LANE, DocsPilot, PilotError
 from .pilot_metrics import collect_baseline
@@ -28,6 +30,39 @@ from .spec_run import CopilotAgent, SpecRequest, SpecRun, spec_slug
 
 _MAX_PATCH_VIEW = 256 * 1024
 _ERRORS = (PilotError, BudgetLimitError, ValueError, OSError, sqlite3.Error)
+_STATUS_SCRIPT = """
+function setStatus(id, value) {
+    const element = document.getElementById(id);
+    if (element.textContent !== value) element.textContent = value;
+}
+
+async function updateStatus() {
+    try {
+        const response = await fetch(new URL("/status", window.location.origin), {
+            cache: "no-store",
+            redirect: "error",
+            signal: AbortSignal.timeout(5000)
+        });
+        if (response.status === 401) throw new Error("Open the dashboard and sign in again.");
+        if (!response.ok && response.status !== 409) {
+            throw new Error(`Dashboard returned HTTP ${response.status}.`);
+        }
+        const status = await response.json();
+        if (!response.ok) throw new Error(status.error);
+        setStatus("spec-activity", status.spec);
+        setStatus("docs-activity", status.docs);
+        setStatus("live-status",
+            "Run status updates automatically. Refresh to load new candidate details or PR links.");
+    } catch (error) {
+        setStatus("live-status", `Live status unavailable. ${error.message}`);
+    } finally {
+        setTimeout(updateStatus, 2000);
+    }
+}
+
+updateStatus();
+"""
+_STATUS_SCRIPT_HASH = base64.b64encode(hashlib.sha256(_STATUS_SCRIPT.encode()).digest()).decode()
 _STYLE = """
 * { box-sizing: border-box }
 body { background: #101927; color: #eef4ff; font: 1rem/1.5 system-ui, sans-serif;
@@ -117,7 +152,9 @@ class Dashboard:
         with self.pilot(budget) as pilot:
             number = pilot.run(run_id)
         return (
-            f"Run {run_id}: draft #{number} recorded." if number else "Awaiting a human decision."
+            f"Run {run_id}: draft #{number} recorded."
+            if number
+            else f"Run {run_id}: candidate prepared for human review."
         )
 
     def run_spec(self, run_id: str, budget: BudgetConfig) -> str:
@@ -126,7 +163,7 @@ class Dashboard:
         return (
             f"Spec run {run_id}: draft #{number} recorded."
             if number
-            else "Spec run awaiting a human decision on the candidate."
+            else f"Spec run {run_id}: candidate prepared for human review."
         )
 
     def schedule(self, run_id: str, lane: str, fields: dict[str, str]) -> str:
@@ -154,7 +191,7 @@ class Dashboard:
                         raise PilotError("Docs pilot is paused. Verify rules and enable it first.")
                     raise PilotError("Spec runs are paused. Enable spec runs first.")
             self.jobs[lane] = (run_id, self.worker.submit(task, run_id, budget))
-        return f"Run {run_id} scheduled. Refresh its lane to see progress."
+        return f"Run {run_id} scheduled. Watch its lane for progress."
 
     def perform_spec(self, action: str, fields: dict[str, str]) -> str:
         if action == "/spec/pause":
@@ -235,12 +272,24 @@ class Dashboard:
         run_id, future = job
         if not future.done():
             return f"Run {run_id} is in progress."
-        try:
+        error = future.exception()
+        if error is None:
             return future.result()
-        except GithubException as error:
-            return f"Run stopped: GitHub returned HTTP {error.status}. Reconcile before retrying."
-        except _ERRORS as error:
-            return f"Run stopped: {error}"
+        if isinstance(error, GithubException):
+            return f"Run {run_id} stopped: GitHub returned HTTP {error.status}."
+        if isinstance(error, (*_ERRORS, HarnessPluginError)):
+            return f"Run {run_id} stopped: {error}"
+        return f"Run {run_id} stopped unexpectedly ({type(error).__name__})."
+
+    def activities(self) -> dict[str, str]:
+        """Return live worker status without contacting the target or GitHub."""
+        if not self.source.is_dir():
+            raise PilotError(f"Local checkout not found: {self.source}. Restart with --path.")
+        if not self.backlog.path.is_file():
+            raise PilotError(
+                f"Run state not found: {self.backlog.path}. Restart with the saved --state-dir."
+            )
+        return {"spec": self.activity(SPEC_LANE), "docs": self.activity(LANE)}
 
     def form(
         self,
@@ -311,6 +360,11 @@ class Dashboard:
         summary = state.checkpoints.get("agent_summary")
         if summary:
             details += f"<details><summary>RPI agent summary</summary><pre>{escape(summary)}</pre></details>"
+        evidence = (
+            f"Iterations started: {state.iteration_count}. Agent calls recorded: {state.agent_calls}."
+            if state.first_event_timestamp
+            else "No execution recorded."
+        )
         run = ""
         if (
             (enabled or attempted)
@@ -336,7 +390,7 @@ class Dashboard:
             f"<article><h3>{heading}</h3>"
             f"<p><code>{escape(item.path)}</code><br><small>Run {escape(item.run_id)}"
             f"<br>Base {escape(item.base_sha)}</small></p>"
-            f"{details}{review}{prs}{run}</article>"
+            f"<p>{evidence}</p>{details}{review}{prs}{run}</article>"
         )
 
     def rows(self, *, enabled: bool) -> str:
@@ -394,6 +448,7 @@ class Dashboard:
         return "".join(rows) or "<p>No spec runs queued for this branch.</p>"
 
     def page(self, notice: str = "", *, baseline: dict[str, object] | None = None) -> str:
+        activity = self.activities()
         enabled = self.backlog.is_enabled(self.repo)
         config = self.form(
             "/enqueue",
@@ -428,7 +483,7 @@ class Dashboard:
             "Queue spec run",
         )
         spec_section = f"""<section id="spec-runs"><h2>Spec runs · {'Enabled' if spec_enabled else 'Paused'}</h2>
-<p>{escape(self.activity(SPEC_LANE))}</p>
+<p id="spec-activity" role="status">{escape(activity["spec"])}</p>
 <p>Enable spec runs before starting or resuming a queued spec. A step already in flight may finish
 after pausing.</p>
 <p>Point at a spec in the target checkout. The DAH RPI agent researches, plans, implements and
@@ -468,9 +523,11 @@ draft PR. Merge stays human-owned.</p><p>{agent}</p>
 <p>Local checkout: <code>{escape(str(self.source))}</code></p>
 </header>
 {f'<p class="notice" role="status">{escape(notice)}</p>' if notice else ''}
+<p id="live-status" role="status">Connecting to live run status.</p>
+<noscript>Live status needs JavaScript. Use the refresh buttons to check progress.</noscript>
 {spec_section}
 <div class="grid"><section id="docs-pilot"><h2>Docs pilot controls · {'Enabled' if enabled else 'Paused'}</h2>
-<p>{escape(self.activity(LANE))}</p>
+<p id="docs-activity" role="status">{escape(activity["docs"])}</p>
 <p>Paused runs cannot start new preparation or publication. A request already in flight may finish.</p>
 <div class="actions">{self.form('/enable', '', 'Verify rules and enable')}
 {self.form('/pause', '', 'Stop / pause docs pilot', style='stop')}
@@ -479,7 +536,8 @@ draft PR. Merge stays human-owned.</p><p>{agent}</p>
 <a href="/baseline">Load pilot metrics</a>
 {metrics}</section>
 <section><h2>Configure a docs proposal</h2>{config}</section></div>
-<section><h2>Docs pilot queue and review</h2>{self.rows(enabled=enabled)}</section></main></html>"""
+<section><h2>Docs pilot queue and review</h2>{self.rows(enabled=enabled)}</section></main>
+<script>{_STATUS_SCRIPT}</script></html>"""
 
 
 def create_server(dashboard: Dashboard, port: int) -> ThreadingHTTPServer:
@@ -508,9 +566,15 @@ def create_server(dashboard: Dashboard, port: int) -> ThreadingHTTPServer:
             return False
 
         def send_page(self, markup: str, status: int = 200) -> None:
-            payload = markup.encode("utf-8")
+            self.send_body(markup, "text/html; charset=utf-8", status)
+
+        def send_json(self, data: dict[str, str], status: int = 200) -> None:
+            self.send_body(json.dumps(data), "application/json; charset=utf-8", status)
+
+        def send_body(self, body: str, content_type: str, status: int) -> None:
+            payload = body.encode("utf-8")
             self.send_response(status)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(payload)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("Referrer-Policy", "same-origin")
@@ -518,7 +582,8 @@ def create_server(dashboard: Dashboard, port: int) -> ThreadingHTTPServer:
             self.send_header(
                 "Content-Security-Policy",
                 "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; "
-                "base-uri 'none'; form-action 'self'",
+                "base-uri 'none'; form-action 'self'; connect-src 'self'; "
+                f"script-src 'sha256-{_STATUS_SCRIPT_HASH}'",
             )
             self.end_headers()
             self.wfile.write(payload)
@@ -534,6 +599,8 @@ def create_server(dashboard: Dashboard, port: int) -> ThreadingHTTPServer:
                 if url.path == "/":
                     notice = parse_qs(url.query).get("notice", [""])[0]
                     self.send_page(dashboard.page(notice))
+                elif url.path == "/status":
+                    self.send_json(dashboard.activities())
                 elif url.path == "/baseline":
                     with dashboard.pilot() as pilot:
                         baseline = collect_baseline(pilot)
@@ -543,7 +610,10 @@ def create_server(dashboard: Dashboard, port: int) -> ThreadingHTTPServer:
             except GithubException as error:
                 self.send_page(f"GitHub request failed (HTTP {error.status}).", 502)
             except _ERRORS as error:
-                self.send_page(escape(str(error)), 409)
+                if url.path == "/status":
+                    self.send_json({"error": str(error)}, 409)
+                else:
+                    self.send_page(escape(str(error)), 409)
 
         def do_POST(self) -> None:
             origin = self.headers.get("Origin")

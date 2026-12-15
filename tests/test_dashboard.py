@@ -52,6 +52,8 @@ def test_local_dashboard_requires_auth_and_rejects_cross_origin_stop(operator):
     dashboard.backlog.set_enabled(True, repo=dashboard.repo)
 
     assert request(auth=False)[0] == 401
+    assert request("/status", auth=False)[0] == 401
+    assert request("/status", Host="other.example")[0] == 403
     assert request(Host="other.example")[0] == 403
     assert request("/pause", {"csrf": dashboard.token}, Origin="http://other.example")[0] == 403
     assert request("/pause", {"csrf": "incorrect"})[0] == 403
@@ -270,3 +272,59 @@ def test_given_paused_spec_lane_when_publication_uncertain_then_reconciliation_i
     dashboard.worker.submit(lambda: None).result(timeout=2)
     assert "Draft reconciled" in request()[1]
     assert not dashboard.backlog.is_enabled(dashboard.spec_switch)
+
+
+def test_given_worker_failure_when_polling_then_status_reports_the_run_error(operator, monkeypatch):
+    dashboard, request = operator
+    item = _queue_spec(dashboard)
+    started = Event()
+    finish = Event()
+
+    def run_spec(run_id, budget):
+        started.set()
+        assert finish.wait(5)
+        raise PilotError("Base branch advanced; enqueue the spec again.")
+
+    monkeypatch.setattr(dashboard, "run_spec", run_spec)
+    csrf = {"csrf": dashboard.token}
+    fields = {**csrf, "run_id": item.run_id, "quota": "1", "minutes": "5"}
+
+    try:
+        assert request("/spec/enable", csrf)[0] == 303
+        assert request("/spec/run", fields)[0] == 303
+        assert started.wait(2)
+        status, body, headers = request("/status")
+        assert status == 200 and headers["Cache-Control"] == "no-store"
+        assert headers["Content-Type"] == "application/json; charset=utf-8"
+        assert json.loads(body)["spec"] == f"Run {item.run_id} is in progress."
+    finally:
+        finish.set()
+
+    dashboard.worker.submit(lambda: None).result(timeout=2)
+    _, body, _ = request("/status")
+    assert json.loads(body)["spec"] == (
+        f"Run {item.run_id} stopped: Base branch advanced; enqueue the spec again."
+    )
+    assert "stopped" not in json.loads(body)["docs"]
+
+
+def test_given_ledger_when_opening_fresh_dashboard_then_page_shows_recorded_attempts(operator):
+    dashboard, request = operator
+    item = _queue_spec(dashboard)
+
+    assert "No execution recorded." in request()[1]
+    ledger = RunLedger(item.run_id, directory=dashboard.backlog.directory)
+    ledger.record_iteration_start()
+
+    page = request()[1]
+    assert "No run started in this dashboard session." in page
+    assert "Iterations started: 1. Agent calls recorded: 0." in page
+
+
+def test_given_checkout_moved_when_polling_then_status_explains_how_to_reconnect(operator):
+    dashboard, request = operator
+    dashboard.source = dashboard.source / "missing-checkout"
+
+    status, body, _ = request("/status")
+    assert status == 409
+    assert "Restart with --path" in json.loads(body)["error"]
