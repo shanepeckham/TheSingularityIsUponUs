@@ -1,0 +1,217 @@
+"""Verify the spec-run lane's isolation, gates, approval, and publication evidence."""
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+from github import GithubException
+
+from release_flow.backlog import Backlog
+from release_flow.budget import BudgetLimitError
+from release_flow.config import BudgetConfig
+from release_flow.pilot import PilotError
+from release_flow.spec_run import SpecRun, parse_allowed_paths, resolve_spec, spec_slug
+
+PASS = f"{sys.executable} -c pass"
+
+
+def git(path: Path, *args: str) -> str:
+    return subprocess.check_output(["git", "-C", str(path), *args], text=True).strip()
+
+
+@pytest.fixture
+def source(tmp_path):
+    repo = tmp_path / "target"
+    (repo / "src").mkdir(parents=True)
+    git(repo, "init", "-q")
+    git(repo, "config", "user.email", "test@example.com")
+    git(repo, "config", "user.name", "Test")
+    (repo / "src/app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "base")
+    spec = repo / "specs/feature/prd.md"
+    spec.parent.mkdir(parents=True)
+    spec.write_text("# Feature\n\nSet VALUE to 2.\n", encoding="utf-8")
+    return repo
+
+
+def agent_writing(files: dict[str, str]):
+    calls = []
+
+    async def agent(workspace, prompt, budget):
+        calls.append((workspace, prompt))
+        for name, text in files.items():
+            (workspace / name).parent.mkdir(parents=True, exist_ok=True)
+            (workspace / name).write_text(text, encoding="utf-8")
+        return "Implemented."
+
+    agent.calls = calls
+    return agent
+
+
+@pytest.fixture
+def runner(source, tmp_path):
+    repo = Mock(full_name="owner/repo", url="https://api.github.com/repos/owner/repo")
+    repo.get_branch.return_value = SimpleNamespace(
+        commit=SimpleNamespace(sha=git(source, "rev-parse", "HEAD"))
+    )
+    repo.get_git_ref.side_effect = GithubException(404, {"message": "Not Found"})
+    repo.get_pulls.return_value = []
+    controller = SpecRun(
+        source,
+        Backlog(tmp_path / "state"),
+        repo,
+        "main",
+        BudgetConfig(max_issues=0, max_pull_requests=1),
+        agent=agent_writing(
+            {"src/app.py": "VALUE = 2\n", "specs/feature/plan.md": "- [x] T-001\n"}
+        ),
+    )
+    controller.backlog.set_enabled(True, repo=controller.switch)
+    return controller
+
+
+def queue(runner, mode="human", allowed="src/**", command=PASS):
+    return runner.enqueue(
+        "specs/feature/prd.md", allowed_paths=allowed, test_command=command, mode=mode
+    )
+
+
+def publishing(runner):
+    sha = "a" * 40
+
+    def candidate_tree():
+        item = runner.backlog.list(runner.repo.full_name, "spec-run")[-1]
+        return json.loads(runner.ledger(item).restore().checkpoints["candidate"])["tree"]
+
+    runner.repo.create_git_blob.return_value = SimpleNamespace(sha="b" * 40)
+    runner.repo.create_git_tree.side_effect = lambda elements, base_tree: SimpleNamespace(
+        sha=candidate_tree()
+    )
+    runner.repo.create_git_commit.side_effect = lambda message, tree, parents: SimpleNamespace(
+        sha=sha, tree=tree, message=message
+    )
+    runner.repo.create_git_ref.return_value = SimpleNamespace(object=SimpleNamespace(sha=sha))
+    runner.repo.create_pull.side_effect = lambda **kw: SimpleNamespace(
+        number=9,
+        draft=kw["draft"],
+        body=kw["body"],
+        head=SimpleNamespace(sha=sha, ref=kw["head"]),
+        base=SimpleNamespace(ref=kw["base"]),
+    )
+    return sha
+
+
+def test_spec_must_be_markdown_inside_the_target(source, tmp_path):
+    outside = tmp_path / "outside.md"
+    outside.write_text("# Outside\n", encoding="utf-8")
+    (source / "link.md").symlink_to(outside)
+    for spec in (outside, "link.md", "src/app.py", "../outside.md"):
+        with pytest.raises(PilotError):
+            resolve_spec(source, spec)
+    path, text = resolve_spec(source, source / "specs/feature/prd.md")
+    assert (path, spec_slug(path)) == ("specs/feature/prd.md", "feature")
+    assert spec_slug("docs/My Feature.md") == "my-feature"
+    with pytest.raises(PilotError):
+        parse_allowed_paths("../secrets/**")
+
+
+def test_human_run_isolates_source_and_waits_for_exact_approval(runner, source):
+    before = git(source, "status", "--porcelain")
+    item = queue(runner)
+    assert runner.run(item.run_id) is None
+
+    assert git(source, "status", "--porcelain") == before
+    assert (source / "src/app.py").read_text() == "VALUE = 1\n"
+    workspace, prompt = runner.agent.calls[0]
+    assert workspace != source and "specs/feature/prd.md" in prompt and "src/**" in prompt
+    with pytest.raises(subprocess.CalledProcessError):
+        git(workspace, "remote", "get-url", "origin")
+    checkpoints = runner.ledger(item).restore().checkpoints
+    assert "VALUE = 2" in runner.patch_path(item.run_id).read_text()
+    runner.repo.create_pull.assert_not_called()
+
+    with pytest.raises(PilotError, match="candidate"):
+        runner.approve(item.run_id, "0" * 40, approved=True)
+    runner.approve(item.run_id, checkpoints["approval_pending"], approved=True)
+    sha = publishing(runner)
+    assert runner.run(item.run_id) == 9
+    assert len(runner.agent.calls) == 1
+    message = runner.repo.create_git_commit.call_args.args[0]
+    assert message.endswith(f"Refs: feature\nRun-ID: {item.run_id}")
+    pull = runner.repo.create_pull.call_args.kwargs
+    assert pull["draft"] is True and item.run_id in pull["body"] and sha in pull["body"]
+    runner.repo.merge.assert_not_called()
+
+
+def test_out_of_scope_or_protected_change_blocks_publication(runner):
+    runner.agent = agent_writing({"src/app.py": "VALUE = 2\n", "README.md": "x\n"})
+    with pytest.raises(PilotError, match="README.md is outside"):
+        runner.run(queue(runner, mode="autonomous").run_id)
+    runner.agent = agent_writing({".github/workflows/ci.yml": "on: push\n"})
+    with pytest.raises(PilotError, match="protected path"):
+        runner.run(queue(runner, mode="autonomous", allowed="**").run_id)
+    runner.repo.create_git_blob.assert_not_called()
+    runner.repo.create_pull.assert_not_called()
+
+
+def test_failing_test_command_blocks_approval_and_publication(runner):
+    item = queue(runner, mode="autonomous", command=f"{sys.executable} -c 'raise SystemExit(3)'")
+    with pytest.raises(PilotError, match="exit 3"):
+        runner.run(item.run_id)
+    snapshot = runner.ledger(item).restore()
+    assert "candidate" not in snapshot.checkpoints and not snapshot.approvals
+    runner.repo.create_pull.assert_not_called()
+
+
+def test_pause_and_quota_stop_before_agent_or_github_writes(runner):
+    item = queue(runner, mode="autonomous")
+    runner.backlog.set_enabled(False, repo=runner.switch)
+    with pytest.raises(PilotError, match="paused"):
+        runner.run(item.run_id)
+    assert runner.agent.calls == []
+
+    runner.backlog.set_enabled(True, repo=runner.switch)
+    runner.budget = BudgetConfig(max_issues=0, max_pull_requests=0)
+    runner.repo.requester.requestJsonAndCheck.return_value = (
+        {},
+        [{"type": "pull_request", "parameters": {"required_approving_review_count": 1}}],
+    )
+    with pytest.raises(BudgetLimitError, match="max_pull_requests"):
+        runner.run(item.run_id)
+    runner.repo.create_git_blob.assert_not_called()
+    runner.repo.create_pull.assert_not_called()
+
+
+def test_autonomous_run_requires_review_rule_and_reconciles_uncertain_draft(runner):
+    item = queue(runner, mode="autonomous")
+    runner.repo.requester.requestJsonAndCheck.return_value = ({}, [])
+    with pytest.raises(PilotError, match="approving review"):
+        runner.run(item.run_id)
+    runner.repo.create_pull.assert_not_called()
+
+    runner.repo.requester.requestJsonAndCheck.return_value = (
+        {},
+        [{"type": "pull_request", "parameters": {"required_approving_review_count": 1}}],
+    )
+    sha = publishing(runner)
+    runner.repo.create_pull.side_effect = TimeoutError
+    with pytest.raises(PilotError, match="uncertain"):
+        runner.run(item.run_id)
+    body = runner.repo.create_pull.call_args.kwargs["body"]
+    runner.repo.get_pulls.return_value = [
+        SimpleNamespace(
+            number=12,
+            draft=True,
+            body=body,
+            head=SimpleNamespace(sha=sha, ref=f"release-flow/spec-{item.run_id}"),
+            base=SimpleNamespace(ref="main"),
+        )
+    ]
+    assert runner.run(item.run_id) == 12
+    runner.repo.create_pull.assert_called_once()
+    assert len(runner.agent.calls) == 1

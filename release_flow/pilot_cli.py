@@ -1,4 +1,4 @@
-"""Command-line entry point for the default-off docs pilot."""
+"""Command-line entry point for the default-off docs pilot and spec-run lane."""
 
 import argparse
 import json
@@ -13,6 +13,8 @@ from .budget import BudgetLimitError
 from .config import BudgetConfig, ReleaseFlowConfig
 from .pilot import LANE, DocsPilot, PilotError
 from .pilot_metrics import collect_baseline
+from .spec_run import LANE as SPEC_LANE
+from .spec_run import CopilotAgent, SpecRun
 
 
 def main(argv: list[str]) -> None:
@@ -22,6 +24,13 @@ def main(argv: list[str]) -> None:
     parser.add_argument("--path", type=Path, default=Path.cwd(), help="Trusted local Git checkout")
     parser.add_argument("--state-dir", type=Path, help="Durable owner-controlled state directory")
     parser.add_argument("--main-branch", default="main")
+    parser.add_argument(
+        "--harness-plugin-path",
+        type=Path,
+        default=os.environ.get("DAH_PLUGIN_PATH"),
+        help="Disciplined AI Harness plugin root for spec runs (default: DAH_PLUGIN_PATH)",
+    )
+    parser.add_argument("--model", help="Copilot model for spec runs (default: SDK default)")
     sub = parser.add_subparsers(dest="action", required=True)
     enqueue = sub.add_parser("enqueue", help="Queue a complete Markdown proposal")
     enqueue.add_argument("--task-ref", required=True)
@@ -43,6 +52,24 @@ def main(argv: list[str]) -> None:
     show = sub.add_parser("show", help="Inspect the exact queued proposal before approving it")
     show.add_argument("run_id")
     sub.add_parser("baseline", help="Read review, CI, rework and premium request evidence")
+    spec_enqueue = sub.add_parser("spec-enqueue", help="Queue a DAH RPI run from a spec")
+    spec_enqueue.add_argument("--spec", type=Path, required=True, help="Spec in the checkout")
+    spec_enqueue.add_argument(
+        "--allowed-paths", required=True, help="Comma-separated globs the run may change"
+    )
+    spec_enqueue.add_argument("--test-command", required=True, help="Gate run without a shell")
+    spec_enqueue.add_argument("--approval-mode", choices=("human", "autonomous"), default="human")
+    spec_run = sub.add_parser("spec-run", help="Run, publish, or reconcile one spec run")
+    spec_run.add_argument("run_id")
+    spec_run.add_argument("--max-pull-requests", type=int, default=1)
+    spec_run.add_argument("--max-runtime-minutes", type=int, default=120)
+    spec_run.add_argument("--max-premium-requests", type=int, default=100)
+    spec_decide = sub.add_parser("spec-decide", help="Decide on a spec run's candidate tree")
+    spec_decide.add_argument("run_id")
+    spec_decide.add_argument("tree")
+    spec_decide.add_argument("decision", choices=("approve", "deny"))
+    sub.add_parser("spec-enable", help="Allow spec runs to start and publish")
+    sub.add_parser("spec-pause", help="Prevent new spec run steps")
     dashboard = sub.add_parser("dashboard", help="Open a loopback-only browser dashboard")
     dashboard.add_argument("--port", type=int, default=8765)
     args = parser.parse_args(argv)
@@ -61,17 +88,36 @@ def main(argv: list[str]) -> None:
                 max_issues=0,
                 max_pull_requests=getattr(args, "max_pull_requests", 1),
                 max_runtime_minutes=getattr(args, "max_runtime_minutes", 120),
+                max_premium_requests=getattr(args, "max_premium_requests", 100),
             ),
         )
         if not config.local_path.is_dir():
             raise PilotError("Trusted checkout path must be an existing directory")
         backlog = Backlog((args.state_dir or config.local_path / ".release-flow").resolve())
+        plugin_path = args.harness_plugin_path.resolve() if args.harness_plugin_path else None
         if args.action == "dashboard":
             from .dashboard import serve
 
             if not 0 <= args.port <= 65535:
                 raise ValueError("Dashboard port must be between 0 and 65535.")
-            serve(config.local_path, backlog, config.repo, args.main_branch, args.port)
+            serve(
+                config.local_path,
+                backlog,
+                config.repo,
+                args.main_branch,
+                args.port,
+                plugin_path=plugin_path,
+                model=args.model,
+            )
+            return
+        spec_switch = f"{config.repo}#{SPEC_LANE}"
+        if args.action == "spec-enable":
+            backlog.set_enabled(True, repo=spec_switch)
+            print("Spec runs enabled.")
+            return
+        if args.action == "spec-pause":
+            backlog.set_enabled(False, repo=spec_switch)
+            print("Spec runs paused.")
             return
         if args.action == "pause":
             backlog.set_enabled(False, repo=config.repo)
@@ -118,6 +164,36 @@ def main(argv: list[str]) -> None:
             raise PilotError("GITHUB_TOKEN must be set for GitHub-backed pilot commands")
         # PyGithub otherwise retries POST requests before the controller can reconcile.
         with Github(auth=Auth.Token(token), retry=None, timeout=30) as client:
+            if args.action.startswith("spec-"):
+                runner = SpecRun(
+                    config.local_path,
+                    backlog,
+                    client.get_repo(config.repo),
+                    args.main_branch,
+                    config.budget,
+                    agent=CopilotAgent(plugin_path, model=args.model) if plugin_path else None,
+                )
+                if args.action == "spec-enqueue":
+                    spec = args.spec if args.spec.is_absolute() else config.local_path / args.spec
+                    item = runner.enqueue(
+                        spec,
+                        allowed_paths=args.allowed_paths,
+                        test_command=args.test_command,
+                        mode=args.approval_mode,
+                    )
+                    print(f"Queued spec {item.path}: {item.run_id}")
+                elif args.action == "spec-run":
+                    number = runner.run(args.run_id)
+                    if number is None:
+                        pending = runner.ledger(backlog.get(args.run_id)).restore().checkpoints
+                        print(f"Review {runner.patch_path(args.run_id)}")
+                        print(f"Waiting for human decision on tree {pending['approval_pending']}")
+                    else:
+                        print(f"Draft evidence: https://github.com/{config.repo}/pull/{number}")
+                elif args.action == "spec-decide":
+                    runner.approve(args.run_id, args.tree, approved=args.decision == "approve")
+                    print("Decision recorded.")
+                return
             pilot = DocsPilot(
                 config.local_path,
                 backlog,

@@ -7,7 +7,7 @@
   "created": "2026-12-12",
   "updated": "2026-12-15",
   "guidance": "full",
-  "next": "Review the implementation, verify an isolated locked restore, then activate and verify the GitHub rules before enabling a docs pilot run.",
+  "next": "Run one human-mode spec run against a fetched target checkout, review the patch and draft, then decide whether to allow autonomous spec runs.",
   "decisions": [
     "DEC-001: Both spend/usage and execution budgets.",
     "DEC-002: Premium requests per run; defaults 100 requests, 60 calls, 120 min, 5 iterations, 5 issues, 3 PRs.",
@@ -17,7 +17,8 @@
     "DEC-006: User selected a fixed 1.0 premium-request reservation per agent call; one call may overrun it, and missing usage blocks later calls.",
     "DEC-007: User chose repository-relative POSIX glob patterns for protected paths with built-in control-surface defaults.",
     "DEC-008: User prioritized a paused-by-default internal-docs draft pilot with workspace isolation, required review and checks, and measurement before expansion.",
-    "DEC-009: User selected a local browser dashboard for the docs pilot only."
+    "DEC-009: User selected a local browser dashboard for the docs pilot only.",
+    "DEC-010: User added a spec-run lane: full DAH RPI from a target-repo spec to one draft PR, per-run approval mode, paths, and test command."
   ],
   "blockers": [
     "Rollout: activate and verify the GitHub ruleset after the workflow and CODEOWNERS land on main.",

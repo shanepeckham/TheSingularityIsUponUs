@@ -294,6 +294,60 @@ Missing cost evidence or no merged PRs makes cost per
 accepted PR unknown, not zero. Do not expand the pilot until those live
 measurements have been reviewed.
 
+## Spec runs against an existing codebase
+
+A spec run starts from a Markdown spec in **your target repository's** checkout,
+such as `specs/my-feature/prd.md`. It does not need a spec in this repository.
+The controller clones the target base into an isolated workspace with no
+`origin` remote. A Copilot SDK session with the Disciplined AI Harness plugin
+then runs DAH RPI in `auto` mode: research, plan, implement, and review. The
+agent keeps its artifacts in `specs/<slug>/`. The controller collects the
+candidate, then:
+
+1. Rejects changes outside the allowed paths. The spec folder is always
+   allowed. Workflows, `CODEOWNERS`, `.git`, and `.release-flow` are always
+   denied.
+2. Runs your test command without a shell or `GITHUB_TOKEN` and requires a
+   zero exit code.
+3. Waits for your approval of the exact candidate tree, or publishes directly
+   in autonomous mode.
+4. Opens one draft PR whose commit carries `Refs: <slug>` and `Run-ID:`
+   trailers.
+
+The source checkout is never modified. Merge stays human-owned.
+
+```bash
+export GITHUB_TOKEN=...   # scoped to the target repository
+export DAH_PLUGIN_PATH=/path/to/Disciplined-AI-Harness/plugins/disciplined-ai-harness
+git -C /path/to/target fetch origin main
+uv run release-flow pilot --repo OWNER/TARGET --path /path/to/target dashboard --port 8765
+```
+
+In the **Spec runs** section of the dashboard:
+
+1. Choose **Enable spec runs**.
+2. Enter the spec path, the allowed paths (one glob per line), the test command,
+   and the approval mode.
+3. Select **Queue spec run**, then **Start / resume** with a draft quota,
+   runtime limit, and premium request budget.
+4. In human mode, inspect the candidate patch and the RPI summary, approve or
+   deny, and resume to publish.
+
+The same flow is available from the CLI with `spec-enable`, `spec-enqueue
+--spec … --allowed-paths … --test-command …`, `spec-run RUN_ID`, `spec-decide
+RUN_ID TREE approve`, and `spec-pause`. The spec pause switch is separate from
+the docs pilot switch.
+
+Safety notes:
+
+- The target code and spec are sent to the model.
+- The test command executes code the agent wrote, so run the dashboard on a
+  machine where that is acceptable.
+- Human review and required CI on the draft are the backstop.
+- Autonomous mode refuses to publish unless the base branch has a rule
+  requiring at least one approving review.
+- If the base branch advances or is missing locally, fetch it and queue again.
+
 ---
 
 ## Operator Setup (Optional)

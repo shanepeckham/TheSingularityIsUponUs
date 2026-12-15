@@ -1,9 +1,10 @@
-"""Loopback-only browser controls for the docs pilot."""
+"""Loopback-only browser controls for the docs pilot and spec-run lane."""
 
 import base64
 import json
 import os
 import secrets
+import shlex
 import sqlite3
 from concurrent.futures import Future, ThreadPoolExecutor
 from collections.abc import Iterator
@@ -16,13 +17,16 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 from github import Auth, Github, GithubException
 
-from .backlog import Backlog
+from .backlog import Backlog, WorkItem
 from .budget import BudgetLimitError
 from .config import BudgetConfig
 from .ledger import LedgerCorruptionError, RunLedger
 from .pilot import LANE, DocsPilot, PilotError
 from .pilot_metrics import collect_baseline
+from .spec_run import LANE as SPEC_LANE
+from .spec_run import CopilotAgent, SpecRequest, SpecRun, spec_slug
 
+_MAX_PATCH_VIEW = 256 * 1024
 _ERRORS = (PilotError, BudgetLimitError, ValueError, OSError, sqlite3.Error)
 _STYLE = """
 * { box-sizing: border-box }
@@ -51,8 +55,20 @@ textarea { min-height: 10rem } pre { white-space: pre-wrap; overflow-wrap: anywh
 class Dashboard:
     """Translate owner actions to the existing, gated pilot API."""
 
-    def __init__(self, source: Path, backlog: Backlog, repo: str, base: str) -> None:
+    def __init__(
+        self,
+        source: Path,
+        backlog: Backlog,
+        repo: str,
+        base: str,
+        *,
+        plugin_path: Path | None = None,
+        model: str | None = None,
+    ) -> None:
         self.source = source
+        self.plugin_path = plugin_path
+        self.model = model
+        self.spec_switch = f"{repo}#{SPEC_LANE}"
         self.backlog = backlog
         self.repo = repo
         self.base = base
@@ -66,17 +82,35 @@ class Dashboard:
         self.job: tuple[str, Future[str]] | None = None
 
     @contextmanager
-    def pilot(self, budget: BudgetConfig | None = None) -> Iterator[DocsPilot]:
+    def github(self) -> Iterator[Github]:
         token = os.environ.get("GITHUB_TOKEN")
         if not token:
             raise PilotError("Set GITHUB_TOKEN in the dashboard process for GitHub-backed actions.")
         with Github(auth=Auth.Token(token), retry=None, timeout=30) as client:
+            yield client
+
+    @contextmanager
+    def pilot(self, budget: BudgetConfig | None = None) -> Iterator[DocsPilot]:
+        with self.github() as client:
             yield DocsPilot(
                 self.source,
                 self.backlog,
                 client.get_repo(self.repo),
                 self.base,
                 budget or BudgetConfig(max_issues=0, max_pull_requests=1),
+            )
+
+    @contextmanager
+    def spec_runner(self, budget: BudgetConfig | None = None) -> Iterator[SpecRun]:
+        agent = CopilotAgent(self.plugin_path, model=self.model) if self.plugin_path else None
+        with self.github() as client:
+            yield SpecRun(
+                self.source,
+                self.backlog,
+                client.get_repo(self.repo),
+                self.base,
+                budget or BudgetConfig(max_issues=0, max_pull_requests=1),
+                agent=agent,
             )
 
     def run(self, run_id: str, budget: BudgetConfig) -> str:
@@ -86,7 +120,67 @@ class Dashboard:
             f"Run {run_id}: draft #{number} recorded." if number else "Awaiting a human decision."
         )
 
+    def run_spec(self, run_id: str, budget: BudgetConfig) -> str:
+        with self.spec_runner(budget) as runner:
+            number = runner.run(run_id)
+        return (
+            f"Spec run {run_id}: draft #{number} recorded."
+            if number
+            else "Spec run awaiting a human decision on the candidate."
+        )
+
+    def schedule(self, run_id: str, lane: str, fields: dict[str, str]) -> str:
+        item = self.backlog.get(run_id)
+        if (item.repo, item.lane, item.base) != (self.repo.casefold(), lane, self.base):
+            raise PilotError("Run does not belong to this dashboard.")
+        budget = BudgetConfig(
+            max_issues=0,
+            max_pull_requests=int(fields["quota"]),
+            max_runtime_minutes=int(fields["minutes"]),
+            **({"max_premium_requests": int(fields["premium"])} if fields.get("premium") else {}),
+        )
+        if budget.max_pull_requests > 1:
+            raise PilotError("Each run publishes at most one draft.")
+        task = self.run if lane == LANE else self.run_spec
+        with self.lock:
+            if self.job is not None and not self.job[1].done():
+                raise PilotError("A run is already active. Pause or wait for it to finish.")
+            self.job = (run_id, self.worker.submit(task, run_id, budget))
+        return "Run scheduled. Refresh to see the latest result."
+
+    def perform_spec(self, action: str, fields: dict[str, str]) -> str:
+        if action == "/spec/pause":
+            with self.lock:
+                self.pause_revision += 1
+                self.backlog.set_enabled(False, repo=self.spec_switch)
+            return "Spec runs paused. A step already in flight may still complete."
+        if action == "/spec/enable":
+            self.backlog.set_enabled(True, repo=self.spec_switch)
+            return "Spec runs enabled. Autonomous runs still require a review rule to publish."
+        if action == "/spec/enqueue":
+            spec = Path(fields["spec"].strip())
+            with self.spec_runner() as runner:
+                item = runner.enqueue(
+                    spec if spec.is_absolute() else self.source / spec,
+                    allowed_paths=fields["allowed"],
+                    test_command=fields["command"],
+                    mode=fields["mode"],
+                )
+            return f"Queued spec {item.path}: {item.run_id}"
+        if action == "/spec/decide":
+            decision = fields["decision"]
+            if decision not in {"approve", "deny"}:
+                raise PilotError("Choose approve or deny.")
+            with self.spec_runner() as runner:
+                runner.approve(fields["run_id"], fields["tree"], approved=decision == "approve")
+            return "Decision recorded. Resume the run to publish the approved candidate."
+        if action == "/spec/run":
+            return self.schedule(fields["run_id"], SPEC_LANE, fields)
+        raise PilotError("Unknown dashboard action.")
+
     def perform(self, action: str, fields: dict[str, str]) -> str:
+        if action.startswith("/spec/"):
+            return self.perform_spec(action, fields)
         if action == "/pause":
             with self.lock:
                 self.pause_revision += 1
@@ -121,22 +215,7 @@ class Dashboard:
                 pilot.approve(fields["run_id"], fields["tree"], approved=decision == "approve")
             return "Decision recorded. Approval does not publish; resume the run to proceed."
         if action == "/run":
-            run_id = fields["run_id"]
-            item = self.backlog.get(run_id)
-            if (item.repo, item.lane, item.base) != (self.repo.casefold(), LANE, self.base):
-                raise PilotError("Run does not belong to this dashboard.")
-            budget = BudgetConfig(
-                max_issues=0,
-                max_pull_requests=int(fields["quota"]),
-                max_runtime_minutes=int(fields["minutes"]),
-            )
-            if budget.max_pull_requests > 1:
-                raise PilotError("The docs pilot allows at most one draft per run.")
-            with self.lock:
-                if self.job is not None and not self.job[1].done():
-                    raise PilotError("A run is already active. Pause or wait for it to finish.")
-                self.job = (run_id, self.worker.submit(self.run, run_id, budget))
-            return "Run scheduled. Refresh to see the latest result."
+            return self.schedule(fields["run_id"], LANE, fields)
         raise PilotError("Unknown dashboard action.")
 
     def activity(self) -> str:
@@ -173,74 +252,129 @@ class Dashboard:
             f'<button class="{style}">{escape(button)}</button></form>'
         )
 
+    def card(self, item: WorkItem, heading: str, details: str, *, prefix: str = "") -> str:
+        """Render one run with its pending decision, publication evidence, and resume form."""
+        try:
+            state = RunLedger(item.run_id, directory=self.backlog.directory).restore()
+        except LedgerCorruptionError as error:
+            return (
+                f'<p class="notice">Cannot read run {escape(item.run_id)}: {escape(str(error))}</p>'
+            )
+        identity = {"run_id": item.run_id}
+        tree = state.checkpoints.get("approval_pending")
+        review = ""
+        if tree and not state.approvals:
+            review = (
+                f"<p>Pending decision for candidate tree <code>{escape(tree)}</code>.</p>"
+                '<div class="actions">'
+                + self.form(
+                    f"{prefix}/decide",
+                    "",
+                    "Approve candidate",
+                    hidden={**identity, "tree": tree, "decision": "approve"},
+                )
+                + self.form(
+                    f"{prefix}/decide",
+                    "",
+                    "Deny candidate",
+                    hidden={**identity, "tree": tree, "decision": "deny"},
+                    style="stop",
+                )
+                + "</div>"
+            )
+        elif state.approvals:
+            review = (
+                "<p>Publication approved.</p>"
+                if state.approvals[-1].approved
+                else "<p>Publication denied.</p>"
+            )
+        prs = "".join(
+            f'<p><a href="https://github.com/{escape(self.repo)}/pull/{number}">'
+            f"Review PR #{number} in GitHub</a></p>"
+            for number in state.pull_request_ids
+            if number.isascii() and number.isdecimal()
+        )
+        attempted = "pr_attempted" in state.checkpoints
+        if attempted and not prs:
+            review += "<p>Publication outcome uncertain. Resume to reconcile, not recreate.</p>"
+        summary = state.checkpoints.get("agent_summary")
+        if summary:
+            details += f"<details><summary>RPI agent summary</summary><pre>{escape(summary)}</pre></details>"
+        run = ""
+        if not prs and (not state.approvals or state.approvals[-1].approved):
+            premium = (
+                '<label>Premium request budget <input name="premium" type="number"'
+                ' min="0" value="100" required></label>'
+                if prefix
+                else ""
+            )
+            run = self.form(
+                f"{prefix}/run",
+                '<div class="actions"><label>Draft quota <input name="quota" type="number"'
+                ' min="0" max="1" value="1" required></label>'
+                '<label>Runtime limit (minutes) <input name="minutes" type="number"'
+                f' min="0" value="120" required></label>{premium}</div>',
+                "Reconcile" if attempted else "Start / resume",
+                hidden=identity,
+            )
+        return (
+            f"<article><h3>{heading}</h3>"
+            f"<p><code>{escape(item.path)}</code><br><small>Run {escape(item.run_id)}"
+            f"<br>Base {escape(item.base_sha)}</small></p>"
+            f"{details}{review}{prs}{run}</article>"
+        )
+
     def rows(self) -> str:
+        rows = [
+            self.card(
+                item,
+                f"{escape(item.task_ref)} · {escape(item.mode)}",
+                f"<details><summary>Inspect queued Markdown</summary><pre>{escape(item.text)}"
+                "</pre></details>",
+            )
+            for item in self.backlog.list(self.repo, LANE)
+            if item.base == self.base
+        ]
+        return "".join(rows) or "<p>No proposals queued for this branch.</p>"
+
+    def spec_rows(self) -> str:
         rows = []
-        for item in self.backlog.list(self.repo, LANE):
+        for item in self.backlog.list(self.repo, SPEC_LANE):
             if item.base != self.base:
                 continue
             try:
-                state = RunLedger(item.run_id, directory=self.backlog.directory).restore()
-            except LedgerCorruptionError as error:
+                request = SpecRequest.load(item.text)
+            except (KeyError, TypeError, ValueError) as error:
                 rows.append(
                     f'<p class="notice">Cannot read run {escape(item.run_id)}: {escape(str(error))}</p>'
                 )
                 continue
-            identity = {"run_id": item.run_id}
-            tree = state.checkpoints.get("approval_pending")
-            review = ""
-            if tree and not state.approvals:
-                review = (
-                    f"<p>Pending decision for candidate tree <code>{escape(tree)}</code>.</p>"
-                    '<div class="actions">'
-                    + self.form(
-                        "/decide",
-                        "",
-                        "Approve candidate",
-                        hidden={**identity, "tree": tree, "decision": "approve"},
-                    )
-                    + self.form(
-                        "/decide",
-                        "",
-                        "Deny candidate",
-                        hidden={**identity, "tree": tree, "decision": "deny"},
-                        style="stop",
-                    )
-                    + "</div>"
-                )
-            elif state.approvals:
-                review = (
-                    "<p>Publication approved.</p>"
-                    if state.approvals[-1].approved
-                    else "<p>Publication denied.</p>"
-                )
-            prs = "".join(
-                f'<p><a href="https://github.com/{escape(self.repo)}/pull/{number}">'
-                f"Review PR #{number} in GitHub</a></p>"
-                for number in state.pull_request_ids
-                if number.isascii() and number.isdecimal()
+            details = (
+                f"<p>Allowed paths: <code>{escape(', '.join(request.allowed_paths))}</code><br>"
+                f"Test command: <code>{escape(shlex.join(request.test_command))}</code></p>"
+                f"<details><summary>Inspect queued spec</summary><pre>{escape(request.spec)}"
+                "</pre></details>"
             )
-            attempted = "pr_attempted" in state.checkpoints
-            if attempted and not prs:
-                review += "<p>Publication outcome uncertain. Resume to reconcile, not recreate.</p>"
-            run = ""
-            if not prs and (not state.approvals or state.approvals[-1].approved):
-                run = self.form(
-                    "/run",
-                    '<div class="actions"><label>Draft quota <input name="quota" type="number"'
-                    ' min="0" max="1" value="1" required></label>'
-                    '<label>Runtime limit (minutes) <input name="minutes" type="number"'
-                    ' min="0" value="120" required></label></div>',
-                    "Reconcile" if attempted else "Start / resume",
-                    hidden=identity,
+            patch = self.backlog.directory / "spec-runs" / item.run_id / "candidate.patch"
+            if patch.is_file():
+                with patch.open("rb") as handle:
+                    content = handle.read(_MAX_PATCH_VIEW + 1)
+                text = content[:_MAX_PATCH_VIEW].decode("utf-8", errors="replace")
+                if len(content) > _MAX_PATCH_VIEW:
+                    text += f"\n… truncated; full patch at {patch}"
+                details += (
+                    f"<details><summary>Review candidate patch</summary><pre>{escape(text)}"
+                    "</pre></details>"
                 )
             rows.append(
-                f"<article><h3>{escape(item.task_ref)} · {escape(item.mode)}</h3>"
-                f"<p><code>{escape(item.path)}</code><br><small>Run {escape(item.run_id)}"
-                f"<br>Base {escape(item.base_sha)}</small></p>"
-                f"<details><summary>Inspect queued Markdown</summary><pre>{escape(item.text)}"
-                f"</pre></details>{review}{prs}{run}</article>"
+                self.card(
+                    item,
+                    f"{escape(spec_slug(item.path))} · {escape(item.mode)}",
+                    details,
+                    prefix="/spec",
+                )
             )
-        return "".join(rows) or "<p>No proposals queued for this branch.</p>"
+        return "".join(rows) or "<p>No spec runs queued for this branch.</p>"
 
     def page(self, notice: str = "", *, baseline: dict[str, object] | None = None) -> str:
         enabled = self.backlog.is_enabled(self.repo)
@@ -255,6 +389,35 @@ class Dashboard:
             '<textarea name="proposal" required></textarea></label>',
             "Queue proposal",
         )
+        spec_enabled = self.backlog.is_enabled(self.spec_switch)
+        agent = (
+            f"DAH plugin: <code>{escape(str(self.plugin_path))}</code>"
+            if self.plugin_path
+            else "<strong>No DAH plugin configured.</strong> Set DAH_PLUGIN_PATH or pass"
+            " --harness-plugin-path before starting spec runs."
+        )
+        spec_form = self.form(
+            "/spec/enqueue",
+            '<label>Spec document (path in the target checkout) <input name="spec"'
+            ' placeholder="specs/my-feature/prd.md" required></label>'
+            '<label>Approval mode <select name="mode"><option value="human">Human approval'
+            '</option><option value="autonomous">Autonomous draft (needs review rule)</option>'
+            "</select></label>"
+            "<label>Allowed paths (one glob per line; the spec folder is always allowed)"
+            '<textarea name="allowed" rows="4" style="min-height:5rem" required'
+            ' placeholder="src/**&#10;tests/**"></textarea></label>'
+            "<label>Test command (run in the isolated clone, no shell)"
+            ' <input name="command" placeholder="pytest -q" required></label>',
+            "Queue spec run",
+        )
+        spec_section = f"""<section><h2>Spec runs · {'Enabled' if spec_enabled else 'Paused'}</h2>
+<p>Point at a spec in the target checkout. The DAH RPI agent researches, plans, implements and
+reviews in an isolated clone; the controller runs your test command, checks paths, and opens one
+draft PR. Merge stays human-owned.</p><p>{agent}</p>
+<div class="actions">{self.form('/spec/enable', '', 'Enable spec runs')}
+{self.form('/spec/pause', '', 'Stop / pause spec runs', style='stop')}</div>
+<div class="grid"><div><h3>Start from a spec</h3>{spec_form}</div>
+<div><h3>Spec run queue and review</h3>{self.spec_rows()}</div></div></section>"""
         metrics = ""
         if baseline is not None:
             labels = {
@@ -278,21 +441,22 @@ class Dashboard:
             )
         return f"""<!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
-<title>Release Flow · Docs pilot</title><style>{_STYLE}</style>
-<main><header><small>RELEASE FLOW · LOCAL OPERATOR</small><h1>Docs pilot</h1>
+<title>Release Flow · Operator</title><style>{_STYLE}</style>
+<main><header><small>RELEASE FLOW · LOCAL OPERATOR</small><h1>Operator dashboard</h1>
 <p>{escape(self.repo)} · {escape(self.base)} · <strong>{'Enabled' if enabled else 'Paused'}</strong></p>
 <p>Local checkout: <code>{escape(str(self.source))}</code></p>
 </header>
 {f'<p class="notice" role="status">{escape(notice)}</p>' if notice else ''}
-<div class="grid"><section><h2>Controls</h2><p>{escape(self.activity())}</p>
+{spec_section}
+<div class="grid"><section><h2>Docs pilot controls</h2><p>{escape(self.activity())}</p>
 <p>Paused runs cannot start new preparation or publication. A request already in flight may finish.</p>
 <div class="actions">{self.form('/enable', '', 'Verify rules and enable')}
 {self.form('/pause', '', 'Stop / pause', style='stop')}<a href="/">Refresh status</a></div>
 <p>Drafts only. Review and merge remain human-owned in GitHub.</p>
 <a href="/baseline">Load pilot metrics</a>
 {metrics}</section>
-<section><h2>Configure a proposal</h2>{config}</section></div>
-<section><h2>Run queue and review</h2>{self.rows()}</section></main></html>"""
+<section><h2>Configure a docs proposal</h2>{config}</section></div>
+<section><h2>Docs pilot queue and review</h2>{self.rows()}</section></main></html>"""
 
 
 def create_server(dashboard: Dashboard, port: int) -> ThreadingHTTPServer:
@@ -401,12 +565,21 @@ def create_server(dashboard: Dashboard, port: int) -> ThreadingHTTPServer:
     return server
 
 
-def serve(source: Path, backlog: Backlog, repo: str, base: str, port: int) -> None:
+def serve(
+    source: Path,
+    backlog: Backlog,
+    repo: str,
+    base: str,
+    port: int,
+    *,
+    plugin_path: Path | None = None,
+    model: str | None = None,
+) -> None:
     """Run until interrupted; wait for any active operation on shutdown."""
-    dashboard = Dashboard(source, backlog, repo, base)
+    dashboard = Dashboard(source, backlog, repo, base, plugin_path=plugin_path, model=model)
     try:
         with create_server(dashboard, port) as server:
-            print(f"Docs pilot dashboard: http://127.0.0.1:{server.server_port}/", flush=True)
+            print(f"Release Flow dashboard: http://127.0.0.1:{server.server_port}/", flush=True)
             print(
                 f"Sign in as operator with this session password: {dashboard.password}", flush=True
             )

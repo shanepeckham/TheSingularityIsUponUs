@@ -1,5 +1,6 @@
 """Verify the dashboard's local boundary and pilot wiring."""
 
+import json
 from contextlib import contextmanager
 from http.client import HTTPConnection
 from threading import Event, Thread
@@ -12,6 +13,7 @@ from release_flow.backlog import Backlog
 from release_flow.dashboard import Dashboard, create_server
 from release_flow.ledger import RunLedger
 from release_flow.pilot import LANE, PilotError
+from release_flow.spec_run import LANE as SPEC_LANE
 
 
 @pytest.fixture
@@ -161,3 +163,46 @@ def test_enable_uses_existing_rules_gate_and_baseline_labels_unknowns(operator, 
     status, page, _ = request("/baseline")
     assert status == 200 and "<dt>First-pass CI</dt><dd>75%</dd>" in page
     assert "<dt>Premium requests per accepted PR</dt><dd>Not measured</dd>" in page
+
+
+def test_spec_lane_queues_target_spec_reviews_patch_and_pauses_separately(operator, monkeypatch):
+    dashboard, request = operator
+    runner = Mock()
+
+    @contextmanager
+    def use_runner(budget=None):
+        yield runner
+
+    monkeypatch.setattr(dashboard, "spec_runner", use_runner)
+    dashboard.backlog.set_enabled(True, repo=dashboard.repo)
+    csrf = {"csrf": dashboard.token}
+    fields = {**csrf, "spec": "specs/feat/prd.md", "mode": "human"}
+    fields |= {"allowed": "src/**\ntests/**", "command": "pytest -q"}
+    assert request("/spec/enqueue", fields)[0] == 303
+    assert runner.enqueue.call_args.args == (dashboard.source / "specs/feat/prd.md",)
+    assert runner.enqueue.call_args.kwargs["allowed_paths"] == "src/**\ntests/**"
+
+    request_text = json.dumps(
+        {"spec": "<b>spec</b>", "allowed_paths": ["src/**"], "test_command": ["pytest", "-q"]}
+    )
+    item = dashboard.backlog.enqueue(
+        dashboard.repo, request_text, lane=SPEC_LANE, path="specs/feat/prd.md", base="main"
+    )
+    RunLedger(item.run_id, directory=dashboard.backlog.directory).record_checkpoint(
+        "approval_pending", "b" * 40
+    )
+    patch = dashboard.backlog.directory / "spec-runs" / item.run_id / "candidate.patch"
+    patch.parent.mkdir(parents=True)
+    patch.write_text("+<i>VALUE = 2</i>\n", encoding="utf-8")
+    page = request()[1]
+    assert "Review candidate patch" in page and "+&lt;i&gt;VALUE" in page
+    assert "&lt;b&gt;spec" in page and "pytest -q" in page
+    decision = {**csrf, "run_id": item.run_id, "tree": "b" * 40, "decision": "deny"}
+    assert request("/spec/decide", decision)[0] == 303
+    runner.approve.assert_called_once_with(item.run_id, "b" * 40, approved=False)
+
+    assert request("/spec/enable", csrf)[0] == 303
+    assert dashboard.backlog.is_enabled(dashboard.spec_switch)
+    assert request("/spec/pause", csrf)[0] == 303
+    assert not dashboard.backlog.is_enabled(dashboard.spec_switch)
+    assert dashboard.backlog.is_enabled(dashboard.repo)
