@@ -281,6 +281,7 @@ class Dashboard:
 <title>Release Flow · Docs pilot</title><style>{_STYLE}</style>
 <main><header><small>RELEASE FLOW · LOCAL OPERATOR</small><h1>Docs pilot</h1>
 <p>{escape(self.repo)} · {escape(self.base)} · <strong>{'Enabled' if enabled else 'Paused'}</strong></p>
+<p>Local checkout: <code>{escape(str(self.source))}</code></p>
 </header>
 {f'<p class="notice" role="status">{escape(notice)}</p>' if notice else ''}
 <div class="grid"><section><h2>Controls</h2><p>{escape(self.activity())}</p>
@@ -325,7 +326,7 @@ def create_server(dashboard: Dashboard, port: int) -> ThreadingHTTPServer:
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(payload)))
             self.send_header("Cache-Control", "no-store")
-            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Referrer-Policy", "same-origin")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header(
                 "Content-Security-Policy",

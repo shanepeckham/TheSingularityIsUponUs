@@ -231,8 +231,21 @@ base branch, mark a draft ready, or merge.
 For browser controls, start the local dashboard:
 
 ```bash
-uv run release-flow pilot dashboard
+uv run release-flow pilot --repo OWNER/REPO --path /absolute/path/to/checkout dashboard --port 8765
 ```
+
+Run this command from the Release Flow checkout. Set `--repo` to the target
+GitHub repository and `--path` to its local Git checkout, then fetch its
+protected base into that checkout. Use `--main-branch BRANCH` before `dashboard`
+if the target base is not `main`. Alternatively, omit `--repo` and set
+`GITHUB_REPO_OWNER` and `GITHUB_REPO_NAME`. Supply a `GITHUB_TOKEN` scoped to
+the target repository. The dashboard header shows the selected repository,
+branch, and checkout; restart it to change them.
+
+The target must have the DAH plan task, `docs/internal/` scope, compatible
+locked Python preflight, and GitHub rules described above. These checks are
+not automatically installed in another project. The pilot cannot currently run
+against an arbitrary codebase without that setup.
 
 Open the printed loopback address and sign in as `operator` with the
 one-session password printed in the terminal. The dashboard shares the CLI

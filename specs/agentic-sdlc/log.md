@@ -53,3 +53,8 @@
 
 - Change (DEC-009): Added a password-protected loopback dashboard that uses the existing pilot gates, durable queue, and candidate-specific decisions. Stop remains available during a run. GitHub still owns review and merge, and GitHub rules were not changed.
 - Checks: locked CI command (233 passed), including authenticated HTTP flows, escaped proposal display, GitHub rule gating, and pause during an active run; scoped Ruff and mypy; DAH strict check. No live pilot ran.
+
+## 2026-12-15 T-016
+
+- Change: Fixed same-origin browser forms without relaxing origin validation and added explicit repository selection and checkout display.
+- Checks: targeted tests failed before the fix and passed afterward; full suite (237 passed); scoped Black, Ruff, and mypy; browser enabled and paused an isolated mock pilot; DAH strict check. No live pilot ran or GitHub rules changed.

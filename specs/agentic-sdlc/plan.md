@@ -35,6 +35,7 @@ publisher. Verify with the locked command used by the GitHub workflow.
 - [x] T-013 (FR-020, AC-020): Before unattended preparation or publication, require the locked preflight on the protected base and the effective GitHub checks and review rules. Verify: the workflow command and fail-closed pilot tests. Depends: T-001, T-008.
 - [x] T-014 (AC-011, F-004, DEC-008): Isolate the source checkout and limit the default-off pilot to internal Markdown drafts, with human merge, a persistent pause, and baseline reporting. Verify: `pytest tests/test_pilot.py`. Depends: T-011, T-012, T-013.
 - [x] T-015 (AC-012, AC-020, DEC-009): Add a local docs-pilot dashboard for configuring proposals and limits, running or pausing work, and viewing evidence and decisions. Verify: `pytest tests/test_dashboard.py`. Depends: T-014.
+- [x] T-016 (AC-012, DEC-009): Fix same-origin dashboard form submissions and expose explicit target-repository selection. Verify: `pytest tests/test_dashboard.py tests/test_pilot_cli.py`. Depends: T-015.
 
 ## Deferred
 

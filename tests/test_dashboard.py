@@ -32,10 +32,11 @@ def operator(tmp_path):
                     headers["Content-Type"] = "application/x-www-form-urlencoded"
                     connection.request("POST", path, urlencode(fields), headers)
                 response = connection.getresponse()
-                return response.status, response.read().decode()
+                return response.status, response.read().decode(), dict(response.getheaders())
             finally:
                 connection.close()
 
+        request.port = server.server_port
         try:
             yield dashboard, request
         finally:
@@ -55,6 +56,27 @@ def test_local_dashboard_requires_auth_and_rejects_cross_origin_stop(operator):
     assert dashboard.backlog.is_enabled(dashboard.repo)
     assert request("/pause", {"csrf": dashboard.token})[0] == 303
     assert not dashboard.backlog.is_enabled(dashboard.repo)
+
+
+def test_dashboard_supports_same_origin_browser_forms(operator, monkeypatch):
+    dashboard, request = operator
+    pilot = Mock()
+
+    @contextmanager
+    def use_pilot():
+        yield pilot
+
+    monkeypatch.setattr(dashboard, "pilot", use_pilot)
+    status, page, headers = request()
+    assert status == 200
+    assert headers["Referrer-Policy"] == "same-origin"
+    assert str(dashboard.source) in page
+    origin = f"http://127.0.0.1:{request.port}"
+    assert request("/enable", {"csrf": dashboard.token}, Origin=origin)[0] == 303
+    pilot.verify_rules.assert_called_once()
+    assert request("/pause", {"csrf": dashboard.token}, Origin=origin)[0] == 303
+    assert not dashboard.backlog.is_enabled(dashboard.repo)
+    assert request("/pause", {"csrf": dashboard.token}, Origin="null")[0] == 403
 
 
 def test_candidate_review_escapes_content_and_submits_exact_tree(operator, monkeypatch):
@@ -77,7 +99,7 @@ def test_candidate_review_escapes_content_and_submits_exact_tree(operator, monke
         yield pilot
 
     monkeypatch.setattr(dashboard, "pilot", use_pilot)
-    status, page = request()
+    status, page, _ = request()
     assert status == 200 and "Approve candidate" in page
     assert "&lt;script&gt;" in page and "<script>alert" not in page
     assert (
@@ -136,6 +158,6 @@ def test_enable_uses_existing_rules_gate_and_baseline_labels_unknowns(operator, 
     pilot.verify_rules.side_effect = None
     assert request("/enable", fields)[0] == 303
     assert dashboard.backlog.is_enabled(dashboard.repo)
-    status, page = request("/baseline")
+    status, page, _ = request("/baseline")
     assert status == 200 and "<dt>First-pass CI</dt><dd>75%</dd>" in page
     assert "<dt>Premium requests per accepted PR</dt><dd>Not measured</dd>" in page

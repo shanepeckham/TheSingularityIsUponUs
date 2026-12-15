@@ -18,6 +18,7 @@ from .pilot_metrics import collect_baseline
 def main(argv: list[str]) -> None:
     """Operate the pilot without starting the general-purpose Copilot client."""
     parser = argparse.ArgumentParser(prog="release-flow pilot")
+    parser.add_argument("--repo", help="Target GitHub repository in owner/name format")
     parser.add_argument("--path", type=Path, default=Path.cwd(), help="Trusted local Git checkout")
     parser.add_argument("--state-dir", type=Path, help="Durable owner-controlled state directory")
     parser.add_argument("--main-branch", default="main")
@@ -47,12 +48,14 @@ def main(argv: list[str]) -> None:
     args = parser.parse_args(argv)
     owner = os.environ.get("GITHUB_REPO_OWNER")
     name = os.environ.get("GITHUB_REPO_NAME")
-    if not owner or not name:
-        parser.error("GITHUB_REPO_OWNER and GITHUB_REPO_NAME must be set")
+    if args.repo is not None and not args.repo:
+        parser.error("--repo must be in OWNER/NAME format")
+    if args.repo is None and (not owner or not name):
+        parser.error("Specify --repo OWNER/NAME or set GITHUB_REPO_OWNER and GITHUB_REPO_NAME")
 
     try:
         config = ReleaseFlowConfig(
-            repo=f"{owner}/{name}",
+            repo=args.repo if args.repo is not None else f"{owner}/{name}",
             local_path=args.path.resolve(),
             budget=BudgetConfig(
                 max_issues=0,
