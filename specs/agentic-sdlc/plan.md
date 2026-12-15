@@ -34,6 +34,7 @@ publisher. Verify with the locked command used by the GitHub workflow.
 - [x] T-012 (FR-019, AC-019, AC-009): Deduplicate and persist follow-ups; restore candidate-bound pilot decisions and observe uncertain draft creation without a second create. Verify: `pytest tests/test_backlog.py tests/test_ledger.py tests/test_pilot.py`. Depends: T-003, T-007.
 - [x] T-013 (FR-020, AC-020): Before unattended preparation or publication, require the locked preflight on the protected base and the effective GitHub checks and review rules. Verify: the workflow command and fail-closed pilot tests. Depends: T-001, T-008.
 - [x] T-014 (AC-011, F-004, DEC-008): Isolate the source checkout and limit the default-off pilot to internal Markdown drafts, with human merge, a persistent pause, and baseline reporting. Verify: `pytest tests/test_pilot.py`. Depends: T-011, T-012, T-013.
+- [x] T-015 (AC-012, AC-020, DEC-009): Add a local docs-pilot dashboard for configuring proposals and limits, running or pausing work, and viewing evidence and decisions. Verify: `pytest tests/test_dashboard.py`. Depends: T-014.
 
 ## Deferred
 
@@ -45,6 +46,7 @@ publisher. Verify with the locked command used by the GitHub workflow.
 - DEC-006 (user): Reserve 1.0 premium-request unit before each agent call, then settle against SDK-reported actual usage. If one call exceeds the cap, record the overrun and stop; a single-call overrun remains possible. Missing telemetry blocks further agent calls.
 - DEC-007 (user): Use repository-relative POSIX glob patterns for protected paths, with defaults `release_flow/**`, `.github/workflows/**`, `dah.json`, `specs/**/state.json`, `pyproject.toml`, and `uv.lock`.
 - DEC-008 (user): Bring F-004 forward, require locked CI and code-owner review, and pilot internal documentation drafts only. Keep merge human-owned, add an owner pause, and measure review wait, first-pass CI, rework, and premium requests per accepted PR before widening scope. Implementation: accept a DAH or human Markdown proposal as data; do not run a shell-capable agent in the unattended publisher.
+- DEC-009 (user): Build a local browser dashboard for the docs pilot only. Stop pauses new work and publication without cancelling an in-flight GitHub request.
 
 ## Risks
 

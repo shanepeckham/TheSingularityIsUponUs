@@ -1,0 +1,417 @@
+"""Loopback-only browser controls for the docs pilot."""
+
+import base64
+import json
+import os
+import secrets
+import sqlite3
+from concurrent.futures import Future, ThreadPoolExecutor
+from collections.abc import Iterator
+from contextlib import contextmanager
+from html import escape
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from threading import Lock
+from urllib.parse import parse_qs, urlencode, urlsplit
+
+from github import Auth, Github, GithubException
+
+from .backlog import Backlog
+from .budget import BudgetLimitError
+from .config import BudgetConfig
+from .ledger import LedgerCorruptionError, RunLedger
+from .pilot import LANE, DocsPilot, PilotError
+from .pilot_metrics import collect_baseline
+
+_ERRORS = (PilotError, BudgetLimitError, ValueError, OSError, sqlite3.Error)
+_STYLE = """
+* { box-sizing: border-box }
+body { background: #101927; color: #eef4ff; font: 1rem/1.5 system-ui, sans-serif;
+       margin: 0 auto; max-width: 76rem; padding: 1.5rem }
+h1, h2, h3 { line-height: 1.2; margin-top: 0 }
+small { color: #c4d2e7 }
+section, article { background: #1a283b; border: 1px solid #536984; border-radius: .75rem;
+                   padding: 1.2rem; margin-block: 1rem }
+a { color: #b0dbff } button, input, select, textarea { font: inherit; max-width: 100% }
+button { background: #b0dbff; border: 1px solid #b0dbff; border-radius: .35rem;
+         color: #132234; cursor: pointer; padding: .45rem .8rem }
+button.stop { background: #ffcece; border-color: #ffcece }
+:focus-visible { outline: 3px solid #ffdc80; outline-offset: 3px }
+input, select, textarea { background: #101927; border: 1px solid #8398b2; color: inherit;
+                          border-radius: .3rem; padding: .4rem; width: 100% }
+label { display: block; margin-bottom: .65rem }
+textarea { min-height: 10rem } pre { white-space: pre-wrap; overflow-wrap: anywhere }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr));
+        gap: 1rem }
+.actions { display: flex; flex-wrap: wrap; align-items: end; gap: .6rem }
+.notice { border-left: .3rem solid #b0dbff; padding: .5rem 1rem }
+"""
+
+
+class Dashboard:
+    """Translate owner actions to the existing, gated pilot API."""
+
+    def __init__(self, source: Path, backlog: Backlog, repo: str, base: str) -> None:
+        self.source = source
+        self.backlog = backlog
+        self.repo = repo
+        self.base = base
+        self.token = secrets.token_hex(32)
+        password = secrets.token_urlsafe(24)
+        self.password = password
+        self.authorization = b"Basic " + base64.b64encode(f"operator:{password}".encode())
+        self.worker = ThreadPoolExecutor(max_workers=1)
+        self.lock = Lock()
+        self.pause_revision = 0
+        self.job: tuple[str, Future[str]] | None = None
+
+    @contextmanager
+    def pilot(self, budget: BudgetConfig | None = None) -> Iterator[DocsPilot]:
+        token = os.environ.get("GITHUB_TOKEN")
+        if not token:
+            raise PilotError("Set GITHUB_TOKEN in the dashboard process for GitHub-backed actions.")
+        with Github(auth=Auth.Token(token), retry=None, timeout=30) as client:
+            yield DocsPilot(
+                self.source,
+                self.backlog,
+                client.get_repo(self.repo),
+                self.base,
+                budget or BudgetConfig(max_issues=0, max_pull_requests=1),
+            )
+
+    def run(self, run_id: str, budget: BudgetConfig) -> str:
+        with self.pilot(budget) as pilot:
+            number = pilot.run(run_id)
+        return (
+            f"Run {run_id}: draft #{number} recorded." if number else "Awaiting a human decision."
+        )
+
+    def perform(self, action: str, fields: dict[str, str]) -> str:
+        if action == "/pause":
+            with self.lock:
+                self.pause_revision += 1
+                self.backlog.set_enabled(False, repo=self.repo)
+            return "Pilot paused. A GitHub request already in flight may still complete."
+        if action == "/enable":
+            with self.lock:
+                revision = self.pause_revision
+            with self.pilot() as pilot:
+                pilot.verify_rules()
+            with self.lock:
+                if revision != self.pause_revision:
+                    raise PilotError("A pause superseded this enable request.")
+                self.backlog.set_enabled(True, repo=self.repo)
+            return "Pilot enabled. Start a queued run when ready."
+        if action == "/enqueue":
+            with self.pilot() as pilot:
+                cost = fields.get("cost", "")
+                item = pilot.enqueue(
+                    fields["task_ref"],
+                    fields["path"],
+                    fields["proposal"],
+                    mode=fields["mode"],
+                    premium_requests=float(cost) if cost else None,
+                )
+            return f"Queued {item.task_ref}: {item.run_id}"
+        if action == "/decide":
+            decision = fields["decision"]
+            if decision not in {"approve", "deny"}:
+                raise PilotError("Choose approve or deny.")
+            with self.pilot() as pilot:
+                pilot.approve(fields["run_id"], fields["tree"], approved=decision == "approve")
+            return "Decision recorded. Approval does not publish; resume the run to proceed."
+        if action == "/run":
+            run_id = fields["run_id"]
+            item = self.backlog.get(run_id)
+            if (item.repo, item.lane, item.base) != (self.repo.casefold(), LANE, self.base):
+                raise PilotError("Run does not belong to this dashboard.")
+            budget = BudgetConfig(
+                max_issues=0,
+                max_pull_requests=int(fields["quota"]),
+                max_runtime_minutes=int(fields["minutes"]),
+            )
+            if budget.max_pull_requests > 1:
+                raise PilotError("The docs pilot allows at most one draft per run.")
+            with self.lock:
+                if self.job is not None and not self.job[1].done():
+                    raise PilotError("A run is already active. Pause or wait for it to finish.")
+                self.job = (run_id, self.worker.submit(self.run, run_id, budget))
+            return "Run scheduled. Refresh to see the latest result."
+        raise PilotError("Unknown dashboard action.")
+
+    def activity(self) -> str:
+        with self.lock:
+            job = self.job
+        if job is None:
+            return "No run started in this dashboard session."
+        run_id, future = job
+        if not future.done():
+            return f"Run {run_id} is in progress."
+        try:
+            return future.result()
+        except GithubException as error:
+            return f"Run stopped: GitHub returned HTTP {error.status}. Reconcile before retrying."
+        except _ERRORS as error:
+            return f"Run stopped: {error}"
+
+    def form(
+        self,
+        action: str,
+        fields: str,
+        button: str,
+        *,
+        hidden: dict[str, str] | None = None,
+        style: str = "",
+    ) -> str:
+        inputs = {"csrf": self.token, **(hidden or {})}
+        controls = "".join(
+            f'<input type="hidden" name="{escape(name)}" value="{escape(value)}">'
+            for name, value in inputs.items()
+        )
+        return (
+            f'<form method="post" action="{action}">{controls}{fields}'
+            f'<button class="{style}">{escape(button)}</button></form>'
+        )
+
+    def rows(self) -> str:
+        rows = []
+        for item in self.backlog.list(self.repo, LANE):
+            if item.base != self.base:
+                continue
+            try:
+                state = RunLedger(item.run_id, directory=self.backlog.directory).restore()
+            except LedgerCorruptionError as error:
+                rows.append(
+                    f'<p class="notice">Cannot read run {escape(item.run_id)}: {escape(str(error))}</p>'
+                )
+                continue
+            identity = {"run_id": item.run_id}
+            tree = state.checkpoints.get("approval_pending")
+            review = ""
+            if tree and not state.approvals:
+                review = (
+                    f"<p>Pending decision for candidate tree <code>{escape(tree)}</code>.</p>"
+                    '<div class="actions">'
+                    + self.form(
+                        "/decide",
+                        "",
+                        "Approve candidate",
+                        hidden={**identity, "tree": tree, "decision": "approve"},
+                    )
+                    + self.form(
+                        "/decide",
+                        "",
+                        "Deny candidate",
+                        hidden={**identity, "tree": tree, "decision": "deny"},
+                        style="stop",
+                    )
+                    + "</div>"
+                )
+            elif state.approvals:
+                review = (
+                    "<p>Publication approved.</p>"
+                    if state.approvals[-1].approved
+                    else "<p>Publication denied.</p>"
+                )
+            prs = "".join(
+                f'<p><a href="https://github.com/{escape(self.repo)}/pull/{number}">'
+                f"Review PR #{number} in GitHub</a></p>"
+                for number in state.pull_request_ids
+                if number.isascii() and number.isdecimal()
+            )
+            attempted = "pr_attempted" in state.checkpoints
+            if attempted and not prs:
+                review += "<p>Publication outcome uncertain. Resume to reconcile, not recreate.</p>"
+            run = ""
+            if not prs and (not state.approvals or state.approvals[-1].approved):
+                run = self.form(
+                    "/run",
+                    '<div class="actions"><label>Draft quota <input name="quota" type="number"'
+                    ' min="0" max="1" value="1" required></label>'
+                    '<label>Runtime limit (minutes) <input name="minutes" type="number"'
+                    ' min="0" value="120" required></label></div>',
+                    "Reconcile" if attempted else "Start / resume",
+                    hidden=identity,
+                )
+            rows.append(
+                f"<article><h3>{escape(item.task_ref)} · {escape(item.mode)}</h3>"
+                f"<p><code>{escape(item.path)}</code><br><small>Run {escape(item.run_id)}"
+                f"<br>Base {escape(item.base_sha)}</small></p>"
+                f"<details><summary>Inspect queued Markdown</summary><pre>{escape(item.text)}"
+                f"</pre></details>{review}{prs}{run}</article>"
+            )
+        return "".join(rows) or "<p>No proposals queued for this branch.</p>"
+
+    def page(self, notice: str = "", *, baseline: dict[str, object] | None = None) -> str:
+        enabled = self.backlog.is_enabled(self.repo)
+        config = self.form(
+            "/enqueue",
+            '<label>DAH task reference <input name="task_ref" placeholder="docs-update/T-001" required></label>'
+            '<label>Target path <input name="path" placeholder="docs/internal/guide.md" required></label>'
+            '<label>Approval mode <select name="mode"><option value="human">Human approval</option>'
+            '<option value="autonomous">Autonomous draft</option></select></label>'
+            '<label>Measured authoring premium requests (optional) <input name="cost" type="number"'
+            ' min="0" step="any"></label><label>Complete Markdown proposal'
+            '<textarea name="proposal" required></textarea></label>',
+            "Queue proposal",
+        )
+        metrics = ""
+        if baseline is not None:
+            labels = {
+                "median_review_wait_hours": "Median review wait (hours)",
+                "first_pass_ci_rate": "First-pass CI",
+                "rework_rate": "Rework",
+                "premium_requests_per_accepted_pr": "Premium requests per accepted PR",
+            }
+            values = []
+            for key, label in labels.items():
+                value = baseline.get(key)
+                if not isinstance(value, (float, int)):
+                    formatted = "Not measured"
+                else:
+                    formatted = f"{value:.0%}" if key.endswith("_rate") else f"{value:.2f}"
+                values.append(f"<dt>{label}</dt><dd>{formatted}</dd>")
+            evidence = escape(json.dumps(baseline, indent=2, allow_nan=False))
+            metrics = (
+                "<h3>Pilot baseline</h3><dl>" + "".join(values) + "</dl>"
+                f"<details><summary>Samples and run evidence</summary><pre>{evidence}</pre></details>"
+            )
+        return f"""<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>Release Flow · Docs pilot</title><style>{_STYLE}</style>
+<main><header><small>RELEASE FLOW · LOCAL OPERATOR</small><h1>Docs pilot</h1>
+<p>{escape(self.repo)} · {escape(self.base)} · <strong>{'Enabled' if enabled else 'Paused'}</strong></p>
+</header>
+{f'<p class="notice" role="status">{escape(notice)}</p>' if notice else ''}
+<div class="grid"><section><h2>Controls</h2><p>{escape(self.activity())}</p>
+<p>Paused runs cannot start new preparation or publication. A request already in flight may finish.</p>
+<div class="actions">{self.form('/enable', '', 'Verify rules and enable')}
+{self.form('/pause', '', 'Stop / pause', style='stop')}<a href="/">Refresh status</a></div>
+<p>Drafts only. Review and merge remain human-owned in GitHub.</p>
+<a href="/baseline">Load pilot metrics</a>
+{metrics}</section>
+<section><h2>Configure a proposal</h2>{config}</section></div>
+<section><h2>Run queue and review</h2>{self.rows()}</section></main></html>"""
+
+
+def create_server(dashboard: Dashboard, port: int) -> ThreadingHTTPServer:
+    """Bind the owner UI exclusively to IPv4 loopback."""
+
+    class Handler(BaseHTTPRequestHandler):
+        def setup(self) -> None:
+            super().setup()
+            self.connection.settimeout(10)
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+        def host_allowed(self) -> bool:
+            return self.headers.get("Host") == f"127.0.0.1:{server.server_port}"
+
+        def authenticate(self) -> bool:
+            if secrets.compare_digest(
+                self.headers.get("Authorization", "").encode(), dashboard.authorization
+            ):
+                return True
+            self.send_response(401)
+            self.send_header("WWW-Authenticate", 'Basic realm="Release Flow local operator"')
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            return False
+
+        def send_page(self, markup: str, status: int = 200) -> None:
+            payload = markup.encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; "
+                "base-uri 'none'; form-action 'self'",
+            )
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def do_GET(self) -> None:
+            if not self.host_allowed():
+                self.send_page("Invalid dashboard host.", 403)
+                return
+            if not self.authenticate():
+                return
+            url = urlsplit(self.path)
+            try:
+                if url.path == "/":
+                    notice = parse_qs(url.query).get("notice", [""])[0]
+                    self.send_page(dashboard.page(notice))
+                elif url.path == "/baseline":
+                    with dashboard.pilot() as pilot:
+                        baseline = collect_baseline(pilot)
+                    self.send_page(dashboard.page(baseline=baseline))
+                else:
+                    self.send_page("Not found.", 404)
+            except GithubException as error:
+                self.send_page(f"GitHub request failed (HTTP {error.status}).", 502)
+            except _ERRORS as error:
+                self.send_page(escape(str(error)), 409)
+
+        def do_POST(self) -> None:
+            origin = self.headers.get("Origin")
+            if not self.host_allowed() or origin not in (
+                None,
+                f"http://{self.headers.get('Host')}",
+            ):
+                self.send_page("Invalid dashboard origin.", 403)
+                return
+            if not self.authenticate():
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 0 < length <= 1200 * 1024:
+                    raise ValueError("Invalid form length.")
+                if self.headers.get_content_type() != "application/x-www-form-urlencoded":
+                    raise ValueError("Unsupported form encoding.")
+                submitted = parse_qs(
+                    self.rfile.read(length).decode("ascii"),
+                    max_num_fields=12,
+                    keep_blank_values=True,
+                    errors="strict",
+                )
+                fields = {name: values[0] for name, values in submitted.items()}
+                if not secrets.compare_digest(
+                    fields.get("csrf", "").encode(), dashboard.token.encode()
+                ):
+                    self.send_page("Invalid dashboard form token.", 403)
+                    return
+                notice = dashboard.perform(self.path, fields)
+            except GithubException as error:
+                self.send_page(f"GitHub request failed (HTTP {error.status}).", 502)
+                return
+            except (KeyError, *_ERRORS) as error:
+                self.send_page(escape(str(error)), 400)
+                return
+            self.send_response(303)
+            self.send_header("Location", "/?" + urlencode({"notice": notice}))
+            self.end_headers()
+
+    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    return server
+
+
+def serve(source: Path, backlog: Backlog, repo: str, base: str, port: int) -> None:
+    """Run until interrupted; wait for any active operation on shutdown."""
+    dashboard = Dashboard(source, backlog, repo, base)
+    try:
+        with create_server(dashboard, port) as server:
+            print(f"Docs pilot dashboard: http://127.0.0.1:{server.server_port}/", flush=True)
+            print(
+                f"Sign in as operator with this session password: {dashboard.password}", flush=True
+            )
+            try:
+                server.serve_forever()
+            except KeyboardInterrupt:
+                print("Closing dashboard; waiting for any active operation.", flush=True)
+    finally:
+        dashboard.worker.shutdown()

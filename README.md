@@ -228,6 +228,22 @@ base branch, mark a draft ready, or merge.
 
 ### Queue, review, and publish
 
+For browser controls, start the local dashboard:
+
+```bash
+uv run release-flow pilot dashboard
+```
+
+Open the printed loopback address and sign in as `operator` with the
+one-session password printed in the terminal. The dashboard shares the CLI
+backlog and ledger, and keeps `GITHUB_TOKEN` in the server process. Use it to
+configure a proposal and run limits, enable or pause the pilot, start or
+resume a run, inspect Markdown and approve or deny its candidate tree, and
+view PR links and pilot metrics. Refresh to see a running operation's result.
+Stop pauses new preparation and publication; it does not cancel a GitHub
+request already in flight. Do not expose the dashboard through a proxy or port
+forward. GitHub still owns PR review and merge.
+
 ```bash
 # Set GITHUB_REPO_OWNER, GITHUB_REPO_NAME and a fine-grained GITHUB_TOKEN.
 # Enable only after verifying the GitHub setup above.

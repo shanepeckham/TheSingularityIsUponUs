@@ -42,6 +42,8 @@ def main(argv: list[str]) -> None:
     show = sub.add_parser("show", help="Inspect the exact queued proposal before approving it")
     show.add_argument("run_id")
     sub.add_parser("baseline", help="Read review, CI, rework and premium request evidence")
+    dashboard = sub.add_parser("dashboard", help="Open a loopback-only browser dashboard")
+    dashboard.add_argument("--port", type=int, default=8765)
     args = parser.parse_args(argv)
     owner = os.environ.get("GITHUB_REPO_OWNER")
     name = os.environ.get("GITHUB_REPO_NAME")
@@ -61,6 +63,13 @@ def main(argv: list[str]) -> None:
         if not config.local_path.is_dir():
             raise PilotError("Trusted checkout path must be an existing directory")
         backlog = Backlog((args.state_dir or config.local_path / ".release-flow").resolve())
+        if args.action == "dashboard":
+            from .dashboard import serve
+
+            if not 0 <= args.port <= 65535:
+                raise ValueError("Dashboard port must be between 0 and 65535.")
+            serve(config.local_path, backlog, config.repo, args.main_branch, args.port)
+            return
         if args.action == "pause":
             backlog.set_enabled(False, repo=config.repo)
             print("Docs pilot paused.")

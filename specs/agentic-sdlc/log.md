@@ -48,3 +48,8 @@
 - T-013: The locked command passed on the provisioned environment. Isolated preflight failure blocks publication. Added CI, code owners, and an importable GitHub ruleset. Public `main` rules returned none before rollout; no remote settings changed. A fresh clone failed to restore missing locked wheels because the host could not reach `files.pythonhosted.org`, including with the existing uv cache.
 - T-014 (F-004, DEC-008): The publisher handles one Markdown proposal in a disposable clone, with no SDK tool invocation or merge capability. Tests cover a dirty source checkout, path escape and symlink rejection, pause, draft-only creation, base changes, and all four baseline calculations. No live pilot ran.
 - Checks: locked CI command (229 passed); scoped Black, Ruff, and mypy; workflow/ruleset check-name agreement; `git diff --check`; DAH strict check. Deviation: T-011 through T-014 land together because the draft publisher, state, and locked gate depend on the same recovery contract.
+
+## 2026-12-15 T-015
+
+- Change (DEC-009): Added a password-protected loopback dashboard that uses the existing pilot gates, durable queue, and candidate-specific decisions. Stop remains available during a run. GitHub still owns review and merge, and GitHub rules were not changed.
+- Checks: locked CI command (233 passed), including authenticated HTTP flows, escaped proposal display, GitHub rule gating, and pause during an active run; scoped Ruff and mypy; DAH strict check. No live pilot ran.
