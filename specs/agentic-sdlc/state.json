@@ -5,9 +5,9 @@
   "mode": "manual",
   "owner": "",
   "created": "2026-12-12",
-  "updated": "2026-12-14",
+  "updated": "2026-12-15",
   "guidance": "full",
-  "next": "T-010 complete. Say 'next' to implement T-011 (commit trace trailers).",
+  "next": "Review the implementation, verify an isolated locked restore, then activate and verify the GitHub rules before enabling a docs pilot run.",
   "decisions": [
     "DEC-001: Both spend/usage and execution budgets.",
     "DEC-002: Premium requests per run; defaults 100 requests, 60 calls, 120 min, 5 iterations, 5 issues, 3 PRs.",
@@ -15,11 +15,15 @@
     "DEC-004: Autonomous mode opens issues/PRs, never merges; protected paths need a human.",
     "DEC-005: Rollout 2027-03-31; 0 overruns over >=10 runs, 0 failed-CI releases, >=3 Refs PRs.",
     "DEC-006: User selected a fixed 1.0 premium-request reservation per agent call; one call may overrun it, and missing usage blocks later calls.",
-    "DEC-007: User chose repository-relative POSIX glob patterns for protected paths with built-in control-surface defaults."
+    "DEC-007: User chose repository-relative POSIX glob patterns for protected paths with built-in control-surface defaults.",
+    "DEC-008: User prioritized a paused-by-default internal-docs draft pilot with workspace isolation, required review and checks, and measurement before expansion."
   ],
-  "blockers": [],
+  "blockers": [
+    "Rollout: activate and verify the GitHub ruleset after the workflow and CODEOWNERS land on main.",
+    "Isolated preflight: seed a complete trusted uv cache or run on a host that can reach files.pythonhosted.org; the fresh-environment restore was blocked."
+  ],
   "follow_ups": [
-    "F-004: Workspace isolation replacing hard reset (deferred quick lane).",
+    "T-014: Collect the live baseline after an owner-approved deployment; fixture measurements are not a live baseline.",
     "F-009: Run a live SDK plugin-loading spike after explicit authorization for external model access; mocked session configuration and local plugin loading pass."
   ],
   "dt": null

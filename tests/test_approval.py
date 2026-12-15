@@ -188,7 +188,7 @@ def test_merge_is_blocked_if_head_changes_during_approval(tmp_path, monkeypatch)
 def test_cli_and_config_select_approval_mode():
     parser = create_parser()
 
-    assert parser.parse_args(["--prompt", "test"]).approval_mode == "autonomous"
+    assert parser.parse_args(["--prompt", "test"]).approval_mode == "human"
     assert (
         parser.parse_args(["--prompt", "test", "--approval-mode", "human"]).approval_mode == "human"
     )

@@ -31,7 +31,7 @@ See [SECURITY.md](SECURITY.md) for detailed security documentation.
 - **Operator (Optional, LLM-as-Judge)**: A second LLM acts as product owner — assesses the codebase, defines a roadmap, generates prompts, and judges the agent's changes
 - **Model Separation**: The Operator deliberately uses a different model from the agent to avoid echo-chamber effects
 - **PR Workflow**: Automatically create branches, commits, and pull requests
-- **Approval Modes**: Select autonomous issue/PR publication without prompts or human approval before each external action; autonomous mode never merges
+- **Approval Modes**: General agent work is supervised. The opt-in internal-docs pilot can publish drafts without a prompt and never merges.
 - **CI Integration**: Wait for CI checks before merging
 - **Continuous Mode**: Run multiple improvement iterations automatically
 - **Highly Configurable**: Customize every aspect of the workflow
@@ -145,7 +145,7 @@ Improve test coverage for edge cases
 ### 4. Run the agent
 
 ```bash
-# Autonomous mode — reads prompts.txt and creates PRs without merging
+# Supervised backlog mode — imports prompts.txt and asks before PR publication
 uv run python -m release_flow --continuous
 
 # Human mode — pause before publishing and merging
@@ -174,26 +174,96 @@ refusals.
 Missing, failed, pending, or unknown CI never passes the gate. `--no-wait-ci`
 skips polling only; it does not bypass the requirement for successful checks.
 
-By default, the agent analyses your code, creates branches and PRs, and waits
-for CI without merging. Select `--approval-mode human --auto-merge` to request
-approval before issue/PR publication and merge.
+The general agent works in a clean, operator-provided checkout, asks before
+publishing, and waits for CI without merging by default. `--auto-merge`
+requests an additional human decision after CI. Start a requirements-backed
+single prompt with `--task-ref <slug>/T-###` to put the DAH reference and
+controller run ID in Git trailers and publication evidence.
 
 ## Approval modes
 
-`--approval-mode autonomous` is the default: issues and pull requests are
-created without prompts, while merge attempts are always refused, including
-when `--auto-merge` is set. `--approval-mode human` prompts before each issue
-or pull-request creation and after CI passes before a merge. Each approval or
-rejection is written to the run ledger before the requested action; rejecting
-an issue or PR also releases its reserved quota slot.
+`--approval-mode human` is the default and is required for general SDK and
+Operator work. This still gives a shell-capable agent access to the supplied
+checkout: run it with supervision, not from a scheduled job. The controller
+refuses a dirty checkout and no longer stashes, rebases, or hard-resets it.
+Human publication and merge decisions are written to the ledger. Unattended
+execution is restricted to the [internal documentation pilot](#internal-documentation-pilot).
 
 Changes matching protected paths always require human approval before commit
-or publication, even in autonomous mode. The built-in repository-relative
-patterns are `release_flow/**`, `.github/workflows/**`, `dah.json`,
-`specs/**/state.json`, `pyproject.toml`, and `uv.lock`. Configure additional
+or publication. Built-in protection covers `release_flow/**`, `.github/**`,
+`operator_prompts/**`, `tests/**`, `test_security.py`, `dah.json`, `specs/**`,
+`pyproject.toml`, and `uv.lock`. Configure additional
 POSIX glob patterns with `ReleaseFlowConfig(protected_paths=[...])`; `*`
 matches within one path segment and `**` matches zero or more segments. The
 built-in patterns cannot be removed by configuration.
+
+## Internal documentation pilot
+
+The pilot is **off by default** and accepts one UTF-8 Markdown proposal under
+`docs/internal/` per run. It does not expose a tool-capable SDK session,
+publisher credentials, or the source checkout to the author. Prepare the
+proposal separately using the DAH workflow or by hand. The task must already
+appear in its DAH plan on the protected base. The controller tests that exact
+base in a disposable clone before applying the inert proposal, then verifies
+the candidate tree before creating a draft. It cannot open issues, push to the
+base branch, mark a draft ready, or merge.
+
+### One-time GitHub setup
+
+1. Land the [workflow](.github/workflows/locked-preflight.yml) and
+   [CODEOWNERS](.github/CODEOWNERS) on `main`. Verify the `Locked preflight`
+   Actions job runs and GitHub recognizes the owners.
+2. As a repository administrator, import the
+   [ruleset](.github/rulesets/pilot-main.json) in **Settings → Rules → Rulesets**.
+   Keep enforcement active and the bypass list empty. Verify the base branch
+   requires the GitHub Actions check and code-owner approval with stale approvals
+   dismissed. The files alone do not enable branch protection.
+3. Use a dedicated publisher identity distinct from the reviewing owner, with
+   access limited to this repository. Do not grant ruleset bypass or admin
+   rights. Use one persistent, owner-controlled state directory on a POSIX host
+   for this repository, and keep it outside agent workspaces. Fetch the trusted
+   base into the source checkout before running; the pilot does not fetch into
+   or update that checkout. If PyPI is unreachable, point `UV_CACHE_DIR` at an
+   owner-controlled cache already warmed with the locked dependencies.
+
+### Queue, review, and publish
+
+```bash
+# Set GITHUB_REPO_OWNER, GITHUB_REPO_NAME and a fine-grained GITHUB_TOKEN.
+# Enable only after verifying the GitHub setup above.
+uv run release-flow pilot enable
+uv run release-flow pilot enqueue --task-ref docs-update/T-001 \
+  --target docs/internal/getting-started.md --proposal /path/to/proposal.md
+uv run release-flow pilot run RUN_ID
+uv run release-flow pilot show RUN_ID
+uv run release-flow pilot decide RUN_ID TREE_SHA approve
+uv run release-flow pilot run RUN_ID
+uv run release-flow pilot baseline
+uv run release-flow pilot pause
+```
+
+Use `--state-dir PATH` before the pilot subcommand for a dedicated state
+location (default: `.release-flow` under the selected checkout). `status`
+shows pending decisions and uncertain submissions. To let the pilot publish a
+draft without a local decision, select `--approval-mode autonomous` **when
+queuing** that proposal. Its mode and evidence do not change on restart.
+`pause` takes effect before new writes; it does not cancel a request already
+in flight. A timed-out PR creation is reconciled by draft state, branch, exact
+original head, and the task/run marker. If it cannot be proven, the run remains blocked
+and retains its quota; investigate manually rather than re-queueing it.
+If `main` advances before submission, fetch it locally and enqueue against the
+new base. The previous approval does not carry forward.
+
+Baseline reports show the sample size and unknowns for time from draft opening
+to first submitted non-author human review; success on the first attempt of the
+required workflow for the original head; rework signaled by a revision or a
+changes-requested review; and total cohort premium requests divided by merged
+PRs. The controller itself makes no model calls in this lane. Record measured
+external authoring usage with `enqueue --authoring-premium-requests COUNT`;
+omit it when unknown, and record only incremental cost on re-queued proposals.
+Missing cost evidence or no merged PRs makes cost per
+accepted PR unknown, not zero. Do not expand the pilot until those live
+measurements have been reviewed.
 
 ---
 
@@ -282,7 +352,7 @@ flowchart LR
 | **Roadmap** | Prioritises findings into a ranked list (P0–P3) |
 | **Generate Prompts** | Converts roadmap items into actionable prompts and writes `prompts.txt` |
 | **Judge** | After each agent iteration, evaluates changes on 6 criteria and issues a PASS / FAIL / NEEDS_WORK verdict |
-| **Follow-up** | Appends unresolved items back to `prompts.txt` for the next cycle |
+| **Follow-up** | Queues unresolved items in the persistent backlog for the next cycle |
 
 ### Custom Operator prompts
 
@@ -336,16 +406,11 @@ Edit this file to encode your team's own engineering principles.
 ### Embedding in another repository
 
 When you embed Release Flow into a target repository, operator-generated files
-(`prompts.txt`, `operator_prompts/`, `validation_report.txt`) should not be
-tracked by Git. Otherwise, `git stash`, `git reset --hard`, and `git pull` will
-overwrite or discard them during the agent's `ensure_clean_state()` step.
-
-**By default, Release Flow automatically adds these patterns to the target repo's
-`.gitignore`** when the Operator is enabled. You'll see a message like:
-
-```
-📝 Updated .gitignore with 3 release flow pattern(s)
-```
+(`prompts.txt`, `operator_prompts/`, `validation_report.txt`) intended as local
+artifacts should not be tracked by Git. Changes to tracked files make the
+checkout dirty, and the supervised runner will stop rather than discard them.
+When the Operator is enabled, Release Flow adds the configured ignore patterns
+to the checkout's local Git exclude file, not to tracked policy.
 
 The following entries are added:
 
@@ -470,8 +535,6 @@ config = ReleaseFlowConfig(
         main_branch="main",
         branch_prefix="copilot-improvement",
         commit_prefix="🤖 Copilot:",
-        auto_stash=True,
-        force_reset=True,
     ),
     
     copilot=CopilotConfig(
@@ -567,8 +630,8 @@ Agent Options:
   --prompt, -p         Single improvement prompt
   --continuous, -c     Run in continuous mode
   --approval-mode {autonomous,human}
-                       autonomous (default) or human
-  --auto-merge, -m     Request merge after CI; autonomous mode refuses
+                       human (default); unattended work uses the pilot subcommand
+  --auto-merge, -m     Request human merge approval after CI
   --iterations, -i     Max iterations (default: 10)
   --delay, -d          Delay between iterations in seconds (default: 3600)
   --path               Local repo path (default: .)
@@ -634,12 +697,13 @@ flowchart TD
 
     M --> P[(prompts.txt)]
     O3 --> P
-    P --> A[Agent reads prompts\none per iteration]
+    P --> Q[Import into durable backlog]
+    Q --> A[Agent claims one queued item]
     A --> R{Iteration result}
     R -- done --> NEXT[Next prompt]
     NEXT --> A
-    R -- all complete --> OP[Operator appends\nfollow-up items]
-    OP --> P
+    R -- follow-up --> OP[Operator suggests follow-up items]
+    OP --> Q
 
     style P fill:#fef3c7,stroke:#d97706
     style O1 fill:#e0d4fc,stroke:#7c3aed
@@ -648,7 +712,10 @@ flowchart TD
     style OP fill:#e0d4fc,stroke:#7c3aed
 ```
 
-`prompts.txt` can be written manually **or** auto-generated by the Operator. After a run, the Operator appends any unresolved follow-up items back to the file, creating a self-improving feedback loop.
+`prompts.txt` can be written manually or generated by the Operator. Continuous
+mode imports it into the backlog once per distinct prompt and does not rotate
+through completed work. Operator follow-ups go to the same backlog; a failed
+or interrupted general-purpose item is not retried automatically.
 
 ---
 
@@ -659,19 +726,19 @@ flowchart TD
 ```mermaid
 flowchart TD
     A([Start]) --> B[Initialize\nConnect to GitHub & Copilot SDK]
-    B --> C[Clean State\nStash changes · checkout main · pull]
+    B --> C[Clean checkout\nRequire clean tree and fast-forward base]
     C --> D[Create Branch\nFeature branch from main]
     D --> E[Evaluate\nSend prompt to Copilot · modify code]
     E --> F[Commit & Push]
     F --> G{Approve PR creation?}
-    G -- autonomous or approved --> H[Create PR]
+    G -- approved --> H[Create PR]
     G -- rejected --> K2([Done — PR not created])
     H --> I[Request Review\nCopilot reviews the PR]
     I --> J{Wait for CI}
     J -- fails --> K([Done — manual fix needed])
     J -- passes --> L{Human merge approval?}
     L -- approved --> M[Squash Merge]
-    L -- autonomous, disabled, or rejected --> K3([Done — PR ready for review])
+    L -- disabled or rejected --> K3([Done — PR ready for review])
     M --> N{More prompts?}
     N -- yes --> C
     N -- no --> O([Done])
@@ -684,7 +751,7 @@ flowchart TD
     A([Start]) --> OP1[Operator: Assess Codebase\n8 dimensions]
     OP1 --> OP2[Operator: Define Roadmap\nPrioritised P0–P3]
     OP2 --> OP3[Operator: Generate Prompts\nWrite prompts.txt]
-    OP3 --> C[Clean State\nStash · checkout main · pull]
+    OP3 --> C[Require clean checkout and fast-forward base]
     C --> D[Create Branch]
     D --> E[Evaluate\nSend prompt to Copilot · modify code]
     E --> OP4{Operator: Judge candidate}
@@ -692,17 +759,17 @@ flowchart TD
     OP4 -- NEEDS_WORK --> E
     OP4 -- FAIL --> STOP([Stop — fail verdict])
     F --> G{Approve PR creation?}
-    G -- autonomous or approved --> H[Create PR]
+    G -- approved --> H[Create PR]
     G -- rejected --> K2([Done — PR not created])
     H --> I[Request Review]
     I --> J{Wait for CI}
     J -- fails --> K([Done — manual fix needed])
     J -- passes --> L{Human merge approval?}
     L -- approved --> M[Squash Merge]
-    L -- autonomous, disabled, or rejected --> K3([Done — PR ready for review])
+    L -- disabled or rejected --> K3([Done — PR ready for review])
     M --> N{More prompts?}
     N -- yes --> C
-    N -- no --> OP5[Operator: Post-Run\nAppend follow-ups to prompts.txt]
+    N -- no --> OP5[Persist deduplicated follow-ups in backlog]
     OP5 --> O([Done])
 
     style OP1 fill:#e0d4fc,stroke:#7c3aed

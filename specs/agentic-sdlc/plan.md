@@ -14,8 +14,9 @@ before admitting any autonomous work (F-002, F-003, F-005, F-008). Budgets
 count premium requests per run with execution caps (DEC-001, DEC-002).
 Autonomous mode publishes but never merges; protected paths always need a
 human (DEC-004). The ledger is append-only JSON Lines under `.release-flow/`,
-flushed before each external action (F-001). Run tests with
-`uv run pytest` after T-001 restores the locked install.
+flushed before each external action (F-001). DEC-008 limits unattended work to
+one internal Markdown proposal per run, with no tool-capable agent in the
+publisher. Verify with the locked command used by the GitHub workflow.
 
 ## Tasks
 
@@ -29,19 +30,21 @@ flushed before each external action (F-001). Run tests with
 - [x] T-008 (FR-010, FR-011, FR-012, US-002, AC-010, AC-011, AC-012, AC-022): An approval policy with `autonomous` and `human` modes gates issues, pull requests, and merges; decisions persist in the ledger. Files: `README.md`, `release_flow/approval.py`, `release_flow/config.py`, `release_flow/core.py`, `release_flow/cli.py`, `tests/test_approval.py`, `tests/test_config.py`, `tests/test_core.py`. Verify: `.venv/bin/pytest tests/test_approval.py tests/test_config.py tests/test_core.py -q`. Depends: T-003, T-005.
 - [x] T-009 (FR-013, AC-013): Changes touching configured protected paths wait for recorded human approval in every mode. Built-in repository-relative glob patterns cover controller code, workflows, Harness configuration, spec state, and packaging; additional patterns are configurable. Files: `README.md`, `release_flow/approval.py`, `release_flow/config.py`, `release_flow/core.py`, `tests/test_approval.py`, `tests/test_core.py`. Verify: `.venv/bin/pytest tests/test_approval.py tests/test_core.py tests/test_config.py -q`. Depends: T-008.
 - [x] T-010 (FR-014, FR-015, AC-014, AC-015): SDK sessions load Harness agents and skills from a configured plugin path, record them, and stop the run on load failure. Files: `.env.example`, `README.md`, `release_flow/cli.py`, `release_flow/config.py`, `release_flow/core.py`, `release_flow/harness.py`, `release_flow/ledger.py`, `tests/test_config.py`, `tests/test_core.py`, `tests/test_harness.py`, `tests/test_ledger.py`. Verify: `.venv/bin/pytest tests/test_harness.py tests/test_core.py tests/test_config.py tests/test_ledger.py -q`; live SDK spike deferred under F-009. Depends: T-004.
-- [ ] T-011 (FR-016, AC-016): Commits for plan tasks carry `Refs: <slug>/T-###`. Files: `release_flow/core.py`, `tests/test_core.py`. Verify: `uv run pytest tests/test_core.py -q`. Depends: T-010.
-- [ ] T-012 (FR-019, AC-019): A persistent backlog replaces prompt rotation and skips duplicate follow-ups. Files: `release_flow/backlog.py`, `release_flow/core.py`, `tests/test_backlog.py`. Verify: `uv run pytest tests/test_backlog.py -q`. Depends: T-003, T-007.
-- [ ] T-013 (FR-020, AC-020): Autonomous runs refuse to start unless the locked install and configured suite pass. Files: `release_flow/core.py`, `release_flow/cli.py`, `tests/test_core.py`. Verify: `uv run pytest tests/test_core.py -q`. Depends: T-001, T-008.
+- [x] T-011 (FR-016, AC-016): Bind the same DAH task and run ID to pilot intake, commit trailers, ledger, and draft evidence. Verify: `pytest tests/test_core.py tests/test_pilot.py`. Depends: T-010.
+- [x] T-012 (FR-019, AC-019, AC-009): Deduplicate and persist follow-ups; restore candidate-bound pilot decisions and observe uncertain draft creation without a second create. Verify: `pytest tests/test_backlog.py tests/test_ledger.py tests/test_pilot.py`. Depends: T-003, T-007.
+- [x] T-013 (FR-020, AC-020): Before unattended preparation or publication, require the locked preflight on the protected base and the effective GitHub checks and review rules. Verify: the workflow command and fail-closed pilot tests. Depends: T-001, T-008.
+- [x] T-014 (AC-011, F-004, DEC-008): Isolate the source checkout and limit the default-off pilot to internal Markdown drafts, with human merge, a persistent pause, and baseline reporting. Verify: `pytest tests/test_pilot.py`. Depends: T-011, T-012, T-013.
 
 ## Deferred
 
 - Success metrics SM-001 through SM-004 (measured from live runs after rollout; product owner).
-- Workspace isolation replacing hard reset (F-004; not a PRD requirement; next loop via quick lane).
+- Pilot rollout and live measurements: owner verifies the ruleset, separate reviewer, and a complete locked environment before enabling the pilot. Agent-side sandboxing and repair loops are not in the pilot.
 
 ## Decisions
 
 - DEC-006 (user): Reserve 1.0 premium-request unit before each agent call, then settle against SDK-reported actual usage. If one call exceeds the cap, record the overrun and stop; a single-call overrun remains possible. Missing telemetry blocks further agent calls.
 - DEC-007 (user): Use repository-relative POSIX glob patterns for protected paths, with defaults `release_flow/**`, `.github/workflows/**`, `dah.json`, `specs/**/state.json`, `pyproject.toml`, and `uv.lock`.
+- DEC-008 (user): Bring F-004 forward, require locked CI and code-owner review, and pilot internal documentation drafts only. Keep merge human-owned, add an owner pause, and measure review wait, first-pass CI, rework, and premium requests per accepted PR before widening scope. Implementation: accept a DAH or human Markdown proposal as data; do not run a shell-capable agent in the unattended publisher.
 
 ## Risks
 

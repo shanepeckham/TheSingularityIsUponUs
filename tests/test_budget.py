@@ -358,7 +358,7 @@ async def test_given_operator_budget_denial_when_sending_then_preserves_stop_rea
 async def test_given_iteration_budget_exhausted_when_run_starts_then_reports_limit(tmp_path):
     flow = ReleaseFlow.__new__(ReleaseFlow)
     flow.run_id = "run"
-    flow.config = SimpleNamespace(on_error=None)
+    flow.config = SimpleNamespace(on_error=None, approval_mode="human")
     flow.budget_manager = create_manager(tmp_path, FakeClock(), max_iterations=0)
     flow.close_copilot = AsyncMock()
     flow.operator = None
@@ -375,6 +375,8 @@ async def test_given_continuous_run_reaches_iteration_cap_then_reports_limit(tmp
     manager = create_manager(tmp_path, FakeClock(), max_iterations=1)
     flow = ReleaseFlow.__new__(ReleaseFlow)
     flow.config = SimpleNamespace(
+        repo="owner/repo",
+        approval_mode="human",
         prompts=["task"],
         continuous=SimpleNamespace(
             max_iterations=5,

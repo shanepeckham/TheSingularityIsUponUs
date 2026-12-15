@@ -7,7 +7,7 @@ import math
 import os
 import re
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -26,6 +26,7 @@ _EVENT_TYPES = {
     "publication_released",
     "publication_refused",
     "approval",
+    "checkpoint",
     "harness_loaded",
     "harness_load_failed",
 }
@@ -88,6 +89,7 @@ class LedgerSnapshot:
     usage_unknown: bool = False
     first_event_timestamp: str | None = None
     iteration_count: int = 0
+    checkpoints: dict[str, str] = field(default_factory=dict)
 
     @property
     def issue_count(self) -> int:
@@ -372,6 +374,17 @@ class RunLedger:
             {"action": action.strip(), "approved": approved, "actor": actor.strip()},
         )
 
+    def record_checkpoint(self, name: str, value: str) -> None:
+        """Persist immutable recovery evidence before acting on it."""
+        _validate_nonempty_text("checkpoint name", name)
+        _validate_nonempty_text("checkpoint value", value)
+        with self._lock:
+            existing = self.restore().checkpoints.get(name)
+            if existing is None:
+                self._append_locked("checkpoint", {"name": name, "value": value})
+            elif existing != value:
+                raise ValueError(f"Run checkpoint {name!r} cannot change")
+
     def record_harness_loaded(
         self,
         *,
@@ -411,6 +424,7 @@ class RunLedger:
         pending_publications: dict[str, PublicationReservation] = {}
         publication_reservation_ids: set[str] = set()
         approvals: list[ApprovalRecord] = []
+        checkpoints: dict[str, str] = {}
         harness_loads: list[HarnessLoadRecord] = []
         pending_reservations: dict[str, CallReservation] = {}
         reservation_ids: set[str] = set()
@@ -506,6 +520,11 @@ class RunLedger:
                         actor=_payload_text(event.payload, "actor"),
                     )
                 )
+            elif event.event_type == "checkpoint":
+                    name = _payload_text(event.payload, "name")
+                    if name in checkpoints:
+                        raise LedgerCorruptionError(f"{self.path}: checkpoint {name!r} is duplicated")
+                    checkpoints[name] = _payload_text(event.payload, "value")
 
         return LedgerSnapshot(
             premium_requests=premium_requests,
@@ -520,6 +539,7 @@ class RunLedger:
             usage_unknown=usage_unknown,
             first_event_timestamp=self._events[0].timestamp if self._events else None,
             iteration_count=iteration_count,
+            checkpoints=checkpoints,
         )
 
     def _ensure_pending_publication(self, action: str, reservation_id: str) -> None:
@@ -750,6 +770,7 @@ def _validate_payload(
         "publication_released": {"action", "reservation_id", "reason"},
         "publication_refused": {"action", "configured_limit", "observed_count"},
         "approval": {"action", "approved", "actor"},
+        "checkpoint": {"name", "value"},
         "harness_loaded": {"plugin_path", "agents", "skills"},
         "harness_load_failed": {"plugin_path", "reason"},
     }[event_type]
@@ -809,6 +830,10 @@ def _validate_payload(
         or not _is_nonempty_text(payload["actor"])
     ):
         raise LedgerCorruptionError(f"{path}:{sequence}: invalid approval values")
+    elif event_type == "checkpoint" and (
+        not _is_nonempty_text(payload["name"]) or not _is_nonempty_text(payload["value"])
+    ):
+        raise LedgerCorruptionError(f"{path}:{sequence}: invalid checkpoint values")
     elif event_type == "harness_loaded" and (
         not _is_nonempty_text(payload["plugin_path"])
         or not _is_nonempty_text_list(payload["agents"])

@@ -9,11 +9,16 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Literal, Optional, Callable
 
+from .backlog import validate_task_ref
+
 DEFAULT_PROTECTED_PATHS = (
     "release_flow/**",
-    ".github/workflows/**",
+    "operator_prompts/**",
+    ".github/**",
+    "tests/**",
+    "test_security.py",
     "dah.json",
-    "specs/**/state.json",
+    "specs/**",
     "pyproject.toml",
     "uv.lock",
 )
@@ -33,10 +38,10 @@ class GitConfig:
     """Prefix for commit messages."""
     
     auto_stash: bool = True
-    """Whether to automatically stash changes before operations."""
+    """Deprecated compatibility field; supervised work now refuses a dirty checkout."""
     
     force_reset: bool = True
-    """Whether to force reset to origin when ensuring clean state."""
+    """Deprecated compatibility field; the controller no longer resets the checkout."""
 
 
 @dataclass
@@ -244,8 +249,11 @@ class ReleaseFlowConfig:
     budget: BudgetConfig = field(default_factory=BudgetConfig)
     """Per-run spend, execution, and publication limits."""
 
-    approval_mode: Literal["autonomous", "human"] = "autonomous"
+    approval_mode: Literal["autonomous", "human"] = "human"
     """Approval policy for issue, pull-request, and merge actions."""
+
+    task_ref: str | None = None
+    """Optional DAH task reference for a supervised single iteration."""
 
     protected_paths: list[str] = field(default_factory=list)
     """Additional repository-relative glob patterns requiring human approval."""
@@ -279,6 +287,8 @@ class ReleaseFlowConfig:
 
         if self.approval_mode not in {"autonomous", "human"}:
             raise ValueError("approval_mode must be 'autonomous' or 'human'")
+        if self.task_ref is not None:
+            validate_task_ref(self.task_ref)
         
         if not isinstance(self.protected_paths, list):
             raise ValueError("protected_paths must be a list of relative glob patterns")

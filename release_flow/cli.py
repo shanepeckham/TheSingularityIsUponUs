@@ -91,10 +91,10 @@ Environment Variables:
     parser.add_argument(
         "--approval-mode",
         choices=["autonomous", "human"],
-        default="autonomous",
-        help="Approval policy: autonomous publishes issues/PRs but never merges; "
-             "human prompts before each issue, PR, or merge",
+        default="human",
+        help="General agent work is human-only. Use 'release-flow pilot' for unattended docs work.",
     )
+    parser.add_argument("--task-ref", help="DAH reference (<spec-slug>/T-###) for a single prompt")
     
     parser.add_argument(
         "--iterations", "-i",
@@ -348,6 +348,11 @@ def load_prompts_from_file(filepath: str) -> list[str]:
 
 def main():
     """Main entry point."""
+    if sys.argv[1:2] == ["pilot"]:
+        from .pilot_cli import main as pilot_main
+
+        pilot_main(sys.argv[2:])
+        return
     parser = create_parser()
     args = parser.parse_args()
     
@@ -415,6 +420,10 @@ def main():
     
     # Enable operator if --assess or --with-operator
     operator_enabled = args.with_operator or args.assess
+    if args.approval_mode != "human":
+        parser.error("Unattended work must use 'release-flow pilot'.")
+    if args.task_ref and (args.continuous or args.assess):
+        parser.error("--task-ref requires a single --prompt.")
     
     # Resolve operator model:
     # - Explicit --operator-model wins
@@ -460,6 +469,7 @@ def main():
             max_pull_requests=args.max_pull_requests,
         ),
         approval_mode=args.approval_mode,
+        task_ref=args.task_ref,
         operator=OperatorConfig(
             enabled=operator_enabled,
             model=operator_model,

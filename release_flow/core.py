@@ -20,11 +20,11 @@ import sys
 import time
 import uuid
 from contextlib import asynccontextmanager
-from datetime import datetime
 from pathlib import Path
 from typing import Optional, Dict, List, Any, Tuple
 
 from .approval import ApprovalPolicy
+from .backlog import Backlog
 from .budget import BudgetLimitError, BudgetManager
 from .harness import HarnessPlugin, HarnessPluginError, load_harness_plugin
 from .ledger import RunLedger
@@ -328,7 +328,7 @@ class ReleaseFlow:
         # Initialize GitHub client
         _ensure_github()
         try:
-            self.github = Github(self.github_token)
+            self.github = Github(self.github_token, retry=None)
             self.gh_repo = self.github.get_repo(self.repo)
         except Exception as e:
             # Never expose the token in error messages
@@ -340,8 +340,7 @@ class ReleaseFlow:
         self._harness_load_attempted = False
         
         # Run tracking
-        self.run_id = datetime.now().strftime("%Y%m%d-%H%M%S")
-        self.budget_run_id = uuid.uuid4().hex
+        self.run_id = self.budget_run_id = uuid.uuid4().hex
         self.ledger = RunLedger(
             self.budget_run_id,
             directory=self.local_path / ".release-flow",
@@ -379,14 +378,12 @@ class ReleaseFlow:
         logger.info(f"Initialized ReleaseFlow for repository: {self.repo}")
     
     def _ensure_gitignore(self, patterns: Optional[list[str]] = None) -> None:
-        """Ensure release flow artefacts are listed in the target repo's .gitignore.
-
-        Files in .gitignore are not affected by ``git stash --include-untracked``
-        or ``git reset --hard``, which prevents operator-generated files
-        (prompts.txt, operator_prompts/) from being overwritten during
-        ``ensure_clean_state()``.
-        """
-        gitignore_path = self.local_path / ".gitignore"
+        """Ignore run artifacts without editing repository policy during preparation."""
+        gitignore_path = (
+            self.local_path / self.run_git("rev-parse", "--git-path", "info/exclude").stdout.strip()
+            if (self.local_path / ".git").exists()
+            else self.local_path / ".gitignore"
+        )
         patterns = patterns or self.config.operator.gitignore_patterns
         if not patterns:
             return
@@ -407,14 +404,14 @@ class ReleaseFlow:
         block = "\n# Release Flow artefacts (auto-managed)\n"
         block += "\n".join(missing) + "\n"
 
-        with open(gitignore_path, "a", encoding="utf-8") as f:
+        gitignore_path.parent.mkdir(parents=True, exist_ok=True)
+        with gitignore_path.open("a", encoding="utf-8") as f:
             # Ensure we start on a new line
             if existing and not existing.endswith("\n"):
                 f.write("\n")
             f.write(block)
 
-        print(f"📝 Updated .gitignore with {len(missing)} release flow pattern(s)")
-        logger.info(f"Added to .gitignore: {missing}")
+        logger.info("Added %d local Git ignore patterns to %s", len(missing), gitignore_path)
 
     def _get_gh_token(self) -> Optional[str]:
         """
@@ -529,32 +526,15 @@ class ReleaseFlow:
             raise GitOperationError(f"Unexpected error running git command: {e}") from e
     
     def ensure_clean_state(self) -> None:
-        """
-        Ensure the repo is in a clean state on the main branch.
-        
-        Raises:
-            GitOperationError: If git operations fail.
-        """
+        """Prepare a supervised checkout without stashing or discarding user changes."""
         main_branch = self.config.git.main_branch
-        logger.info(f"Ensuring clean git state on {main_branch}...")
-        
-        try:
-            if self.config.git.auto_stash:
-                self.run_git("stash", "--include-untracked", check=False)
-            
-            self.run_git("checkout", main_branch, check=False)
-            
-            logger.info("Pulling latest code...")
-            self.run_git("fetch", "origin")
-            self.run_git("pull", "origin", main_branch, "--rebase", check=False)
-            
-            if self.config.git.force_reset:
-                self.run_git("reset", "--hard", f"origin/{main_branch}")
-            
-            logger.info("Repository is clean and up to date")
-        except GitOperationError as e:
-            logger.error(f"Failed to ensure clean state: {e}")
-            raise
+        if self.run_git("status", "--porcelain").stdout.strip():
+            raise GitOperationError("Supervised checkout must be clean; use a separate checkout.")
+        self.run_git("fetch", "origin", f"refs/heads/{main_branch}")
+        self.run_git("checkout", main_branch)
+        self.run_git("merge", "--ff-only", "FETCH_HEAD")
+        if self.run_git("rev-parse", "HEAD").stdout != self.run_git("rev-parse", "FETCH_HEAD").stdout:
+            raise GitOperationError("Supervised base has local commits; use a checkout of the remote base.")
     
     def create_branch(self, prompt: str) -> str:
         """
@@ -572,7 +552,8 @@ class ReleaseFlow:
         
         words = prompt_sanitized.lower().split()[:4]
         branch_suffix = "-".join(w for w in words if w.isalnum())[:30]
-        branch_name = _sanitize_branch_name(f"{prefix}/{self.run_id}-{branch_suffix}")
+        iteration = self.ledger.restore().iteration_count
+        branch_name = _sanitize_branch_name(f"{prefix}/{self.run_id}-{iteration}-{branch_suffix}")
         
         print(f"🌿 Creating branch: {branch_name}")
         self.run_git("checkout", "-b", branch_name)
@@ -777,8 +758,12 @@ Files changed:
 {chr(10).join(f'- {f}' for f in safe_files)}
 {'... and more' if len(files_changed) > 20 else ''}
 
-Run ID: {self.run_id}
 """
+        commit_msg = commit_msg.rstrip() + "\n\n"
+        if self.config.task_ref:
+            self.ledger.record_checkpoint("task_ref", self.config.task_ref)
+            commit_msg += f"Refs: {self.config.task_ref}\n"
+        commit_msg += f"Run-ID: {self.run_id}\n"
         
         self.run_git("commit", "-m", commit_msg)
         print("✅ Changes committed")
@@ -857,6 +842,9 @@ Run ID: {self.run_id}
         """Create an issue after reserving a durable per-run quota slot."""
         issue_title = _sanitize_input(title, max_length=256)
         issue_body = _sanitize_input(body, max_length=5000)
+        if self.config.task_ref:
+            self.ledger.record_checkpoint("task_ref", self.config.task_ref)
+            issue_body += f"\n\nRefs: {self.config.task_ref}\nRun-ID: {self.run_id}"
         reservation_id = self.budget_manager.reserve_publication("issue")
         if not self.approval_policy.authorize("create_issue"):
             self.ledger.release_publication_reservation(
@@ -920,6 +908,9 @@ Run ID: {self.run_id}
 *This PR was automatically generated by Release Flow.*
 *Run ID: {self.run_id}*
 """
+        if self.config.task_ref:
+            self.ledger.record_checkpoint("task_ref", self.config.task_ref)
+            pr_body += f"\nRefs: `{self.config.task_ref}`\n"
 
         reservation_id = self.budget_manager.reserve_publication("pull_request")
         if not self.approval_policy.authorize("create_pull_request"):
@@ -1188,12 +1179,14 @@ Run ID: {self.run_id}
         }
         
         try:
+            if self.config.approval_mode != "human":
+                raise ReleaseFlowError("Unattended work must use the isolated internal docs pilot.")
             self._harness_plugin = None
             self._harness_load_attempted = False
             self._prepare_harness_plugin()
             self.budget_manager.begin_iteration()
-            await self.initialize_copilot()
             self.ensure_clean_state()
+            await self.initialize_copilot()
             
             branch_name = self.create_branch(prompt)
             result["branch"] = branch_name
@@ -1218,6 +1211,10 @@ Run ID: {self.run_id}
                 result["operator_verdict"] = judgement.get("verdict", "UNKNOWN")
                 result["operator_evaluation"] = judgement.get("evaluation", "")
                 result["operator_follow_up"] = judgement.get("follow_up", [])
+                if self.config.operator.update_prompts_after_run:
+                    backlog = Backlog(self.ledger.path.parent)
+                    for follow_up in result["operator_follow_up"]:
+                        backlog.enqueue(self.config.repo, follow_up)
                 if result["operator_verdict"] != "PASS":
                     raise ReleaseFlowError(
                         "Operator judgement did not pass; publication is blocked."
@@ -1228,6 +1225,8 @@ Run ID: {self.run_id}
                     "Human approval was rejected; protected changes were not published."
                 )
             
+            if self.capture_candidate_diff() != candidate_diff:
+                raise ReleaseFlowError("Candidate changed during review; refusing publication.")
             if self.commit_changes(prompt, candidate_files):
                 self.push_branch(branch_name)
                 
@@ -1272,7 +1271,7 @@ Run ID: {self.run_id}
     
     async def run_continuous(
         self,
-        prompts: list[str] = None,
+        prompts: list[str] | None = None,
         auto_merge: bool = False,
     ) -> list[dict]:
         """
@@ -1302,12 +1301,16 @@ Run ID: {self.run_id}
         print(f"Prompts: {len(prompts)}")
         print("=" * 60 + "\n")
         
-        results = []
+        results: list[dict] = []
         if remaining_budget_iterations == 0:
             print("⛔ Budget limit max_iterations reached; no iterations remain.")
             return results
         if max_iterations == 0:
             return results
+        if self.config.approval_mode != "human":
+            result = await self.run_single_iteration(prompt="")
+            self._print_summary([result])
+            return [result]
 
         self._harness_plugin = None
         self._harness_load_attempted = False
@@ -1358,8 +1361,16 @@ Run ID: {self.run_id}
         elif self.operator and prompts:
             print(f"📋 Using {len(prompts)} existing prompts (skipping operator re-assessment)")
         
-        for iteration in range(max_iterations):
-            prompt = prompts[iteration % len(prompts)]
+        backlog = Backlog(self.budget_manager.ledger.path.parent)
+        for prompt in prompts:
+            backlog.enqueue(self.config.repo, prompt)
+        queued = backlog.list(self.config.repo, "prompt", state="queued")[:max_iterations]
+        for iteration, item in enumerate(queued):
+            if not backlog.transition(
+                item.run_id, previous="queued", state="running", execution_id=self.run_id,
+            ):
+                continue
+            prompt = item.text
             
             print(f"\n{'=' * 60}")
             print(f"📍 ITERATION {iteration + 1}/{max_iterations}")
@@ -1368,11 +1379,12 @@ Run ID: {self.run_id}
             if self.config.on_iteration_start:
                 self.config.on_iteration_start(iteration, prompt)
             
-            self.run_id = datetime.now().strftime("%Y%m%d-%H%M%S")
-            
             result = await self.run_single_iteration(
                 prompt=prompt,
                 auto_merge=auto_merge,
+            )
+            backlog.transition(
+                item.run_id, previous="running", state="done" if result["success"] else "failed",
             )
             if (
                 not result.get("budget_stop_reason")
@@ -1396,27 +1408,11 @@ Run ID: {self.run_id}
                 print("⛔ Stopping due to failure")
                 break
             
-            if iteration < max_iterations - 1:
+            if iteration < len(queued) - 1:
                 print(f"\n⏰ Waiting {delay}s before next iteration...")
                 await asyncio.sleep(delay)
         
         self._print_summary(results)
-        
-        # --- Operator post-run: refresh prompts for the next cycle ---
-        if self.operator and self.config.operator.update_prompts_after_run:
-            try:
-                # Collect follow-up items from judging
-                follow_ups = []
-                for r in results:
-                    follow_ups.extend(r.get("operator_follow_up", []))
-                
-                if follow_ups:
-                    print(f"\n📋 Operator: Appending {len(follow_ups)} follow-up prompts")
-                    self.operator.update_prompts_file(
-                        follow_ups, append=True
-                    )
-            except Exception as e:
-                logger.warning(f"Operator post-run prompt update failed: {e}")
         
         return results
     

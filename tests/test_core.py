@@ -714,9 +714,8 @@ async def test_given_protected_path_rejected_when_iteration_runs_then_publicatio
     tmp_path, monkeypatch
 ):
     flow = create_publication_flow(tmp_path)
-    flow.config.approval_mode = "autonomous"
     flow.approval_policy = ApprovalPolicy(
-        "autonomous", flow.ledger, flow.config.protected_paths
+        "human", flow.ledger, flow.config.protected_paths
     )
     flow.budget_manager.begin_iteration = Mock()
     flow.initialize_copilot = AsyncMock()
@@ -746,6 +745,37 @@ async def test_given_protected_path_rejected_when_iteration_runs_then_publicatio
         False,
         "human",
     )
+
+
+@pytest.mark.asyncio
+async def test_unattended_general_iteration_never_starts_the_sdk(tmp_path):
+    flow = create_publication_flow(tmp_path)
+    flow.config.approval_mode = "autonomous"
+    flow.initialize_copilot = AsyncMock()
+    flow.close_copilot = AsyncMock()
+
+    result = await flow.run_single_iteration("prompt")
+
+    assert not result["success"]
+    assert "internal docs pilot" in result["error"]
+    flow.initialize_copilot.assert_not_awaited()
+
+
+def test_supervised_commit_has_git_recognized_task_and_run_trailers(tmp_path):
+    flow = create_publication_flow(tmp_path)
+    flow.local_path = tmp_path
+    flow.config.task_ref = "agentic-sdlc/T-011"
+    flow.run_git("init")
+    flow.run_git("config", "user.email", "test@example.com")
+    flow.run_git("config", "user.name", "Test")
+    (tmp_path / "guide.md").write_text("New guide\n", encoding="utf-8")
+
+    assert flow.commit_changes("Add guide", ["guide.md"])
+
+    trailers = flow.run_git("log", "-1", "--format=%(trailers:only)").stdout.splitlines()
+    assert "Refs: agentic-sdlc/T-011" in trailers
+    assert "Run-ID: quota-test" in trailers
+    assert flow.ledger.restore().checkpoints["task_ref"] == "agentic-sdlc/T-011"
 
 
 @pytest.mark.asyncio
