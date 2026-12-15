@@ -325,11 +325,12 @@ uv run release-flow pilot --repo OWNER/TARGET --path /path/to/target dashboard -
 
 In the **Spec runs** section of the dashboard:
 
-1. Choose **Enable spec runs**.
+1. Choose **Enable spec runs**. The **Docs pilot** can stay paused.
 2. Enter the spec path, the allowed paths (one glob per line), the test command,
    and the approval mode.
 3. Select **Queue spec run**, then **Start / resume** with a draft quota,
-   runtime limit, and premium request budget.
+   runtime limit, and premium request budget. Use **Refresh spec run status**
+   to see progress or errors in the same section.
 4. In human mode, inspect the candidate patch and the RPI summary, approve or
    deny, and resume to publish.
 

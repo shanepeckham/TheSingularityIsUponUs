@@ -9,7 +9,7 @@ from urllib.parse import urlencode
 
 import pytest
 
-from release_flow.backlog import Backlog
+from release_flow.backlog import Backlog, WorkItem
 from release_flow.dashboard import Dashboard, create_server
 from release_flow.ledger import RunLedger
 from release_flow.pilot import LANE, PilotError
@@ -165,6 +165,15 @@ def test_enable_uses_existing_rules_gate_and_baseline_labels_unknowns(operator, 
     assert "<dt>Premium requests per accepted PR</dt><dd>Not measured</dd>" in page
 
 
+def _queue_spec(dashboard: Dashboard) -> WorkItem:
+    request_text = json.dumps(
+        {"spec": "<b>spec</b>", "allowed_paths": ["src/**"], "test_command": ["pytest", "-q"]}
+    )
+    return dashboard.backlog.enqueue(
+        dashboard.repo, request_text, lane=SPEC_LANE, path="specs/feat/prd.md", base="main"
+    )
+
+
 def test_spec_lane_queues_target_spec_reviews_patch_and_pauses_separately(operator, monkeypatch):
     dashboard, request = operator
     runner = Mock()
@@ -182,12 +191,7 @@ def test_spec_lane_queues_target_spec_reviews_patch_and_pauses_separately(operat
     assert runner.enqueue.call_args.args == (dashboard.source / "specs/feat/prd.md",)
     assert runner.enqueue.call_args.kwargs["allowed_paths"] == "src/**\ntests/**"
 
-    request_text = json.dumps(
-        {"spec": "<b>spec</b>", "allowed_paths": ["src/**"], "test_command": ["pytest", "-q"]}
-    )
-    item = dashboard.backlog.enqueue(
-        dashboard.repo, request_text, lane=SPEC_LANE, path="specs/feat/prd.md", base="main"
-    )
+    item = _queue_spec(dashboard)
     RunLedger(item.run_id, directory=dashboard.backlog.directory).record_checkpoint(
         "approval_pending", "b" * 40
     )
@@ -206,3 +210,63 @@ def test_spec_lane_queues_target_spec_reviews_patch_and_pauses_separately(operat
     assert request("/spec/pause", csrf)[0] == 303
     assert not dashboard.backlog.is_enabled(dashboard.spec_switch)
     assert dashboard.backlog.is_enabled(dashboard.repo)
+
+
+def test_given_paused_spec_lane_when_started_then_requires_enable_and_shows_lane_activity(
+    operator, monkeypatch
+):
+    dashboard, request = operator
+    item = _queue_spec(dashboard)
+    started = Event()
+    finish = Event()
+
+    def run_spec(run_id, budget):
+        assert run_id == item.run_id
+        started.set()
+        assert finish.wait(5)
+        return "Spec run awaiting a human decision on the candidate."
+
+    monkeypatch.setattr(dashboard, "run_spec", run_spec)
+    csrf = {"csrf": dashboard.token}
+    fields = {**csrf, "run_id": item.run_id, "quota": "1", "minutes": "5", "premium": "2"}
+
+    status, page, _ = request()
+    assert status == 200 and 'action="/spec/run"' not in page
+    status, error, _ = request("/spec/run", fields)
+    assert status == 400 and "Enable spec runs" in error
+    assert not started.is_set()
+
+    try:
+        assert request("/spec/enable", csrf)[0] == 303
+        assert request("/spec/run", fields)[0] == 303
+        assert started.wait(2)
+        spec_section, docs_section = request()[1].split('<section id="docs-pilot">', 1)
+        assert "Spec runs · Enabled" in spec_section
+        assert f"Run {item.run_id} is in progress." in spec_section
+        assert "Docs pilot controls · Paused" in docs_section
+        assert "is in progress" not in docs_section
+    finally:
+        finish.set()
+
+    dashboard.worker.submit(lambda: None).result(timeout=2)
+    assert "Spec run awaiting a human decision on the candidate." in request()[1]
+
+
+def test_given_paused_spec_lane_when_publication_uncertain_then_reconciliation_is_available(
+    operator, monkeypatch
+):
+    dashboard, request = operator
+    item = _queue_spec(dashboard)
+    RunLedger(item.run_id, directory=dashboard.backlog.directory).record_checkpoint(
+        "pr_attempted", "pending"
+    )
+    reconcile = Mock(return_value="Draft reconciled")
+    monkeypatch.setattr(dashboard, "run_spec", reconcile)
+
+    page = request()[1]
+    assert "Spec runs · Paused" in page and ">Reconcile</button>" in page
+    fields = {"csrf": dashboard.token, "run_id": item.run_id, "quota": "1", "minutes": "5"}
+    assert request("/spec/run", fields)[0] == 303
+    dashboard.worker.submit(lambda: None).result(timeout=2)
+    assert "Draft reconciled" in request()[1]
+    assert not dashboard.backlog.is_enabled(dashboard.spec_switch)

@@ -63,3 +63,8 @@
 
 - Change (DEC-010): Added a spec-run lane. An owner points at a Markdown spec in any local target checkout. DAH RPI runs in auto mode in an isolated clone with the plugin loaded. The controller enforces allowed and denied paths, runs the owner's test command without a shell or token, binds approval to the candidate tree, and opens one draft PR with `Refs` and `Run-ID` trailers. Reconciliation and pausing are covered, the pause switch is separate from the docs pilot, and autonomous publication requires a review rule. Wired the lane into the dashboard and CLI.
 - Checks: full suite (246 passed), including isolation, path and protected-file blocks, test-gate failure, exact-tree approval, pause, quota, review-rule refusal, and uncertain-create reconciliation; scoped Black, Ruff, and mypy. No live model or GitHub run occurred.
+
+## 2026-12-15 T-018
+
+- Change (DEC-008, DEC-010): Show pause and run activity per lane. Reject paused starts before scheduling, while allowing reconciliation of uncertain drafts.
+- Checks: 30 dashboard, spec-run, and pilot tests passed. No live job or GitHub state changed.

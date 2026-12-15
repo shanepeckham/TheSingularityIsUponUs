@@ -37,6 +37,7 @@ publisher. Verify with the locked command used by the GitHub workflow.
 - [x] T-015 (AC-012, AC-020, DEC-009): Add a local docs-pilot dashboard for configuring proposals and limits, running or pausing work, and viewing evidence and decisions. Verify: `pytest tests/test_dashboard.py`. Depends: T-014.
 - [x] T-016 (AC-012, DEC-009): Fix same-origin dashboard form submissions and expose explicit target-repository selection. Verify: `pytest tests/test_dashboard.py tests/test_pilot_cli.py`. Depends: T-015.
 - [x] T-017 (AC-010, AC-011, AC-012, AC-016, AC-021, DEC-010): Start a full DAH RPI run from a spec document in any local target checkout, in an isolated clone, limited to owner-chosen paths, gated by the owner's test command and approval mode, and published as one draft PR. Verify: `pytest tests/test_spec_run.py tests/test_dashboard.py tests/test_pilot_cli.py`. Depends: T-014, T-015.
+- [x] T-018 (AC-009, DEC-008, DEC-010): Show pause and activity per dashboard lane; reject paused starts without blocking reconciliation. Verify: `pytest tests/test_dashboard.py tests/test_spec_run.py tests/test_pilot.py`. Depends: T-017.
 
 ## Deferred
 

@@ -6,8 +6,8 @@ import os
 import secrets
 import shlex
 import sqlite3
-from concurrent.futures import Future, ThreadPoolExecutor
 from collections.abc import Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -79,7 +79,7 @@ class Dashboard:
         self.worker = ThreadPoolExecutor(max_workers=1)
         self.lock = Lock()
         self.pause_revision = 0
-        self.job: tuple[str, Future[str]] | None = None
+        self.jobs: dict[str, tuple[str, Future[str]]] = {}
 
     @contextmanager
     def github(self) -> Iterator[Github]:
@@ -141,21 +141,29 @@ class Dashboard:
         )
         if budget.max_pull_requests > 1:
             raise PilotError("Each run publishes at most one draft.")
-        task = self.run if lane == LANE else self.run_spec
+        is_docs = lane == LANE
+        task = self.run if is_docs else self.run_spec
+        switch = self.repo if is_docs else self.spec_switch
         with self.lock:
-            if self.job is not None and not self.job[1].done():
+            if any(not future.done() for _, future in self.jobs.values()):
                 raise PilotError("A run is already active. Pause or wait for it to finish.")
-            self.job = (run_id, self.worker.submit(task, run_id, budget))
-        return "Run scheduled. Refresh to see the latest result."
+            if not self.backlog.is_enabled(switch):
+                snapshot = RunLedger(run_id, directory=self.backlog.directory).restore()
+                if not snapshot.pull_request_ids and "pr_attempted" not in snapshot.checkpoints:
+                    if is_docs:
+                        raise PilotError("Docs pilot is paused. Verify rules and enable it first.")
+                    raise PilotError("Spec runs are paused. Enable spec runs first.")
+            self.jobs[lane] = (run_id, self.worker.submit(task, run_id, budget))
+        return f"Run {run_id} scheduled. Refresh its lane to see progress."
 
     def perform_spec(self, action: str, fields: dict[str, str]) -> str:
         if action == "/spec/pause":
             with self.lock:
-                self.pause_revision += 1
                 self.backlog.set_enabled(False, repo=self.spec_switch)
             return "Spec runs paused. A step already in flight may still complete."
         if action == "/spec/enable":
-            self.backlog.set_enabled(True, repo=self.spec_switch)
+            with self.lock:
+                self.backlog.set_enabled(True, repo=self.spec_switch)
             return "Spec runs enabled. Autonomous runs still require a review rule to publish."
         if action == "/spec/enqueue":
             spec = Path(fields["spec"].strip())
@@ -218,9 +226,10 @@ class Dashboard:
             return self.schedule(fields["run_id"], LANE, fields)
         raise PilotError("Unknown dashboard action.")
 
-    def activity(self) -> str:
+    def activity(self, lane: str) -> str:
+        """Return this session's latest worker status for one lane."""
         with self.lock:
-            job = self.job
+            job = self.jobs.get(lane)
         if job is None:
             return "No run started in this dashboard session."
         run_id, future = job
@@ -252,7 +261,9 @@ class Dashboard:
             f'<button class="{style}">{escape(button)}</button></form>'
         )
 
-    def card(self, item: WorkItem, heading: str, details: str, *, prefix: str = "") -> str:
+    def card(
+        self, item: WorkItem, heading: str, details: str, *, enabled: bool, prefix: str = ""
+    ) -> str:
         """Render one run with its pending decision, publication evidence, and resume form."""
         try:
             state = RunLedger(item.run_id, directory=self.backlog.directory).restore()
@@ -301,7 +312,11 @@ class Dashboard:
         if summary:
             details += f"<details><summary>RPI agent summary</summary><pre>{escape(summary)}</pre></details>"
         run = ""
-        if not prs and (not state.approvals or state.approvals[-1].approved):
+        if (
+            (enabled or attempted)
+            and not prs
+            and (not state.approvals or state.approvals[-1].approved)
+        ):
             premium = (
                 '<label>Premium request budget <input name="premium" type="number"'
                 ' min="0" value="100" required></label>'
@@ -324,20 +339,21 @@ class Dashboard:
             f"{details}{review}{prs}{run}</article>"
         )
 
-    def rows(self) -> str:
+    def rows(self, *, enabled: bool) -> str:
         rows = [
             self.card(
                 item,
                 f"{escape(item.task_ref)} · {escape(item.mode)}",
                 f"<details><summary>Inspect queued Markdown</summary><pre>{escape(item.text)}"
                 "</pre></details>",
+                enabled=enabled,
             )
             for item in self.backlog.list(self.repo, LANE)
             if item.base == self.base
         ]
         return "".join(rows) or "<p>No proposals queued for this branch.</p>"
 
-    def spec_rows(self) -> str:
+    def spec_rows(self, *, enabled: bool) -> str:
         rows = []
         for item in self.backlog.list(self.repo, SPEC_LANE):
             if item.base != self.base:
@@ -371,6 +387,7 @@ class Dashboard:
                     item,
                     f"{escape(spec_slug(item.path))} · {escape(item.mode)}",
                     details,
+                    enabled=enabled,
                     prefix="/spec",
                 )
             )
@@ -410,14 +427,18 @@ class Dashboard:
             ' <input name="command" placeholder="pytest -q" required></label>',
             "Queue spec run",
         )
-        spec_section = f"""<section><h2>Spec runs · {'Enabled' if spec_enabled else 'Paused'}</h2>
+        spec_section = f"""<section id="spec-runs"><h2>Spec runs · {'Enabled' if spec_enabled else 'Paused'}</h2>
+<p>{escape(self.activity(SPEC_LANE))}</p>
+<p>Enable spec runs before starting or resuming a queued spec. A step already in flight may finish
+after pausing.</p>
 <p>Point at a spec in the target checkout. The DAH RPI agent researches, plans, implements and
 reviews in an isolated clone; the controller runs your test command, checks paths, and opens one
 draft PR. Merge stays human-owned.</p><p>{agent}</p>
 <div class="actions">{self.form('/spec/enable', '', 'Enable spec runs')}
-{self.form('/spec/pause', '', 'Stop / pause spec runs', style='stop')}</div>
+{self.form('/spec/pause', '', 'Stop / pause spec runs', style='stop')}
+<form method="get" action="/#spec-runs"><button>Refresh spec run status</button></form></div>
 <div class="grid"><div><h3>Start from a spec</h3>{spec_form}</div>
-<div><h3>Spec run queue and review</h3>{self.spec_rows()}</div></div></section>"""
+<div><h3>Spec run queue and review</h3>{self.spec_rows(enabled=spec_enabled)}</div></div></section>"""
         metrics = ""
         if baseline is not None:
             labels = {
@@ -443,20 +464,22 @@ draft PR. Merge stays human-owned.</p><p>{agent}</p>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
 <title>Release Flow · Operator</title><style>{_STYLE}</style>
 <main><header><small>RELEASE FLOW · LOCAL OPERATOR</small><h1>Operator dashboard</h1>
-<p>{escape(self.repo)} · {escape(self.base)} · <strong>{'Enabled' if enabled else 'Paused'}</strong></p>
+<p>{escape(self.repo)} · {escape(self.base)}</p>
 <p>Local checkout: <code>{escape(str(self.source))}</code></p>
 </header>
 {f'<p class="notice" role="status">{escape(notice)}</p>' if notice else ''}
 {spec_section}
-<div class="grid"><section><h2>Docs pilot controls</h2><p>{escape(self.activity())}</p>
+<div class="grid"><section id="docs-pilot"><h2>Docs pilot controls · {'Enabled' if enabled else 'Paused'}</h2>
+<p>{escape(self.activity(LANE))}</p>
 <p>Paused runs cannot start new preparation or publication. A request already in flight may finish.</p>
 <div class="actions">{self.form('/enable', '', 'Verify rules and enable')}
-{self.form('/pause', '', 'Stop / pause', style='stop')}<a href="/">Refresh status</a></div>
+{self.form('/pause', '', 'Stop / pause docs pilot', style='stop')}
+<form method="get" action="/#docs-pilot"><button>Refresh docs pilot status</button></form></div>
 <p>Drafts only. Review and merge remain human-owned in GitHub.</p>
 <a href="/baseline">Load pilot metrics</a>
 {metrics}</section>
 <section><h2>Configure a docs proposal</h2>{config}</section></div>
-<section><h2>Docs pilot queue and review</h2>{self.rows()}</section></main></html>"""
+<section><h2>Docs pilot queue and review</h2>{self.rows(enabled=enabled)}</section></main></html>"""
 
 
 def create_server(dashboard: Dashboard, port: int) -> ThreadingHTTPServer:
