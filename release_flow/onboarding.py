@@ -365,8 +365,22 @@ def read_text(source: Path, path: str) -> str:
     return _read_small(source, path)
 
 
-def profile_repository(source: Path) -> RepositoryProfile:
-    """Read the target checkout and describe its validation contract; never write to it."""
+def _ci_commands(source: Path, path: str, memory: dict[str, list[str]] | None) -> list[CICommand]:
+    if memory is None:
+        return parse_ci_commands(read_text(source, path), path)
+    digest = hashlib.sha256((source / path).read_bytes()).hexdigest()
+    if digest not in memory:
+        memory[digest] = [c.command for c in parse_ci_commands(read_text(source, path), path)]
+    return [CICommand(command, path) for command in memory[digest]]
+
+
+def profile_repository(
+    source: Path, ci_memory: dict[str, list[str]] | None = None
+) -> RepositoryProfile:
+    """Read the target checkout and describe its validation contract; never write to it.
+
+    ``ci_memory`` maps a CI file digest to its parsed commands so unchanged files are reused.
+    """
     from .spec_run import _detect_test_command
 
     source = Path(source).resolve()
@@ -375,7 +389,7 @@ def profile_repository(source: Path) -> RepositoryProfile:
     files = sorted(target_files(source))
     ci_files = tuple(path for path in files if _CI_FILES.search(path))
     commands = tuple(
-        command for path in ci_files for command in parse_ci_commands(read_text(source, path), path)
+        command for path in ci_files for command in _ci_commands(source, path, ci_memory)
     )
     suggested, why = _detect_test_command(source, files)
     conflicts: tuple[Conflict, ...] = ()
@@ -518,6 +532,32 @@ class OnboardingResult:
     profile: RepositoryProfile
     checks: tuple[CheckResult, ...]
     store: EvidenceStore
+    reassessed: tuple[str, ...] = ()
+    reused: tuple[str, ...] = ()
+
+
+MEMORY_FILE = "memory.json"
+OUTCOMES_FILE = "outcomes.json"
+
+
+def _load_json(path: Path, default: object) -> object:
+    if not path.is_file():
+        return default
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except ValueError as error:
+        raise OnboardingError(f"Onboarding state {path} is unreadable: {error}") from error
+
+
+def _load_memory(directory: Path) -> dict[str, dict]:
+    memory = _load_json(directory / MEMORY_FILE, {"digests": {}, "paths": {}})
+    if not (
+        isinstance(memory, dict)
+        and isinstance(memory.get("digests"), dict)
+        and isinstance(memory.get("paths"), dict)
+    ):
+        raise OnboardingError(f"Onboarding memory in {directory} has the wrong shape")
+    return memory
 
 
 def state_directory(state_dir: Path, source: Path) -> Path:
@@ -544,8 +584,14 @@ def assess(
 ) -> OnboardingResult:
     """Profile a checkout, run every best-practice check, and store cited findings."""
     source = Path(source).resolve()
-    profile = profile_repository(source)
     store = EvidenceStore(state_directory(state_dir, source))
+    memory = _load_memory(store.directory)
+    ci_memory = {
+        digest: entry["ci_commands"]
+        for digest, entry in memory["digests"].items()
+        if isinstance(entry, dict) and isinstance(entry.get("ci_commands"), list)
+    }
+    profile = profile_repository(source, ci_memory)
     inventory = store.add(INVENTORY, "\n".join(profile.files).encode())
 
     def cite(paths: list[str]) -> tuple[str, ...]:
@@ -586,7 +632,42 @@ def assess(
     for name, output in (specialists or {}).items():
         store.merge_specialist(output, run_id=run_id, specialist=name)
     store.save()
-    return OnboardingResult(run_id, profile, tuple(results), store)
+    previous = memory["paths"]
+    reused = tuple(
+        sorted(e.path for e in store.evidence.values() if previous.get(e.path) == e.sha256)
+    )
+    reassessed = tuple(
+        sorted(e.path for e in store.evidence.values() if previous.get(e.path) != e.sha256)
+    )
+    digests = {e.sha256: {"path": e.path} for e in store.evidence.values()}
+    for digest, commands in ci_memory.items():
+        if digest in digests:
+            digests[digest]["ci_commands"] = commands
+    _write_json(
+        store.directory / MEMORY_FILE,
+        {"digests": digests, "paths": {e.path: e.sha256 for e in store.evidence.values()}},
+    )
+    return OnboardingResult(run_id, profile, tuple(results), store, reassessed, reused)
+
+
+def load_outcomes(directory: Path) -> list[dict]:
+    outcomes = _load_json(Path(directory) / OUTCOMES_FILE, [])
+    if not isinstance(outcomes, list):
+        raise OnboardingError(f"Onboarding outcomes in {directory} must be a list")
+    return outcomes
+
+
+def record_outcomes(result: OnboardingResult, delivered: Iterable[str]) -> dict[str, bool]:
+    """Record whether each delivered finding disappeared on reassessment."""
+    remaining = {finding.id for finding in result.store.findings}
+    outcomes = {finding_id: finding_id not in remaining for finding_id in delivered}
+    history = load_outcomes(result.store.directory)
+    history += [
+        {"finding": finding_id, "run_id": result.run_id, "resolved": resolved}
+        for finding_id, resolved in outcomes.items()
+    ]
+    _write_json(result.store.directory / OUTCOMES_FILE, history)
+    return outcomes
 
 
 def pilot_targets(

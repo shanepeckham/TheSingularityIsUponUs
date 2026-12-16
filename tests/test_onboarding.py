@@ -282,3 +282,34 @@ def test_backlog_gets_one_item_per_finding_and_repeat_runs_add_none(agentaeology
     again = onboarding.assess(agentaeology, tmp_path / "state", run_id="run-2")
     onboarding.enqueue_findings(backlog, "owner/agentaeology", again)
     assert len(backlog.list("owner/agentaeology", onboarding.LANE)) == len(items)
+
+
+def test_second_onboarding_reassesses_only_the_changed_file(agentaeology, tmp_path, monkeypatch):
+    first = onboarding.assess(agentaeology, tmp_path / "state", run_id="run-1")
+    assert ".github/workflows/validate.yml" in first.reassessed and not first.reused
+    (agentaeology / "LICENSE").write_text("MIT License\nCopyright owner\n", encoding="utf-8")
+    parsed = []
+    real = onboarding.parse_ci_commands
+    monkeypatch.setattr(
+        onboarding,
+        "parse_ci_commands",
+        lambda text, source: parsed.append(source) or real(text, source),
+    )
+    second = onboarding.assess(agentaeology, tmp_path / "state", run_id="run-2")
+    assert second.reassessed == ("LICENSE",)
+    assert ".github/workflows/validate.yml" in second.reused and not parsed
+    assert second.profile.ci_commands == first.profile.ci_commands
+
+
+def test_outcome_memory_records_resolved_and_unresolved_findings(agentaeology, tmp_path):
+    first = onboarding.assess(agentaeology, tmp_path / "state", run_id="run-1")
+    (agentaeology / "SECURITY.md").write_text("Report privately.\n", encoding="utf-8")
+    second = onboarding.assess(agentaeology, tmp_path / "state", run_id="run-2")
+    outcomes = onboarding.record_outcomes(second, ["security_policy", "code_owners"])
+    assert outcomes == {"security_policy": True, "code_owners": False}
+    saved = onboarding.load_outcomes(second.store.directory)
+    assert saved == [
+        {"finding": "security_policy", "run_id": "run-2", "resolved": True},
+        {"finding": "code_owners", "run_id": "run-2", "resolved": False},
+    ]
+    assert first.store.directory == second.store.directory

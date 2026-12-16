@@ -24,3 +24,8 @@
 
 - Change: Rank validated findings by severity then evidence count and queue one onboarding-lane backlog item per finding; deterministic text keeps repeat runs from adding duplicates.
 - Checks: `tests/test_onboarding.py` failed first, then 14 passed with `tests/test_backlog.py`; Black and Ruff clean. Deviation: none.
+
+## 2026-12-17 T-005
+
+- Change: Keep repository memory keyed by evidence digest so unchanged CI files reuse parsed commands and only changed evidence is reassessed; record per-finding resolved outcomes after reassessment.
+- Checks: `tests/test_onboarding.py` failed first, then 16 passed; `tests/test_spec_run.py` 32 passed; Black and Ruff clean. Deviation: none.
