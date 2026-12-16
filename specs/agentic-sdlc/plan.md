@@ -44,6 +44,7 @@ publisher. Verify with the locked command used by the GitHub workflow.
 - [x] T-022 (FR-014, DEC-010): Show saved spec-run steps, model and subagent events in live dashboard cards. Verify: spec-run and dashboard tests. Depends: T-019, T-021.
 - [x] T-023 (FR-004, AC-004): Show unresolved usage on spec cards and refuse retries before scheduling. Verify: dashboard, budget, and spec-run tests. Depends: T-022.
 - [x] T-024 (FR-004, FR-009, DEC-012): Record verified spend or queue a linked replacement from a usage-blocked spec run. Verify: spec-run, dashboard, ledger and budget tests. Depends: T-023.
+- [x] T-025 (FR-014, AC-012, DEC-009, DEC-010): Show each spec run's stage graph and a per-phase conversation from a bounded, redacted session transcript; pick and preview a target-repo spec before queuing or starting it. Verify: spec-run and dashboard tests; HTTP render smoke check. Depends: T-024.
 
 ## Deferred
 

@@ -343,10 +343,13 @@ In the **Spec runs** section of the dashboard:
 1. Choose **Allow spec runs**. This lane's owner kill switch starts paused so
    nothing runs until you allow it; once allowed, the button becomes **Pause
    spec runs**. The **Docs pilot** can stay paused.
-2. Enter the spec path, the allowed paths (one glob per line), the test command,
-   and the approval mode.
+2. Pick a Markdown spec from the target checkout and select **Preview spec** to
+   read the exact text the agent will receive, or type a path. Enter the allowed
+   paths (one glob per line), the test command, and the approval mode.
 3. Select **Queue spec run**, then **Start / resume** with a draft quota,
-   runtime limit, and premium request budget. The runtime limit counts active
+   runtime limit, and premium request budget. Alternatively, tick **Start
+   immediately** and enter the limits to queue and start in one step; this
+   requires spec runs to be allowed. The runtime limit counts active
    time only: recorded agent-call time from earlier attempts plus the current
    attempt. Time spent queued, waiting for approval, or between restarts does
    not count. Watch progress or errors in
@@ -356,6 +359,12 @@ In the **Spec runs** section of the dashboard:
    unconfirmed until Copilot reports it, and work done by the main session
    does not necessarily produce subagent events. Saved activity remains
    visible after restarting the dashboard.
+   The stage graph (Research → Plan → Implement → Test → Approval → Draft PR)
+   highlights the current stage, drawn from saved controller steps and the
+   phase DAH writes to its spec `state.json`. **Conversation** groups the
+   session's messages, tool calls, subagent and skill events by phase. Text is
+   redacted for common token patterns and truncated; refresh to load new
+   events. Each attempt starts a fresh transcript.
    If the SDK does not report premium-request usage, the run card shows why
    another attempt is blocked. Raising the budget does not resolve missing
    usage. A blocked attempt can leave unvalidated edits in its isolated

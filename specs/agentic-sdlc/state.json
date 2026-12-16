@@ -5,7 +5,7 @@
   "mode": "manual",
   "owner": "",
   "created": "2026-12-12",
-  "updated": "2026-12-15",
+  "updated": "2026-12-16",
   "guidance": "full",
   "next": "Run one human-mode spec run against a fetched target checkout, review the patch and draft, then decide whether to allow autonomous spec runs.",
   "decisions": [

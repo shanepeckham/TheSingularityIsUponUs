@@ -1,6 +1,7 @@
 """Verify the dashboard's local boundary and pilot wiring."""
 
 import json
+import subprocess
 from contextlib import contextmanager
 from http.client import HTTPConnection
 from threading import Event, Thread
@@ -12,7 +13,7 @@ import pytest
 
 from release_flow.backlog import Backlog, WorkItem
 from release_flow.config import BudgetConfig
-from release_flow.dashboard import Dashboard, create_server
+from release_flow.dashboard import Dashboard, _stage_view, create_server
 from release_flow.ledger import RunLedger
 from release_flow.pilot import LANE, PilotError
 from release_flow.spec_run import LANE as SPEC_LANE
@@ -403,6 +404,108 @@ def test_given_worker_failure_when_polling_then_status_reports_the_run_error(ope
     )
     assert "unknown usage for premium requests" in status["spec_details"]["blocker"]
     assert "stopped" not in status["docs"]
+    assert status["spec_stages"][0] == "blocked"
+
+
+def test_stage_view_follows_controller_steps_phase_and_publication(tmp_path):
+    def stages(record):
+        ledger = RunLedger("run", directory=tmp_path / str(len(list(tmp_path.iterdir()))))
+        record(ledger)
+        return _stage_view(ledger.restore())
+
+    assert stages(lambda ledger: None) == (["pending"] * 6, "Not started.")
+    plan, note = stages(lambda ledger: ledger.record_spec_activity("phase", "plan"))
+    assert plan == ["done", "current"] + ["pending"] * 4 and note == "DAH reports phase: plan."
+    testing, _ = stages(
+        lambda ledger: ledger.record_spec_activity("step", "Running validation command")
+    )
+    assert testing.index("current") == 3
+
+    def candidate(ledger, decision=None):
+        ledger.record_checkpoint("candidate", "b" * 40)
+        if decision is not None:
+            ledger.record_approval(action="publish_spec_draft", approved=decision, actor="owner")
+
+    assert stages(candidate)[0].index("current") == 4
+    denied, note = stages(lambda ledger: candidate(ledger, False))
+    assert denied[4] == "blocked" and "denied" in note
+    assert stages(lambda ledger: candidate(ledger, True))[0].index("current") == 5
+
+
+def test_spec_card_shows_stage_graph_and_escaped_conversation_by_phase(operator):
+    dashboard, request = operator
+    item = _queue_spec(dashboard)
+    RunLedger(item.run_id, directory=dashboard.backlog.directory).record_spec_activity(
+        "phase", "implement"
+    )
+    dashboard.jobs[SPEC_LANE] = (item.run_id, dashboard.worker.submit(lambda: "Running."))
+    transcript = dashboard.transcript(item.run_id)
+    transcript.parent.mkdir(parents=True)
+    lines = [
+        {"phase": "", "type": "user.message", "title": "Controller prompt", "text": "go"},
+        {
+            "phase": "implement",
+            "type": "tool.execution_start",
+            "title": "Tool call: <bash>",
+            "text": "<script>x</script>",
+        },
+    ]
+    transcript.write_text(
+        "".join(json.dumps(line) + "\n" for line in lines) + "{partial", encoding="utf-8"
+    )
+
+    page = request()[1]
+    assert f'id="spec-stage-2-{item.run_id}" data-state="current" aria-current="step"' in page
+    assert "Session start (phase not reported) · 1 events" in page
+    assert "Implement · 1 events" in page and "Tool call: &lt;bash&gt;" in page
+    assert "<script>x</script>" not in page and "2 conversation events" in page
+    status = json.loads(request("/status")[1])
+    assert status["spec_stages"][:3] == ["done", "done", "current"]
+
+
+def test_spec_picker_previews_target_markdown_and_rejects_outside_paths(operator):
+    dashboard, request = operator
+    subprocess.run(("git", "init", "-q", str(dashboard.source)), check=True)
+    spec = dashboard.source / "specs/feat/prd.md"
+    spec.parent.mkdir(parents=True)
+    spec.write_text("# <Feature>\n", encoding="utf-8")
+    (dashboard.source / "app.py").write_text("", encoding="utf-8")
+
+    page = request("/?" + urlencode({"preview": "specs/feat/prd.md"}))[1]
+    assert '<option value="specs/feat/prd.md" selected>' in page
+    assert "<pre># &lt;Feature&gt;\n</pre>" in page
+    assert 'name="spec" list="spec-files" value="specs/feat/prd.md"' in page
+    for bad in ("../outside.md", "app.py"):
+        page = request("/?" + urlencode({"preview": bad}))[1]
+        assert f"Cannot preview {bad}" in page and "Preview ·" not in page
+
+
+def test_queue_and_start_schedules_spec_run_only_when_spec_runs_are_allowed(operator, monkeypatch):
+    dashboard, request = operator
+    item = _queue_spec(dashboard)
+    runner = Mock()
+    runner.enqueue.return_value = item
+
+    @contextmanager
+    def use_runner(budget=None):
+        yield runner
+
+    budgets = []
+    monkeypatch.setattr(dashboard, "spec_runner", use_runner)
+    monkeypatch.setattr(dashboard, "run_spec", lambda run_id, budget: budgets.append(run_id))
+    fields = {"csrf": dashboard.token, "spec": "specs/feat/prd.md", "mode": "human"}
+    fields |= {"allowed": "src/**", "command": "pytest -q", "start": "1"}
+    fields |= {"minutes": "30", "premium": "5"}
+
+    status, error, _ = request("/spec/enqueue", fields)
+    assert status == 400 and "Spec runs are paused" in error
+    runner.enqueue.assert_not_called()
+
+    dashboard.backlog.set_enabled(True, repo=dashboard.spec_switch)
+    status, _, headers = request("/spec/enqueue", fields)
+    assert status == 303 and headers["Location"] == "/#spec-runs"
+    dashboard.worker.submit(lambda: None).result(timeout=2)
+    assert budgets == [item.run_id]
 
 
 def test_given_ledger_when_opening_fresh_dashboard_then_page_shows_recorded_attempts(operator):

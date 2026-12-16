@@ -18,16 +18,88 @@ from release_flow.budget import BudgetLimitError
 from release_flow.config import BudgetConfig
 from release_flow.ledger import RunLedger
 from release_flow.pilot import PilotError
+from release_flow import spec_run
 from release_flow.spec_run import (
     CopilotAgent,
     SpecRun,
+    Transcript,
     _record_sdk_activity,
+    list_specs,
     parse_allowed_paths,
+    read_transcript,
     resolve_spec,
     spec_slug,
 )
 
 PASS = f"{sys.executable} -c pass"
+
+
+def _event(kind, data, index=1):
+    return SessionEvent.from_dict(
+        {
+            "id": f"00000000-0000-0000-0000-{index:012d}",
+            "timestamp": "2026-12-16T09:40:00Z",
+            "type": kind,
+            "data": data,
+        }
+    )
+
+
+def test_transcript_records_redacted_bounded_events_tagged_with_reported_phase(tmp_path):
+    workspace = tmp_path / "workspace"
+    (workspace / "specs/feat").mkdir(parents=True)
+    ledger = RunLedger("spec", directory=tmp_path)
+    transcript = Transcript(tmp_path / "transcript.jsonl", workspace, ledger)
+    transcript.record(_event("assistant.message", {"content": "token=ghp_" + "a" * 30}))
+    state = workspace / "specs/feat/state.json"
+    state.write_text(json.dumps({"phase": "plan"}), encoding="utf-8")
+    os.utime(state, (transcript.started + 5, transcript.started + 5))
+    transcript.checked = 0
+    for index, (kind, data) in enumerate(
+        (
+            ("tool.execution_start", {"toolName": "bash", "toolCallId": "c1", "arguments": {}}),
+            ("tool.execution_complete", {"toolCallId": "c1", "success": False}),
+            ("subagent.started", {"agentName": "dah-reviewer", "agentDisplayName": "Reviewer"}),
+            ("skill.invoked", {"name": "dah-rpi"}),
+            ("assistant.message", {"content": "x" * 5000}),
+            ("assistant.usage", {"model": "ignored"}),
+        ),
+        start=2,
+    ):
+        transcript.record(_event(kind, data, index))
+
+    entries = read_transcript(tmp_path / "transcript.jsonl")
+    assert [entry["title"] for entry in entries] == [
+        "Assistant",
+        "Tool call: bash",
+        "Tool failed: bash",
+        "Subagent Started: Reviewer",
+        "Skill invoked: dah-rpi",
+        "Assistant",
+    ]
+    assert "ghp_" not in entries[0]["text"] and "[redacted]" in entries[0]["text"]
+    assert entries[0]["phase"] == "" and {entry["phase"] for entry in entries[1:]} == {"plan"}
+    assert entries[-1]["text"].endswith("[truncated]") and len(entries[-1]["text"]) < 2100
+    assert ledger.restore().spec_activity["phase"] == "plan"
+
+
+def test_transcript_stops_at_entry_limit(tmp_path, monkeypatch):
+    monkeypatch.setattr(spec_run, "_TRANSCRIPT_ENTRIES", 2)
+    path = tmp_path / "transcript.jsonl"
+    transcript = Transcript(path, tmp_path, RunLedger("spec", directory=tmp_path))
+    for index in range(5):
+        transcript.record(_event("assistant.message", {"content": "hello"}, index))
+    titles = [entry["title"] for entry in read_transcript(path)]
+    assert titles == ["Assistant", "Assistant", "Transcript limit reached"]
+
+
+def test_list_specs_offers_markdown_in_checkout_but_not_controller_or_vendor_files(source):
+    for name in (".release-flow/runs/x.md", "node_modules/pkg/README.md", "notes.txt"):
+        (source / name).parent.mkdir(parents=True, exist_ok=True)
+        (source / name).write_text("ignored\n", encoding="utf-8")
+    assert list_specs(source) == ["specs/feature/prd.md"]
+    with pytest.raises(PilotError, match="Git checkout"):
+        list_specs(source / "missing")
 
 
 def test_sdk_activity_records_model_and_subagent_but_not_message_content(tmp_path):

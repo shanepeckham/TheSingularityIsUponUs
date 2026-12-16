@@ -26,9 +26,19 @@ from .ledger import LedgerCorruptionError, LedgerSnapshot, RunLedger
 from .pilot import LANE, DocsPilot, PilotError
 from .pilot_metrics import collect_baseline
 from .spec_run import LANE as SPEC_LANE
-from .spec_run import CopilotAgent, SpecRequest, SpecRun, spec_slug
+from .spec_run import (
+    TRANSCRIPT_NAME,
+    CopilotAgent,
+    SpecRequest,
+    SpecRun,
+    list_specs,
+    read_transcript,
+    resolve_spec,
+    spec_slug,
+)
 
 _MAX_PATCH_VIEW = 256 * 1024
+_MAX_CONVERSATION = 300
 _ERRORS = (PilotError, BudgetLimitError, ValueError, OSError, sqlite3.Error)
 _STATUS_SCRIPT = """
 function setStatus(id, value) {
@@ -62,6 +72,19 @@ async function updateStatus() {
             if (blocker) blocker.hidden = !blocked;
             if (start) start.hidden = blocked;
         }
+        const labels = {done: "Done", current: "In progress", blocked: "Blocked",
+                        pending: "Not started"};
+        (status.spec_stages ?? []).forEach((state, index) => {
+            const stage = document.getElementById(`spec-stage-${index}-${status.spec_run_id}`);
+            if (!stage || stage.dataset.state === state) return;
+            stage.dataset.state = state;
+            stage.querySelector(".stage-state").textContent = labels[state] ?? state;
+            if (state === "current" || state === "blocked") {
+                stage.setAttribute("aria-current", "step");
+            } else {
+                stage.removeAttribute("aria-current");
+            }
+        });
         setStatus("live-status",
             "Run status updates automatically. Refresh for recovery actions, candidates or PR links.");
     } catch (error) {
@@ -98,6 +121,27 @@ textarea { min-height: 10rem } pre { white-space: pre-wrap; overflow-wrap: anywh
 .run-meta { background: #101927; border-radius: .35rem; padding: .75rem }
 .run-meta dt { color: #b0dbff; font-weight: 600 }
 .run-meta dd { margin: 0 0 .45rem; overflow-wrap: anywhere }
+.stages { display: flex; flex-wrap: wrap; gap: .4rem; list-style: none; margin: 0 0 .75rem;
+          padding: 0 }
+.stages li { border: 2px solid #536984; border-radius: 2rem; padding: .25rem .8rem;
+             color: #c4d2e7 }
+.stages li + li::before { content: "→"; margin-right: .4rem; color: #8398b2 }
+.stages li[data-state="done"] { border-color: #8fd6a8; color: #d9f5e3 }
+.stages li[data-state="current"] { background: #ffdc80; border-color: #ffdc80; color: #132234;
+                                   font-weight: 700 }
+.stages li[data-state="blocked"] { background: #ffcece; border-color: #ffcece; color: #132234;
+                                   font-weight: 700 }
+.stage-state { font-size: .8em }
+.conversation { list-style: none; padding: 0; margin: 0 }
+.conversation li { border-left: .25rem solid #536984; margin: .4rem 0; padding: .2rem .7rem }
+.conversation li[data-type="assistant.message"] { border-color: #b0dbff }
+.conversation li[data-type^="tool."] { border-color: #8fd6a8 }
+.conversation li[data-type^="subagent."], .conversation li[data-type="skill.invoked"] {
+    border-color: #ffdc80 }
+.conversation li[data-type="session.error"] { border-color: #ffcece }
+.conversation pre { background: #101927; margin: .3rem 0; max-height: 18rem; overflow: auto;
+                    padding: .4rem }
+.preview pre { background: #101927; max-height: 28rem; overflow: auto; padding: .75rem }
 """
 
 
@@ -111,7 +155,7 @@ def _spec_resume_error(state: LedgerSnapshot) -> BudgetLimitError | None:
     return unresolved_usage_error(state)
 
 
-def _spec_details(state: LedgerSnapshot) -> dict[str, str]:
+def _spec_details(state: LedgerSnapshot, *, failed: bool = False) -> dict[str, str]:
     activity = state.spec_activity
     model = activity.get("model")
     requested = activity.get("requested_model")
@@ -134,7 +178,61 @@ def _spec_details(state: LedgerSnapshot) -> dict[str, str]:
         "blocker": (
             f"{explanation} Increasing the budget will not clear this block." if explanation else ""
         ),
+        "stage_note": _stage_view(state, failed=failed or bool(explanation))[1],
     }
+
+
+STAGES = ("Research", "Plan", "Implement", "Test", "Approval", "Draft PR")
+_STAGE_LABELS = {
+    "done": "Done",
+    "current": "In progress",
+    "blocked": "Blocked",
+    "pending": "Not started",
+}
+_PHASE_STAGE = {"research": 0, "plan": 1, "implement": 2, "review": 2, "done": 2}
+_AGENT_STEPS = {"Starting Copilot session", "Running DAH RPI in Copilot"}
+_TEST_STEPS = {"Checking candidate paths", "Running validation command"}
+
+
+def _stage_view(state: LedgerSnapshot, *, failed: bool = False) -> tuple[list[str], str]:
+    """Derive stage states from saved controller steps, checkpoints and the reported DAH phase."""
+    if state.pull_request_ids:
+        return ["done"] * len(STAGES), f"Draft PR #{state.pull_request_ids[0]} created."
+    checkpoints = state.checkpoints
+    step = state.spec_activity.get("step", "")
+    phase = state.spec_activity.get("phase", "")
+    denied = bool(state.approvals) and not state.approvals[-1].approved
+    current: int | None
+    if "pr_attempted" in checkpoints or step == "Preparing draft publication":
+        current, note = 5, "Publishing the approved candidate as a draft PR."
+    elif denied:
+        current, note, failed = 4, "Publication was denied.", True
+    elif "candidate" in checkpoints:
+        if state.approvals:
+            current, note = 5, "Candidate approved. Resume the run to publish the draft."
+        else:
+            current, note = 4, "Candidate tested. Waiting for a publication decision."
+    elif step in _TEST_STEPS:
+        current, note = 3, f"{step}."
+    elif step in _AGENT_STEPS or phase:
+        current = _PHASE_STAGE.get(phase, 0)
+        note = (
+            f"DAH reports phase: {phase}."
+            if phase
+            else "DAH RPI is running; the phase is not reported yet."
+        )
+    elif step:
+        current, note = 0, f"{step}."
+    else:
+        current, note = None, "Not started."
+    states = [
+        "pending" if current is None or index > current else "done" for index in range(len(STAGES))
+    ]
+    if current is not None:
+        states[current] = "blocked" if failed else "current"
+        if failed:
+            note += " The run stopped here; see the blocker or lane status."
+    return states, note
 
 
 class Dashboard:
@@ -264,6 +362,11 @@ class Dashboard:
             return "Spec runs enabled. Autonomous runs still require a review rule to publish."
         if action == "/spec/enqueue":
             spec = Path(fields["spec"].strip())
+            start = fields.get("start") == "1"
+            if start and not self.backlog.is_enabled(self.spec_switch):
+                raise PilotError(
+                    "Spec runs are paused. Choose Allow spec runs, or queue without starting."
+                )
             with self.spec_runner() as runner:
                 item = runner.enqueue(
                     spec if spec.is_absolute() else self.source / spec,
@@ -271,6 +374,13 @@ class Dashboard:
                     test_command=fields["command"],
                     mode=fields["mode"],
                 )
+            if start:
+                budget = {"quota": "1", "minutes": fields["minutes"], "premium": fields["premium"]}
+                try:
+                    self.schedule(item.run_id, SPEC_LANE, budget)
+                except _ERRORS as error:
+                    return f"Queued spec {item.path} ({item.run_id}) but did not start it: {error}"
+                return None
             return f"Queued spec {item.path}: {item.run_id}"
         if action == "/spec/decide":
             decision = fields["decision"]
@@ -380,8 +490,79 @@ class Dashboard:
         if job is not None:
             run_id, _ = job
             state = RunLedger(run_id, directory=self.backlog.directory).restore()
-            status.update(spec_run_id=run_id, spec_details=_spec_details(state))
+            details = _spec_details(state, failed=self.failed(run_id))
+            details["events"] = self.event_summary(run_id)
+            stages, _ = _stage_view(state, failed=self.failed(run_id) or bool(details["blocker"]))
+            status.update(spec_run_id=run_id, spec_details=details, spec_stages=stages)
         return status
+
+    def failed(self, run_id: str) -> bool:
+        """Report whether this session's worker stopped the run with an error."""
+        with self.lock:
+            job = self.jobs.get(SPEC_LANE)
+        if job is None or job[0] != run_id or not job[1].done():
+            return False
+        return job[1].exception() is not None
+
+    def transcript(self, run_id: str) -> Path:
+        return self.backlog.directory / "spec-runs" / run_id / TRANSCRIPT_NAME
+
+    def event_summary(self, run_id: str) -> str:
+        try:
+            with self.transcript(run_id).open("rb") as handle:
+                count = sum(chunk.count(b"\n") for chunk in iter(lambda: handle.read(65536), b""))
+        except OSError:
+            count = 0
+        if not count:
+            return "No conversation events recorded yet."
+        return f"{count} conversation events recorded. Refresh the page to read new ones."
+
+    def conversation(self, run_id: str) -> str:
+        """Group the run's transcript by reported DAH phase, newest entries kept."""
+        entries = read_transcript(self.transcript(run_id))
+        omitted = max(0, len(entries) - _MAX_CONVERSATION)
+        groups: list[tuple[str, list[dict[str, str]]]] = []
+        for entry in entries[omitted:]:
+            label = entry["phase"].capitalize() or "Session start (phase not reported)"
+            if not groups or groups[-1][0] != label:
+                groups.append((label, []))
+            groups[-1][1].append(entry)
+        sections = []
+        for index, (label, items) in enumerate(groups):
+            rows = "".join(
+                f'<li data-type="{escape(item["type"])}"><strong>{escape(item["title"])}</strong>'
+                f' <small>{escape(item["time"])}</small>'
+                + (f"<pre>{escape(item['text'])}</pre>" if item["text"] else "")
+                + "</li>"
+                for item in items
+            )
+            opened = " open" if index == len(groups) - 1 else ""
+            sections.append(
+                f"<details{opened}><summary>{escape(label)} · {len(items)} events</summary>"
+                f'<ol class="conversation">{rows}</ol></details>'
+            )
+        note = f"<p><small>{omitted} earlier events not shown.</small></p>" if omitted else ""
+        body = "".join(sections) or (
+            "<p>No conversation recorded. Events appear here once the Copilot session starts.</p>"
+        )
+        return (
+            f'<details><summary>Conversation · <span id="spec-events-{escape(run_id)}">'
+            f"{escape(self.event_summary(run_id))}</span></summary>{note}{body}</details>"
+        )
+
+    def stage_graph(self, run_id: str, state: LedgerSnapshot, *, blocked: bool) -> str:
+        states, note = _stage_view(state, failed=blocked)
+        key = escape(run_id)
+        items = "".join(
+            f'<li id="spec-stage-{index}-{key}" data-state="{status}"'
+            + (' aria-current="step"' if status in {"current", "blocked"} else "")
+            + f'>{escape(name)} <span class="stage-state">{_STAGE_LABELS[status]}</span></li>'
+            for index, (name, status) in enumerate(zip(STAGES, states, strict=True))
+        )
+        return (
+            f'<ol class="stages" aria-label="Run stages">{items}</ol>'
+            f'<p id="spec-stage_note-{key}" role="status">{escape(note)}</p>'
+        )
 
     def form(
         self,
@@ -456,16 +637,22 @@ class Dashboard:
         replacement = self.backlog.replacement(item.run_id) if spec_card else None
         hidden_start = ""
         if spec_card:
-            metadata = _spec_details(state)
+            failed = self.failed(item.run_id)
+            metadata = _spec_details(state, failed=failed)
             run_key = escape(item.run_id)
             hidden_start = " hidden" if metadata["blocker"] else ""
             hidden_blocker = "" if metadata["blocker"] else " hidden"
+            details = (
+                self.stage_graph(item.run_id, state, blocked=failed or bool(metadata["blocker"]))
+                + details
+            )
             details += f"""<div class="run-meta"><dl>
 <dt>Last reported step</dt><dd id="spec-step-{run_key}">{escape(metadata["step"])}</dd>
 <dt>Model</dt><dd id="spec-model-{run_key}">{escape(metadata["model"])}</dd>
 <dt>Latest subagent event</dt><dd id="spec-agent-{run_key}">{escape(metadata["agent"])}</dd>
 </dl><details><summary>Recent activity</summary>
 <pre id="spec-recent-{run_key}">{escape(metadata["recent"])}</pre></details>
+{self.conversation(item.run_id)}
 <p id="spec-blocker-{run_key}" class="notice" role="status"{hidden_blocker}>{escape(metadata["blocker"])}</p></div>"""
             if item.retry_of:
                 details += f'<p>Replacement for <a href="#run-{escape(item.retry_of)}">{escape(item.retry_of)}</a>.</p>'
@@ -582,7 +769,13 @@ class Dashboard:
             )
         return "".join(rows) or "<p>No spec runs queued for this branch.</p>"
 
-    def page(self, notice: str = "", *, baseline: dict[str, object] | None = None) -> str:
+    def page(
+        self,
+        notice: str = "",
+        *,
+        preview: str = "",
+        baseline: dict[str, object] | None = None,
+    ) -> str:
         activity = self.activities()
         enabled = self.backlog.is_enabled(self.repo)
         config = self.form(
@@ -597,6 +790,16 @@ class Dashboard:
             "Queue proposal",
         )
         spec_enabled = self.backlog.is_enabled(self.spec_switch)
+        try:
+            spec_files, files_error = list_specs(self.source), ""
+        except PilotError as error:
+            spec_files, files_error = [], str(error)
+        preview_path = preview_text = preview_error = ""
+        if preview.strip():
+            try:
+                preview_path, preview_text = resolve_spec(self.source, preview.strip())
+            except (PilotError, OSError, UnicodeDecodeError, ValueError) as error:
+                preview_path, preview_error = "", f"Cannot preview {preview.strip()}: {error}"
         agent = (
             f"DAH plugin: <code>{escape(str(self.plugin_path))}</code>"
             if self.plugin_path
@@ -606,6 +809,7 @@ class Dashboard:
         spec_form = self.form(
             "/spec/enqueue",
             '<label>Spec document (path in the target checkout) <input name="spec"'
+            f' list="spec-files" value="{escape(preview_path)}"'
             ' placeholder="specs/my-feature/prd.md" required></label>'
             '<label>Approval mode <select name="mode"><option value="human">Human approval'
             '</option><option value="autonomous">Autonomous draft (needs review rule)</option>'
@@ -614,9 +818,38 @@ class Dashboard:
             '<textarea name="allowed" rows="4" style="min-height:5rem" required'
             ' placeholder="src/**&#10;tests/**"></textarea></label>'
             "<label>Test command (run in the isolated clone, no shell)"
-            ' <input name="command" placeholder="pytest -q" required></label>',
-            "Queue spec run",
+            ' <input name="command" placeholder="pytest -q" required></label>'
+            '<label><input type="checkbox" name="start" value="1" style="width:auto"'
+            f'{" checked" if preview_path and spec_enabled else ""}> Start immediately'
+            " (needs spec runs allowed)</label>"
+            '<div class="actions"><label>Runtime limit (minutes) <input name="minutes"'
+            ' type="number" min="0" value="120" required></label>'
+            '<label>Premium request budget <input name="premium" type="number" min="0"'
+            ' value="100" required></label></div>',
+            "Queue and start" if preview_path else "Queue spec run",
         )
+        options = "".join(
+            f'<option value="{escape(path)}"{" selected" if path == preview_path else ""}>'
+            f"{escape(path)}</option>"
+            for path in spec_files
+        )
+        picker = (
+            '<form method="get" action="/#spec-start"><label>Pick a Markdown spec in the target'
+            f' checkout <select name="preview" required>{options}</select></label>'
+            "<button>Preview spec</button></form>"
+            if spec_files
+            else f'<p class="notice">{escape(files_error or "No Markdown files found in the target checkout.")}</p>'
+        )
+        datalist = f'<datalist id="spec-files">{options}</datalist>'
+        preview_panel = ""
+        if preview_error:
+            preview_panel = f'<p class="notice" role="alert">{escape(preview_error)}</p>'
+        elif preview_path:
+            preview_panel = (
+                f'<div class="preview"><h4>Preview · <code>{escape(preview_path)}</code></h4>'
+                f"<p><small>{len(preview_text.encode())} bytes. This is the exact text the agent"
+                f" receives.</small></p><pre>{escape(preview_text)}</pre></div>"
+            )
         if spec_enabled:
             switch_help = (
                 "Spec runs are allowed. Pausing is the owner kill switch: it blocks new steps"
@@ -638,7 +871,8 @@ reviews in an isolated clone; the controller runs your test command, checks path
 draft PR. Merge stays human-owned.</p><p>{agent}</p>
 <div class="actions">{switch}
 <form method="get" action="/#spec-runs"><button>Refresh spec run status</button></form></div>
-<div class="grid"><div><h3>Start from a spec</h3>{spec_form}</div>
+<div class="grid"><div><h3 id="spec-start">Start from a spec</h3>{picker}{preview_panel}
+{spec_form}{datalist}</div>
 <div><h3>Spec run queue and review</h3>{self.spec_rows(enabled=spec_enabled)}</div></div></section>"""
         metrics = ""
         if baseline is not None:
@@ -743,8 +977,12 @@ def create_server(dashboard: Dashboard, port: int) -> ThreadingHTTPServer:
             url = urlsplit(self.path)
             try:
                 if url.path == "/":
-                    notice = parse_qs(url.query).get("notice", [""])[0]
-                    self.send_page(dashboard.page(notice))
+                    query = parse_qs(url.query)
+                    self.send_page(
+                        dashboard.page(
+                            query.get("notice", [""])[0], preview=query.get("preview", [""])[0]
+                        )
+                    )
                 elif url.path == "/status":
                     self.send_json(dashboard.live_status())
                 elif url.path == "/baseline":
@@ -798,7 +1036,7 @@ def create_server(dashboard: Dashboard, port: int) -> ThreadingHTTPServer:
                 return
             self.send_response(303)
             if notice is None:
-                location = "/#spec-runs" if self.path == "/spec/run" else "/#docs-pilot"
+                location = "/#spec-runs" if self.path.startswith("/spec/") else "/#docs-pilot"
             else:
                 location = "/?" + urlencode({"notice": notice})
             self.send_header("Location", location)

@@ -7,7 +7,10 @@ import os
 import re
 import shlex
 import shutil
+import subprocess
 import sys
+import threading
+import time
 from collections.abc import Callable, Coroutine, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
@@ -36,6 +39,7 @@ _SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\Z")
 _MAX_SPEC_BYTES = 256 * 1024
 _MAX_FILES = 200
 _MAX_FILE_BYTES = 1024 * 1024
+TRANSCRIPT_NAME = "transcript.jsonl"
 # Changes here could weaken the review and CI gates that keep merge human-owned.
 DENIED_PATHS = (
     ".git/**",
@@ -103,6 +107,40 @@ def resolve_spec(source: Path, spec: str | Path) -> tuple[str, str]:
     return relative, data.decode("utf-8")
 
 
+def list_specs(source: Path, limit: int = 500) -> list[str]:
+    """List tracked and untracked Markdown files the operator may pick as a spec."""
+    try:
+        output = subprocess.run(
+            (
+                "git",
+                "-C",
+                str(source),
+                "ls-files",
+                "-z",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+            ),
+            capture_output=True,
+            check=True,
+            timeout=10,
+        ).stdout.decode("utf-8", errors="replace")
+    except (OSError, subprocess.SubprocessError) as error:
+        raise PilotError(
+            f"Cannot list Markdown files in {source}; is it a Git checkout?"
+        ) from error
+    specs = sorted(
+        {
+            path
+            for path in output.split("\0")
+            if path.casefold().endswith(".md")
+            and not {".git", ".release-flow", "node_modules"}.intersection(path.split("/"))
+            and (source / path).is_file()
+        }
+    )
+    return specs[:limit]
+
+
 def parse_allowed_paths(value: str | list[str] | tuple[str, ...]) -> tuple[str, ...]:
     """Parse owner globs; reject absolute, parent, and empty patterns."""
     items = value.replace(",", "\n").splitlines() if isinstance(value, str) else list(value)
@@ -168,6 +206,130 @@ def _record_sdk_activity(ledger: RunLedger, event: "SessionEvent") -> None:
         ledger.record_spec_activity("agent", f"{action}: {data.agent_name}")
 
 
+_DAH_PHASES = frozenset({"research", "plan", "implement", "review", "done"})
+_SECRET = re.compile(
+    r"(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
+    r"(?i:bearer|token|password|secret|api[_-]?key)\s*[:=]\s*\S+)"
+)
+_TRANSCRIPT_ENTRIES = 2000
+_TRANSCRIPT_TEXT = 2000
+
+
+def _excerpt(value: object, limit: int = _TRANSCRIPT_TEXT) -> str:
+    text = value if isinstance(value, str) else json.dumps(value, default=str, sort_keys=True)
+    text = _SECRET.sub("[redacted]", text.strip())
+    return text if len(text) <= limit else text[:limit] + " … [truncated]"
+
+
+class Transcript:
+    """Append a bounded, redacted view of SDK conversation events for operator review."""
+
+    def __init__(self, path: Path, workspace: Path, ledger: RunLedger) -> None:
+        self.path = path
+        self.workspace = workspace
+        self.ledger = ledger
+        self.phase = ""
+        self.entries = 0
+        self.tools: dict[str, str] = {}
+        self.started = time.time()
+        self.checked = 0.0
+        self.lock = threading.Lock()
+
+    def _current_phase(self) -> str:
+        """Read the DAH phase the agent records in its spec state; never guess it."""
+        now = time.monotonic()
+        if now - self.checked < 1:
+            return self.phase
+        self.checked = now
+        newest: tuple[float, str] | None = None
+        for state in self.workspace.glob("specs/*/state.json"):
+            try:
+                modified = state.stat().st_mtime
+                if modified < self.started or (newest and modified <= newest[0]):
+                    continue
+                phase = json.loads(state.read_text(encoding="utf-8")).get("phase")
+            except (OSError, ValueError, AttributeError):
+                continue
+            if isinstance(phase, str) and phase in _DAH_PHASES:
+                newest = (modified, phase)
+        if newest and newest[1] != self.phase:
+            self.phase = newest[1]
+            self.ledger.record_spec_activity("phase", self.phase)
+        return self.phase
+
+    def _describe(self, kind: str, data: Any) -> tuple[str, str] | None:
+        if kind == "user.message":
+            return "Controller prompt", _excerpt(data.content or "")
+        if kind == "assistant.message" and data.content:
+            return "Assistant", _excerpt(data.content)
+        if kind == "tool.execution_start" and data.tool_name:
+            if data.tool_call_id:
+                self.tools[data.tool_call_id] = data.tool_name
+            arguments = "" if data.arguments is None else _excerpt(data.arguments, 600)
+            return f"Tool call: {data.tool_name}", arguments
+        if kind == "tool.execution_complete":
+            name = self.tools.pop(data.tool_call_id or "", "tool")
+            outcome = "failed" if data.success is False else "completed"
+            result = getattr(data.result, "content", None) or getattr(data.error, "message", None)
+            text = result or (data.error if isinstance(data.error, str) else "")
+            return f"Tool {outcome}: {name}", _excerpt(text or "", 600)
+        if kind.startswith("subagent.") and (data.agent_display_name or data.agent_name):
+            action = kind.split(".", 1)[1].capitalize()
+            return f"Subagent {action}: {data.agent_display_name or data.agent_name}", ""
+        if kind == "skill.invoked" and data.name:
+            return f"Skill invoked: {data.name}", ""
+        if kind == "session.error":
+            return "Session error", _excerpt(data.message or "")
+        return None
+
+    def record(self, event: "SessionEvent") -> None:
+        """Persist one display entry; failures here must not stop the agent session."""
+        try:
+            with self.lock:
+                if self.entries > _TRANSCRIPT_ENTRIES:
+                    return
+                described = self._describe(event.type.value, event.data)
+                if described is None:
+                    return
+                title, text = described
+                self.entries += 1
+                if self.entries > _TRANSCRIPT_ENTRIES:
+                    title, text = "Transcript limit reached", "Later events are not recorded."
+                entry = {
+                    "time": event.timestamp.isoformat() if event.timestamp else "",
+                    "phase": self._current_phase(),
+                    "type": event.type.value,
+                    "title": title[:200],
+                    "text": text,
+                }
+                with self.path.open("a", encoding="utf-8") as handle:
+                    handle.write(json.dumps(entry, sort_keys=True) + "\n")
+        except (OSError, ValueError, AttributeError):
+            pass
+
+
+def read_transcript(path: Path, limit: int = _TRANSCRIPT_ENTRIES + 1) -> list[dict[str, str]]:
+    """Return well-formed transcript entries, skipping a partially written final line."""
+    entries: list[dict[str, str]] = []
+    try:
+        with path.open(encoding="utf-8") as handle:
+            for line in handle:
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(entry, dict):
+                    entries.append({key: str(entry.get(key, "")) for key in _TRANSCRIPT_KEYS})
+                if len(entries) >= limit:
+                    break
+    except OSError:
+        return []
+    return entries
+
+
+_TRANSCRIPT_KEYS = ("time", "phase", "type", "title", "text")
+
+
 class CopilotAgent:
     """Run one budgeted Copilot SDK session with the DAH plugin loaded."""
 
@@ -215,7 +377,15 @@ class CopilotAgent:
                 ) from error
             session: Any = await client.create_session(options)
             try:
-                unsubscribe = session.on(lambda event: _record_sdk_activity(budget.ledger, event))
+                transcript = Transcript(
+                    workspace.parent / TRANSCRIPT_NAME, workspace, budget.ledger
+                )
+
+                def observe(event: "SessionEvent") -> None:
+                    _record_sdk_activity(budget.ledger, event)
+                    transcript.record(event)
+
+                unsubscribe = session.on(observe)
                 try:
                     budget.ledger.record_spec_activity("step", "Running DAH RPI in Copilot")
                     response = await budget.send_and_wait(session, prompt, timeout=self.timeout)
@@ -340,6 +510,9 @@ class SpecRun:
 
     def patch_path(self, run_id: str) -> Path:
         return self.workspace(run_id) / "candidate.patch"
+
+    def transcript_path(self, run_id: str) -> Path:
+        return self.workspace(run_id) / TRANSCRIPT_NAME
 
     def _item(self, run_id: str) -> WorkItem:
         item = self.backlog.get(run_id)

@@ -99,3 +99,8 @@
 
 - Change (DEC-012): Show the recorded reason; append operator-verified usage or queue one linked replacement with a separately entered budget. No model call on queueing.
 - Checks: 68 targeted tests, Black, Ruff, mypy, and DAH strict. The live run was not changed or submitted.
+
+## 2026-12-16 T-025
+
+- Change: Show a stage graph per spec run, from saved controller steps and the DAH-reported phase. Add a phase-grouped conversation from a bounded, redacted session transcript. Pick and preview a target-repo spec, then queue it or queue and start it.
+- Checks: 261 tests, Black, Ruff, mypy, and DAH strict. An in-process HTTP smoke test rendered the picker, preview, stage graph, and conversation, and `node --check` parsed the status script. No live run.
