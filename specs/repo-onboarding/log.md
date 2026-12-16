@@ -79,3 +79,8 @@
 
 - Change: Loop ledger ID is onboarding-<target key> via loop_ledger_id(source); CLI and MissionControl.onboarding default use it.
 - Checks: test_onboarding, test_ledger, test_dashboard: 88 passed; failing first confirmed. Deviation: none.
+
+## 2026-12-17 T-016
+
+- Change: state_directory refuses a resolved state path equal to or inside the target, so assess, run_loop, and the dashboard all enforce it.
+- Checks: test_onboarding + test_dashboard 64 passed; failing first confirmed. Deviation: none.

@@ -26,7 +26,7 @@ Add one read-only module, `release_flow/onboarding.py`, with four parts. It buil
 - [x] T-013 (FR-022, AC-022): Review follow-up RV-004: refusals raised during delivery become ledgered stops, and the CLI adds a budget pre-check control. Files: `release_flow/onboarding.py`, `tests/test_onboarding.py`. Verify: `.venv/bin/python -m pytest tests/test_onboarding.py -q`.
 - [x] T-014 (FR-010, AC-012): Review follow-up RV-005: a built-in finding with a control phrase is recorded as a rejection instead of aborting onboarding. Files: `release_flow/onboarding.py`, `tests/test_onboarding.py`. Verify: `.venv/bin/python -m pytest tests/test_onboarding.py -q`.
 - [x] T-015 (FR-023, FR-024, AC-024): Review follow-up RV-006: the loop ledger is keyed per target, and the dashboard reads the ledger for its own source. Files: `release_flow/onboarding.py`, `release_flow/dashboard_api.py`, `tests/test_onboarding.py`. Verify: `.venv/bin/python -m pytest tests/test_onboarding.py -q`.
-- [ ] T-016 (FR-001, AC-001): Review follow-up RV-007: `state_directory` refuses a state path inside the target. Files: `release_flow/onboarding.py`, `tests/test_onboarding.py`. Verify: `.venv/bin/python -m pytest tests/test_onboarding.py -q`.
+- [x] T-016 (FR-001, AC-001): Review follow-up RV-007: `state_directory` refuses a state path inside the target. Files: `release_flow/onboarding.py`, `tests/test_onboarding.py`. Verify: `.venv/bin/python -m pytest tests/test_onboarding.py -q`.
 
 ## Deferred
 

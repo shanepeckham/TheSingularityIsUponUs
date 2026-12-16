@@ -512,6 +512,17 @@ def test_runtime_budget_control_refuses_once_the_limit_passes():
     assert error.value.limit_name == "max_runtime_minutes"
 
 
+def test_state_directory_refuses_a_state_path_inside_the_target(tmp_path):
+    target = tmp_path / "target"
+    target.mkdir()
+    for state in (target, target / ".release-flow"):
+        with pytest.raises(onboarding.OnboardingError, match="outside the target"):
+            onboarding.state_directory(state, target)
+    with pytest.raises(onboarding.OnboardingError):
+        onboarding.assess(target, target / "state", run_id="r")
+    assert onboarding.state_directory(tmp_path / "state", target).is_relative_to(tmp_path / "state")
+
+
 def test_loop_ledger_id_is_distinct_per_target(tmp_path):
     first = onboarding.loop_ledger_id(tmp_path / "a")
     assert first.startswith("onboarding-")

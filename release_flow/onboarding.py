@@ -601,6 +601,9 @@ def _target_key(source: Path) -> str:
 
 def state_directory(state_dir: Path, source: Path) -> Path:
     """Keep onboarding state outside the target, keyed by the resolved checkout path."""
+    state, target = Path(state_dir).resolve(), Path(source).resolve()
+    if state == target or target in state.parents:
+        raise OnboardingError("State directory must be outside the target checkout")
     return Path(state_dir) / "onboarding" / _target_key(source)
 
 
