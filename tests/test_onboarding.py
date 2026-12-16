@@ -252,3 +252,33 @@ def test_empty_third_pilot_setting_is_skipped_and_recorded(agentaeology, tmp_pat
     assert report["third-pilot"] == {"skipped": "ONBOARDING_PILOT_REPO is empty"}
     saved = (tmp_path / "state/onboarding/pilots.json").read_text()
     assert "ONBOARDING_PILOT_REPO is empty" in saved
+
+
+def test_findings_rank_by_severity_then_evidence_count():
+    findings = [
+        onboarding.Finding("low_one", "low", "Low.", ("EV-1", "EV-2", "EV-3")),
+        onboarding.Finding("medium_few", "medium", "Medium few.", ("EV-1",)),
+        onboarding.Finding("high_one", "high", "High.", ("EV-1",)),
+        onboarding.Finding("medium_many", "medium", "Medium many.", ("EV-1", "EV-2")),
+    ]
+    assert [f.id for f in onboarding.rank_findings(findings)] == [
+        "high_one",
+        "medium_many",
+        "medium_few",
+        "low_one",
+    ]
+
+
+def test_backlog_gets_one_item_per_finding_and_repeat_runs_add_none(agentaeology, tmp_path):
+    from release_flow.backlog import Backlog
+
+    backlog = Backlog(tmp_path / "backlog")
+    first = onboarding.assess(agentaeology, tmp_path / "state", run_id="run-1")
+    items = onboarding.enqueue_findings(backlog, "owner/agentaeology", first)
+    assert len(items) == len(first.store.findings)
+    assert [item.text for item in items] == [
+        f.text for f in onboarding.rank_findings(first.store.findings)
+    ]
+    again = onboarding.assess(agentaeology, tmp_path / "state", run_id="run-2")
+    onboarding.enqueue_findings(backlog, "owner/agentaeology", again)
+    assert len(backlog.list("owner/agentaeology", onboarding.LANE)) == len(items)

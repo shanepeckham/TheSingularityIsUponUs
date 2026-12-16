@@ -19,3 +19,8 @@
 
 - Change: Add eight best-practice checks with severities, an assess entry point that stores digest-cited findings outside the target, self-onboarding, and pilot runs with the third pilot read from ONBOARDING_PILOT_REPO and skipped when empty.
 - Checks: `tests/test_onboarding.py` failed first, then 12 passed; Black and Ruff clean on changed files. Deviation: none.
+
+## 2026-12-17 T-004
+
+- Change: Rank validated findings by severity then evidence count and queue one onboarding-lane backlog item per finding; deterministic text keeps repeat runs from adding duplicates.
+- Checks: `tests/test_onboarding.py` failed first, then 14 passed with `tests/test_backlog.py`; Black and Ruff clean. Deviation: none.

@@ -11,11 +11,15 @@ import hashlib
 import json
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING
 
 from .pilot import PilotError
+
+if TYPE_CHECKING:
+    from .backlog import Backlog, WorkItem
 
 _CI_FILES = re.compile(
     r"(?:\.github/workflows/[^/]+\.ya?ml|\.gitlab-ci\.ya?ml|azure-pipelines\.ya?ml"
@@ -608,3 +612,21 @@ def onboard_pilots(targets: list[tuple[str, str]], state_dir: Path) -> dict[str,
         }
     _write_json(Path(state_dir) / "onboarding" / "pilots.json", report)
     return report
+
+
+LANE = "onboarding"
+
+
+def rank_findings(findings: Iterable[Finding]) -> list[Finding]:
+    """Order findings by severity, then by how much evidence supports them."""
+    return sorted(
+        findings, key=lambda f: (SEVERITIES.index(f.severity), -len(f.evidence_ids), f.id)
+    )
+
+
+def enqueue_findings(backlog: Backlog, repo: str, result: OnboardingResult) -> list[WorkItem]:
+    """Queue one backlog item per validated finding; repeat runs reuse existing items."""
+    return [
+        backlog.enqueue(repo, finding.text, lane=LANE)
+        for finding in rank_findings(result.store.findings)
+    ]
