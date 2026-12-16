@@ -1,0 +1,25 @@
+{
+  "slug": "repo-onboarding",
+  "title": "Evidence-Driven Repository Onboarding and Autonomous Evolution",
+  "phase": "implement",
+  "mode": "auto",
+  "owner": "",
+  "created": "2026-12-16",
+  "updated": "2026-12-16",
+  "next": "T-001",
+  "decisions": [
+    "DEC-001 scope everything",
+    "DEC-002 targets 2027-03-31",
+    "DEC-003 third pilot env placeholder",
+    "DEC-004 8 checks",
+    "DEC-005 severity then evidence",
+    "DEC-006 max 3 cycles",
+    "DEC-007..010 research"
+  ],
+  "blockers": [],
+  "follow_ups": [
+    "Q-001 name third pilot repo (product owner)"
+  ],
+  "dt": null,
+  "guidance": "full"
+}
