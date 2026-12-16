@@ -78,3 +78,8 @@
 
 - Change (DEC-011): The runtime budget is now restored from recorded call runtime instead of wall-clock time since the first ledger event. The spec lane shows a single **Allow** / **Pause** toggle that explains its default-paused kill switch.
 - Checks: new idle-gap test failed before the fix and passed after; 60 budget, dashboard, ledger, and spec-run tests; scoped Black and Ruff. No live job or GitHub state changed.
+
+## 2026-12-16 T-021
+
+- Change: Prefer a virtual-environment CLI unless explicitly overridden. Disable CLI auto-update for spec sessions and clean up failed starts with actionable errors.
+- Checks: SDK 0.1.22 failed on the protocol 4 ISO timestamp. CLI 0.0.403 passed protocol 2 ping and controller session creation with DAH configured and prompt sending mocked. Regression failed before the fix; 22 tests, Black, Ruff and mypy passed. No live job retry.

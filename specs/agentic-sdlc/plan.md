@@ -40,6 +40,7 @@ publisher. Verify with the locked command used by the GitHub workflow.
 - [x] T-018 (AC-009, DEC-008, DEC-010): Show pause and activity per dashboard lane; reject paused starts without blocking reconciliation. Verify: `pytest tests/test_dashboard.py tests/test_spec_run.py tests/test_pilot.py`. Depends: T-017.
 - [x] T-019 (AC-009, DEC-010): Show live worker outcomes and saved execution evidence. Verify: `pytest tests/test_dashboard.py`. Depends: T-018.
 - [x] T-020 (NFR-003, AC-021, DEC-011): Count only active runtime against the runtime cap, and show one state-aware spec-lane pause toggle. Verify: `pytest tests/test_budget.py tests/test_dashboard.py`. Depends: T-004, T-019.
+- [x] T-021 (AC-014, DEC-010): Start spec sessions with a compatible Copilot CLI. Verify: `pytest tests/test_spec_run.py` and a local handshake. Depends: T-017.
 
 ## Deferred
 

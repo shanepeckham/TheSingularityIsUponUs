@@ -7,6 +7,7 @@ import os
 import re
 import shlex
 import shutil
+import sys
 from collections.abc import Callable, Coroutine, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
@@ -172,9 +173,23 @@ class CopilotAgent:
                 agents=plugin.agent_names,
                 skills=plugin.skill_names,
             )
-        client: Any = CopilotClient()
-        await client.start()
+        local_cli = Path(sys.prefix) / "copilot-cli/node_modules/.bin/copilot"
+        cli = os.environ.get("COPILOT_CLI_PATH") or (
+            str(local_cli) if local_cli.is_file() else "copilot"
+        )
+        # A cached CLI update can switch RPC protocols even with a pinned executable.
+        client: Any = CopilotClient(
+            {"cli_path": cli, "env": {**os.environ, "COPILOT_AUTO_UPDATE": "false"}}
+        )
         try:
+            try:
+                await client.start()
+            except (FileNotFoundError, ValueError, RuntimeError) as error:
+                raise PilotError(
+                    f"Copilot CLI startup failed: {error}. "
+                    "Check COPILOT_CLI_PATH and SDK compatibility. "
+                    "For SDK 0.1.22 use @github/copilot@0.0.403."
+                ) from error
             session: Any = await client.create_session(options)
             try:
                 response = await budget.send_and_wait(session, prompt, timeout=self.timeout)

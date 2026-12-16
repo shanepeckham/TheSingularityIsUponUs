@@ -1,11 +1,13 @@
 """Verify the spec-run lane's isolation, gates, approval, and publication evidence."""
 
+import asyncio
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from github import GithubException
@@ -14,9 +16,41 @@ from release_flow.backlog import Backlog
 from release_flow.budget import BudgetLimitError
 from release_flow.config import BudgetConfig
 from release_flow.pilot import PilotError
-from release_flow.spec_run import SpecRun, parse_allowed_paths, resolve_spec, spec_slug
+from release_flow.spec_run import (
+    CopilotAgent,
+    SpecRun,
+    parse_allowed_paths,
+    resolve_spec,
+    spec_slug,
+)
 
 PASS = f"{sys.executable} -c pass"
+
+
+def test_spec_client_pins_local_cli_and_cleans_up_failed_handshake(tmp_path, monkeypatch):
+    cli = tmp_path / "copilot-cli/node_modules/.bin/copilot"
+    cli.parent.mkdir(parents=True)
+    cli.touch()
+    monkeypatch.setattr(sys, "prefix", str(tmp_path))
+    monkeypatch.delenv("COPILOT_CLI_PATH", raising=False)
+    monkeypatch.setenv("COPILOT_AUTO_UPDATE", "true")
+    client = AsyncMock()
+    client.start.side_effect = ValueError(
+        "invalid literal for int() with base 10: '2026-12-16T09:29:17.25884Z'"
+    )
+    factory = Mock(return_value=client)
+    monkeypatch.setattr("copilot.client.CopilotClient", factory)
+    budget = AsyncMock()
+
+    with pytest.raises(PilotError, match="COPILOT_CLI_PATH"):
+        asyncio.run(CopilotAgent(None)(tmp_path, "test", budget))
+
+    options = factory.call_args.args[0]
+    assert options["cli_path"] == str(cli)
+    assert options["env"]["COPILOT_AUTO_UPDATE"] == "false"
+    assert os.environ["COPILOT_AUTO_UPDATE"] == "true"
+    client.stop.assert_awaited_once()
+    budget.send_and_wait.assert_not_awaited()
 
 
 def git(path: Path, *args: str) -> str:
