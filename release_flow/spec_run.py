@@ -318,7 +318,11 @@ def inspect_target(source: Path) -> TargetProfile:
         if allowed
         else "No source folders detected; enter the globs the agent may change"
     )
-    return TargetProfile(command, allowed, (why, where))
+    from .onboarding import contract_evidence, profile_repository
+
+    return TargetProfile(
+        command, allowed, (why, where, *contract_evidence(profile_repository(source)))
+    )
 
 
 def parse_allowed_paths(value: str | list[str] | tuple[str, ...]) -> tuple[str, ...]:

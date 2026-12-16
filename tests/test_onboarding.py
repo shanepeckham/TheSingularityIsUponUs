@@ -1,0 +1,121 @@
+"""Verify evidence-driven repository onboarding against fixture and real checkouts."""
+
+import hashlib
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from release_flow import onboarding
+from release_flow.spec_run import inspect_target
+
+ROOT = Path(__file__).resolve().parents[1]
+AGENTAEOLOGY_CI = """name: Validate
+on: [push]
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install gh-aw
+        run: gh extension install github/gh-aw --pin v1.2.2
+      - name: Prove workflow lock is current
+        run: |
+          gh aw compile --strict .github/workflows/swarm.md
+          git diff --exit-code -- .github/workflows/swarm.lock.yml
+      - name: Run unit tests
+        run: PYTHONPATH=src python -m unittest discover -s tests -v
+      - name: Validate repository policy
+        run: python3 scripts/validate_repository.py
+"""
+
+
+def _repo(path: Path, files: dict[str, str]) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    subprocess.run(("git", "init", "-q", str(path)), check=True)
+    for name, text in files.items():
+        (path / name).parent.mkdir(parents=True, exist_ok=True)
+        (path / name).write_text(text, encoding="utf-8")
+    return path
+
+
+def _digests(path: Path) -> dict[str, str]:
+    return {
+        str(file.relative_to(path)): hashlib.sha256(file.read_bytes()).hexdigest()
+        for file in sorted(path.rglob("*"))
+        if file.is_file() and ".git" not in file.relative_to(path).parts
+    }
+
+
+@pytest.fixture
+def agentaeology(tmp_path):
+    return _repo(
+        tmp_path / "agentaeology",
+        {
+            ".github/workflows/validate.yml": AGENTAEOLOGY_CI,
+            "pyproject.toml": "[project]\nname = 'swarm'\n",
+            "src/swarm/__init__.py": "",
+            "tests/test_evidence.py": "",
+            "tests/test_memory.py": "",
+            "oni-android-port/pyproject.toml": "[project]\nname = 'port'\n",
+            "oni-android-port/tests/test_port.py": "",
+            "oni-android-port/tests/test_render.py": "",
+            "oni-android-port/tests/test_save.py": "",
+            "LICENSE": "MIT License\n",
+        },
+    )
+
+
+def test_ci_parser_reads_single_line_and_block_steps_and_skips_installs():
+    commands = onboarding.parse_ci_commands(AGENTAEOLOGY_CI, ".github/workflows/validate.yml")
+    assert [command.command for command in commands] == [
+        "PYTHONPATH=src python -m unittest discover -s tests -v",
+        "python3 scripts/validate_repository.py",
+    ]
+    assert {command.source for command in commands} == {".github/workflows/validate.yml"}
+    folded = "steps:\n  - run: >-\n      uv run pytest\n      -q\n  - run: pip install uv\n"
+    assert [c.command for c in onboarding.parse_ci_commands(folded, "ci.yml")] == [
+        "uv run pytest -q"
+    ]
+
+
+def test_onboarding_profiles_agentaeology_shape_without_touching_checkout(agentaeology, tmp_path):
+    before = _digests(agentaeology)
+    profile = onboarding.profile_repository(agentaeology)
+    assert _digests(agentaeology) == before
+    assert profile.contract == "declared"
+    assert [command.command for command in profile.ci_commands] == [
+        "PYTHONPATH=src python -m unittest discover -s tests -v",
+        "python3 scripts/validate_repository.py",
+    ]
+    assert [(p.path, p.manifest, p.test_files) for p in profile.projects] == [
+        (".", "pyproject.toml", 2),
+        ("oni-android-port", "oni-android-port/pyproject.toml", 3),
+    ]
+    (conflict,) = profile.conflicts
+    assert conflict.suggested == "python3 -m pytest -q"
+    assert conflict.declared == "PYTHONPATH=src python -m unittest discover -s tests -v"
+    assert conflict.declared_source == ".github/workflows/validate.yml"
+    assert "Python test files" in conflict.suggested_source
+
+
+def test_onboarding_marks_contract_unknown_without_ci(tmp_path):
+    repo = _repo(tmp_path / "plain", {"tests/test_app.py": "", "app.py": ""})
+    profile = onboarding.profile_repository(repo)
+    assert profile.contract == "unknown"
+    assert profile.ci_commands == () and profile.conflicts == ()
+
+
+def test_onboarding_reads_singularity_locked_ci_command():
+    profile = onboarding.profile_repository(ROOT)
+    assert any(
+        command.command.startswith("uv run --locked") and "pytest" in command.command
+        for command in profile.ci_commands
+    )
+    assert profile.conflicts == ()
+
+
+def test_inspect_target_reports_ci_contract_and_conflicts(agentaeology):
+    evidence = inspect_target(agentaeology).evidence
+    assert any("CI validation:" in line and "unittest" in line for line in evidence)
+    assert any(line.startswith("Conflict:") for line in evidence)
