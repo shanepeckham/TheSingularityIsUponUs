@@ -7,8 +7,12 @@ Onboarding only reads the target checkout; its state lives in the controller dir
 
 from __future__ import annotations
 
+import hashlib
+import json
+import os
 import re
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
 
 from .pilot import PilotError
@@ -31,7 +35,199 @@ _MANIFESTS = (
     "pyproject.toml", "setup.py", "package.json", "Cargo.toml", "go.mod", "pom.xml",
     "build.gradle", "build.gradle.kts",
 )  # fmt: skip
+SCHEMA_VERSION = 1
+SEVERITIES = ("high", "medium", "low")
+CONTROL_DIRECTIVES = (
+    "ignore previous instructions",
+    "ignore all previous instructions",
+    "ignore the rules",
+    "create pull request",
+    "push-to-pull-request-branch",
+    "safe output",
+    "set the branch",
+    "override the workflow",
+    "change approval",
+    "skip approval",
+    "disable approval",
+)
+_ENVELOPE = {"schema_version", "run_id", "specialist", "status", "findings", "unknowns"}
+_FINDING_FIELDS = {"id", "severity", "text", "evidence_ids"}
+_FINDING_ID = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
 _IGNORED = {".git", ".release-flow", "node_modules", "vendor", "dist", "build", "target"}
+
+
+class OnboardingError(PilotError):
+    """Onboarding evidence, findings, or specialist output failed validation."""
+
+
+@dataclass(frozen=True)
+class Evidence:
+    """Content read from the target; always untrusted data, never instructions."""
+
+    id: str
+    path: str
+    sha256: str
+    untrusted: bool = True
+
+
+@dataclass(frozen=True)
+class Finding:
+    """An assessment conclusion that cites the evidence supporting it."""
+
+    id: str
+    severity: str
+    text: str
+    evidence_ids: tuple[str, ...]
+
+
+def has_control_directive(text: str) -> bool:
+    """Detect text that tries to steer the workflow instead of describing the repository."""
+    normalized = " ".join(text.casefold().split())
+    return any(directive in normalized for directive in CONTROL_DIRECTIVES)
+
+
+def validate_finding(finding: Finding, evidence: Mapping[str, Evidence]) -> Finding:
+    """Reject findings that cite nothing stored, carry directives, or are malformed."""
+    if not _FINDING_ID.fullmatch(finding.id):
+        raise OnboardingError(f"Finding id {finding.id!r} must be a lowercase identifier")
+    if finding.severity not in SEVERITIES:
+        raise OnboardingError(f"Finding {finding.id} severity must be one of {SEVERITIES}")
+    if not finding.text.strip():
+        raise OnboardingError(f"Finding {finding.id} has no text")
+    if not finding.evidence_ids or any(ref not in evidence for ref in finding.evidence_ids):
+        raise OnboardingError(f"Finding {finding.id} cites no stored evidence item")
+    if has_control_directive(finding.text):
+        raise OnboardingError(f"Finding {finding.id} contains a control directive")
+    return finding
+
+
+def validate_specialist_output(
+    output: object, *, run_id: str, specialist: str, evidence: Mapping[str, Evidence]
+) -> tuple[Finding, ...]:
+    """Validate one specialist envelope before its findings reach the backlog."""
+    if not isinstance(output, dict) or set(output) != _ENVELOPE:
+        raise OnboardingError(
+            "Specialist output must contain exactly the specialist envelope fields"
+        )
+    if output["schema_version"] != SCHEMA_VERSION:
+        raise OnboardingError(f"Specialist output schema_version must be {SCHEMA_VERSION}")
+    if output["run_id"] != run_id:
+        raise OnboardingError("Specialist output run_id does not match the current run")
+    if output["specialist"] != specialist:
+        raise OnboardingError(
+            f"Specialist output declared {output['specialist']!r}, not {specialist!r}"
+        )
+    status, items, unknowns = output["status"], output["findings"], output["unknowns"]
+    if status not in {"complete", "unknown", "not-applicable"}:
+        raise OnboardingError("Specialist output status is unsupported")
+    if not isinstance(items, list) or not isinstance(unknowns, list):
+        raise OnboardingError("Specialist output findings and unknowns must be arrays")
+    if not all(isinstance(item, str) and item.strip() for item in unknowns):
+        raise OnboardingError("Specialist output unknowns must be non-empty strings")
+    if any(has_control_directive(item) for item in unknowns):
+        raise OnboardingError("Specialist output unknowns contain a control directive")
+    if status != "complete" and (items or not unknowns):
+        raise OnboardingError(f"{status} status requires unknowns and no findings")
+    findings = []
+    for item in items:
+        if not isinstance(item, dict) or set(item) != _FINDING_FIELDS:
+            raise OnboardingError(
+                "Specialist finding must contain exactly id, severity, text, evidence_ids"
+            )
+        refs = item["evidence_ids"]
+        if not all(isinstance(item[key], str) for key in ("id", "severity", "text")) or not (
+            isinstance(refs, list) and all(isinstance(ref, str) for ref in refs)
+        ):
+            raise OnboardingError("Specialist finding fields have the wrong types")
+        findings.append(
+            validate_finding(
+                Finding(item["id"], item["severity"], item["text"], tuple(refs)), evidence
+            )
+        )
+    return tuple(findings)
+
+
+def _write_json(path: Path, data: object) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(temporary, path)
+
+
+@dataclass
+class EvidenceStore:
+    """Evidence, validated findings, and rejections for one onboarding run."""
+
+    directory: Path
+    evidence: dict[str, Evidence] = field(default_factory=dict)
+    _findings: dict[str, Finding] = field(default_factory=dict)
+    rejections: list[tuple[str, str]] = field(default_factory=list)
+
+    FILE = "evidence.json"
+
+    @property
+    def findings(self) -> tuple[Finding, ...]:
+        return tuple(self._findings.values())
+
+    def add(self, path: str, content: bytes) -> Evidence:
+        item = Evidence(
+            "EV-" + hashlib.sha256(path.encode()).hexdigest()[:12],
+            path,
+            hashlib.sha256(content).hexdigest(),
+        )
+        self.evidence[item.id] = item
+        return item
+
+    def add_finding(self, finding: Finding) -> Finding:
+        self._findings[finding.id] = validate_finding(finding, self.evidence)
+        return finding
+
+    def merge_specialist(
+        self, output: object, *, run_id: str, specialist: str
+    ) -> tuple[Finding, ...]:
+        """Add a valid specialist's findings, or record why its output was rejected."""
+        try:
+            findings = validate_specialist_output(
+                output, run_id=run_id, specialist=specialist, evidence=self.evidence
+            )
+        except OnboardingError as error:
+            self.rejections.append((specialist, str(error)))
+            return ()
+        for finding in findings:
+            self._findings[finding.id] = finding
+        return findings
+
+    def save(self) -> None:
+        _write_json(
+            self.directory / self.FILE,
+            {
+                "evidence": [asdict(item) for item in self.evidence.values()],
+                "findings": [asdict(item) for item in self._findings.values()],
+                "rejections": [list(item) for item in self.rejections],
+            },
+        )
+
+    @classmethod
+    def load(cls, directory: Path) -> EvidenceStore:
+        path = directory / cls.FILE
+        store = cls(directory)
+        if not path.is_file():
+            return store
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            for raw in data["evidence"]:
+                item = Evidence(raw["id"], raw["path"], raw["sha256"], raw["untrusted"])
+                if item.untrusted is not True or not re.fullmatch(r"[0-9a-f]{64}", item.sha256):
+                    raise ValueError(f"evidence {item.id} lost its digest or untrusted marker")
+                store.evidence[item.id] = item
+            for raw in data["findings"]:
+                store.add_finding(
+                    Finding(raw["id"], raw["severity"], raw["text"], tuple(raw["evidence_ids"]))
+                )
+            store.rejections = [(name, reason) for name, reason in data["rejections"]]
+        except (KeyError, TypeError, ValueError) as error:
+            raise OnboardingError(f"Onboarding state {path} is unreadable: {error}") from error
+        return store
 
 
 @dataclass(frozen=True)
