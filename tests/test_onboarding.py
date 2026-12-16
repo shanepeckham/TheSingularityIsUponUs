@@ -313,3 +313,81 @@ def test_outcome_memory_records_resolved_and_unresolved_findings(agentaeology, t
         {"finding": "code_owners", "run_id": "run-2", "resolved": False},
     ]
     assert first.store.directory == second.store.directory
+
+
+def _loop(agentaeology, tmp_path, **options):
+    from release_flow.backlog import Backlog
+
+    backlog = Backlog(tmp_path / "backlog")
+    delivered = []
+
+    def deliver(finding, item):
+        delivered.append(finding.id)
+        return f"delivery-{len(delivered)}"
+
+    command = "PYTHONPATH=src python -m unittest discover -s tests -v"
+    if options.pop("confirm", True):
+        onboarding.confirm_command(tmp_path / "state", agentaeology, command, owner="owner")
+    report = onboarding.run_loop(
+        agentaeology,
+        tmp_path / "state",
+        backlog,
+        "owner/agentaeology",
+        test_command=command,
+        deliver=deliver,
+        **options,
+    )
+    return report, delivered, backlog
+
+
+def test_loop_delivers_top_items_and_stops_after_three_cycles(agentaeology, tmp_path):
+    before = _digests(agentaeology)
+    report, delivered, backlog = _loop(agentaeology, tmp_path)
+    assert report.cycles == 3 and len(delivered) == 3
+    assert report.stop_reason == "max_cycles: stopped after 3 cycles"
+    ranked = [f.id for f in onboarding.rank_findings(report.results[0].store.findings)]
+    assert delivered == ranked[:3]
+    assert report.outcomes == [(finding, False) for finding in delivered]
+    states = {item.text: item.state for item in backlog.list("owner/agentaeology", "onboarding")}
+    assert sorted(states.values()).count("delivered") == 3
+    assert _digests(agentaeology) == before
+
+
+def test_loop_stops_when_any_control_refuses_and_names_the_budget(agentaeology, tmp_path):
+    from release_flow.budget import BudgetLimitError
+
+    calls = []
+
+    def budget():
+        calls.append("budget")
+        if len(calls) == 2:
+            raise BudgetLimitError("max_iterations", "Budget limit max_iterations reached.")
+
+    report, delivered, _ = _loop(agentaeology, tmp_path, controls=[budget])
+    assert report.cycles == 1 and len(delivered) == 1
+    assert report.stop_reason.startswith("budget max_iterations:")
+
+
+def test_unconfirmed_discovered_command_is_refused_and_recorded(agentaeology, tmp_path):
+    report, delivered, _ = _loop(agentaeology, tmp_path, confirm=False)
+    assert report.cycles == 0 and not delivered
+    assert report.stop_reason.startswith("unconfirmed command:")
+    refusals = onboarding.load_confirmations(tmp_path / "state", agentaeology)["refusals"]
+    assert refusals[-1]["command"] == "PYTHONPATH=src python -m unittest discover -s tests -v"
+
+
+def test_spec_delivery_uses_the_selected_harness_and_finding_text():
+    from unittest.mock import Mock
+
+    runner = Mock()
+    runner.enqueue.return_value = Mock(run_id="r1")
+    runner.run.return_value = 7
+    deliver = onboarding.spec_delivery(
+        runner, allowed_paths="**", test_command="pytest -q", mode="human"
+    )
+    finding = onboarding.Finding("security_policy", "medium", "Add a SECURITY.md.", ("EV-1",))
+    assert deliver(finding, Mock()) == "r1"
+    kwargs = runner.enqueue.call_args.kwargs
+    assert runner.enqueue.call_args.args == ("onboarding-security-policy",)
+    assert kwargs["prompt"] == "Add a SECURITY.md." and kwargs["harness"] == "dah"
+    runner.run.assert_called_once_with("r1")

@@ -11,15 +11,17 @@ import hashlib
 import json
 import os
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from .pilot import PilotError
 
 if TYPE_CHECKING:
     from .backlog import Backlog, WorkItem
+    from .spec_run import SpecRun
 
 _CI_FILES = re.compile(
     r"(?:\.github/workflows/[^/]+\.ya?ml|\.gitlab-ci\.ya?ml|azure-pipelines\.ya?ml"
@@ -711,3 +713,165 @@ def enqueue_findings(backlog: Backlog, repo: str, result: OnboardingResult) -> l
         backlog.enqueue(repo, finding.text, lane=LANE)
         for finding in rank_findings(result.store.findings)
     ]
+
+
+CONFIRMATIONS_FILE = "confirmations.json"
+MAX_CYCLES = 3
+DELIVERED = "delivered"
+
+
+def load_confirmations(state_dir: Path, source: Path) -> dict[str, list[dict]]:
+    data = _load_json(
+        state_directory(state_dir, source) / CONFIRMATIONS_FILE,
+        {"confirmed": [], "refusals": []},
+    )
+    if not (
+        isinstance(data, dict)
+        and isinstance(data.get("confirmed"), list)
+        and isinstance(data.get("refusals"), list)
+    ):
+        raise OnboardingError("Onboarding confirmations have the wrong shape")
+    return data
+
+
+def _save_confirmations(state_dir: Path, source: Path, data: dict) -> None:
+    _write_json(state_directory(state_dir, source) / CONFIRMATIONS_FILE, data)
+
+
+def confirm_command(state_dir: Path, source: Path, command: str, *, owner: str) -> None:
+    """Record that the repository owner approved running a discovered command."""
+    if not command.strip() or not owner.strip():
+        raise OnboardingError("A confirmation needs the command and the confirming owner")
+    data = load_confirmations(state_dir, source)
+    data["confirmed"].append(
+        {"command": command, "owner": owner, "at": datetime.now(timezone.utc).isoformat()}
+    )
+    _save_confirmations(state_dir, source, data)
+
+
+def require_confirmation(state_dir: Path, source: Path, command: str) -> None:
+    """Refuse, and record the refusal, unless the owner confirmed this exact command."""
+    data = load_confirmations(state_dir, source)
+    if any(entry.get("command") == command for entry in data["confirmed"]):
+        return
+    data["refusals"].append({"command": command, "at": datetime.now(timezone.utc).isoformat()})
+    _save_confirmations(state_dir, source, data)
+    raise OnboardingError(f"the owner has not confirmed {command!r}")
+
+
+@dataclass
+class LoopReport:
+    cycles: int = 0
+    stop_reason: str = ""
+    results: list[OnboardingResult] = field(default_factory=list)
+    deliveries: list[tuple[str, str]] = field(default_factory=list)
+    outcomes: list[tuple[str, bool]] = field(default_factory=list)
+    events: list[dict] = field(default_factory=list)
+
+
+Deliver = Callable[[Finding, "WorkItem"], str]
+
+
+def _next_item(
+    backlog: Backlog, repo: str, result: OnboardingResult
+) -> tuple[Finding, WorkItem] | None:
+    for finding, item in zip(
+        rank_findings(result.store.findings), enqueue_findings(backlog, repo, result)
+    ):
+        if item.state == "queued":
+            return finding, item
+    return None
+
+
+def run_loop(
+    source: Path,
+    state_dir: Path,
+    backlog: Backlog,
+    repo: str,
+    *,
+    test_command: str,
+    deliver: Deliver,
+    controls: Iterable[Callable[[], None]] = (),
+    max_cycles: int = MAX_CYCLES,
+    loop_id: str = "loop",
+    record: Callable[[dict], None] | None = None,
+) -> LoopReport:
+    """Run at most ``max_cycles`` onboard, deliver, and reassess cycles under every control."""
+    from .budget import BudgetLimitError
+
+    max_cycles = min(max_cycles, MAX_CYCLES)
+    controls = tuple(controls)
+    report = LoopReport()
+
+    def emit(stage: str, items: list[str]) -> None:
+        event = {"stage": stage, "cycle": report.cycles, "items": items}
+        report.events.append(event)
+        if record is not None:
+            record(event)
+
+    def stop(reason: str) -> LoopReport:
+        report.stop_reason = reason
+        emit("stop", [reason])
+        return report
+
+    try:
+        require_confirmation(state_dir, source, test_command)
+    except OnboardingError as error:
+        return stop(f"unconfirmed command: {error}")
+    result = assess(source, state_dir, run_id=f"{loop_id}-onboard")
+    report.results.append(result)
+    emit("onboarding", [finding.id for finding in result.store.findings])
+    while report.cycles < max_cycles:
+        try:
+            for control in controls:
+                control()
+        except BudgetLimitError as error:
+            return stop(f"budget {error.limit_name}: {error}")
+        except PilotError as error:
+            return stop(f"control refused: {error}")
+        selected = _next_item(backlog, repo, result)
+        emit(
+            "backlog",
+            [f.id for f in rank_findings(result.store.findings)],
+        )
+        if selected is None:
+            return stop("backlog empty: no queued onboarding finding remains")
+        finding, item = selected
+        report.cycles += 1
+        delivery = deliver(finding, item)
+        backlog.transition(item.run_id, previous="queued", state=DELIVERED, execution_id=delivery)
+        report.deliveries.append((finding.id, delivery))
+        emit("delivery", [finding.id, delivery])
+        result = assess(source, state_dir, run_id=f"{loop_id}-cycle-{report.cycles}")
+        report.results.append(result)
+        resolved = record_outcomes(result, [finding.id])[finding.id]
+        report.outcomes.append((finding.id, resolved))
+        emit("reassessment", [finding.id, "resolved" if resolved else "unresolved"])
+    return stop(f"max_cycles: stopped after {report.cycles} cycles")
+
+
+def spec_delivery(
+    runner: SpecRun,
+    *,
+    allowed_paths: str,
+    test_command: str,
+    mode: str,
+    harness: str = "dah",
+    **options: Any,
+) -> Deliver:
+    """Deliver a finding through SpecRun: the finding text becomes the operator prompt."""
+
+    def deliver(finding: Finding, item: WorkItem) -> str:
+        queued = runner.enqueue(
+            "onboarding-" + finding.id.replace("_", "-"),
+            allowed_paths=allowed_paths,
+            test_command=test_command,
+            mode=mode,
+            prompt=finding.text,
+            harness=harness,
+            **options,
+        )
+        runner.run(queued.run_id)
+        return queued.run_id
+
+    return deliver

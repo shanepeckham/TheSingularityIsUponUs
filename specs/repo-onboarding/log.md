@@ -34,3 +34,8 @@
 
 - Change: Move DAH and generic prompt methods into a registered HarnessAdapter set chosen by SpecRequest.harness (default DAH, generic for non-DAH plugins); legacy requests infer the harness from the stored agent; expose the choice in the dashboard, API, and CLI.
 - Checks: `tests/test_harness.py` failed first; harness, spec-run, dashboard, and pilot-CLI tests 77 passed; Black and Ruff clean. Deviation: none.
+
+## 2026-12-17 T-007
+
+- Change: Add a bounded loop (at most 3 cycles) that onboards, delivers the top queued finding through a SpecRun-backed deliverer with the selected harness, and reassesses; it stops on any budget or control refusal and refuses discovered commands that the owner has not confirmed.
+- Checks: `tests/test_onboarding.py` failed first, then 20 passed; Black, Ruff, and mypy clean for onboarding. Deviation: none.
