@@ -1,11 +1,12 @@
 """Verify selection of the repository operated on by the pilot."""
 
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
 from release_flow.backlog import Backlog
 from release_flow.pilot_cli import main
+from release_flow.spec_run import LANE
 
 
 def test_given_explicit_repo_when_dashboard_starts_then_uses_target_checkout(tmp_path, monkeypatch):
@@ -64,3 +65,39 @@ def test_spec_enable_and_pause_use_a_switch_separate_from_docs_pilot(tmp_path):
     assert not backlog.is_enabled("owner/project")
     main([*common, "spec-pause"])
     assert not backlog.is_enabled("owner/project#spec-run")
+
+
+def test_spec_cancel_is_local_and_scoped_to_the_selected_branch(tmp_path, monkeypatch):
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    common = ["--repo", "owner/project", "--path", str(tmp_path)]
+    backlog = Backlog(tmp_path / ".release-flow")
+    item = backlog.enqueue("owner/project", "spec", lane=LANE, base="trunk")
+
+    with pytest.raises(SystemExit) as error:
+        main([*common, "spec-cancel", item.run_id])
+    assert error.value.code == 1
+    assert backlog.get(item.run_id).state == "queued"
+
+    main([*common, "--main-branch", "trunk", "spec-cancel", item.run_id])
+    assert backlog.get(item.run_id).state == "cancelled"
+
+
+def test_spec_enqueue_from_prompt_file_passes_prompt_and_spec_options(tmp_path, monkeypatch):
+    monkeypatch.setenv("GITHUB_TOKEN", "token")
+    monkeypatch.setattr("release_flow.pilot_cli.Github", MagicMock())
+    runner = Mock()
+    monkeypatch.setattr("release_flow.pilot_cli.SpecRun", Mock(return_value=runner))
+    prompt = tmp_path / "prompt.txt"
+    prompt.write_text("Add dark mode", encoding="utf-8")
+
+    main(
+        [
+            "--repo", "owner/project", "--path", str(tmp_path), "spec-enqueue",
+            "--prompt-file", str(prompt), "--slug", "dark-mode", "--spec-agent", "dah-prd-builder",
+            "--approve-spec", "--allowed-paths", "src/**", "--test-command", "pytest -q",
+        ]
+    )  # fmt: skip
+
+    args, options = runner.enqueue.call_args
+    assert args == ("dark-mode",) and options["prompt"] == "Add dark mode"
+    assert options["spec_agent"] == "dah-prd-builder" and options["approve_spec"]

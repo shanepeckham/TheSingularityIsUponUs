@@ -14,7 +14,15 @@ from .config import BudgetConfig, ReleaseFlowConfig
 from .pilot import LANE, DocsPilot, PilotError
 from .pilot_metrics import collect_baseline
 from .spec_run import LANE as SPEC_LANE
-from .spec_run import CopilotAgent, SpecRun
+from .spec_run import (
+    DEFAULT_AGENT,
+    DEFAULT_REVIEWER,
+    DEFAULT_SPEC_AGENT,
+    SpecRun,
+    cancel_spec_run,
+    copilot_factory,
+    list_models,
+)
 
 
 def main(argv: list[str]) -> None:
@@ -52,13 +60,52 @@ def main(argv: list[str]) -> None:
     show = sub.add_parser("show", help="Inspect the exact queued proposal before approving it")
     show.add_argument("run_id")
     sub.add_parser("baseline", help="Read review, CI, rework and premium request evidence")
-    spec_enqueue = sub.add_parser("spec-enqueue", help="Queue a DAH RPI run from a spec")
-    spec_enqueue.add_argument("--spec", type=Path, required=True, help="Spec in the checkout")
+    spec_enqueue = sub.add_parser(
+        "spec-enqueue", help="Queue a DAH RPI run from a spec, or from a prompt that writes one"
+    )
+    spec_source = spec_enqueue.add_mutually_exclusive_group(required=True)
+    spec_source.add_argument("--spec", type=Path, help="Spec in the checkout")
+    spec_source.add_argument(
+        "--prompt-file", type=Path, help="Request the spec agent turns into specs/<slug>/prd.md"
+    )
+    spec_enqueue.add_argument(
+        "--slug", default="", help="Spec name for --prompt-file (default: from the prompt)"
+    )
+    spec_enqueue.add_argument(
+        "--spec-agent", default=DEFAULT_SPEC_AGENT, help="Plugin agent that writes the spec"
+    )
+    spec_enqueue.add_argument(
+        "--approve-spec",
+        action="store_true",
+        help="Pause for a human decision on the generated spec before implementing",
+    )
     spec_enqueue.add_argument(
         "--allowed-paths", required=True, help="Comma-separated globs the run may change"
     )
     spec_enqueue.add_argument("--test-command", required=True, help="Gate run without a shell")
     spec_enqueue.add_argument("--approval-mode", choices=("human", "autonomous"), default="human")
+    spec_enqueue.add_argument(
+        "--plugin", type=Path, help="Installed plugin root (default: --harness-plugin-path)"
+    )
+    spec_enqueue.add_argument("--agent", default=DEFAULT_AGENT, help="Plugin agent that implements")
+    spec_enqueue.add_argument(
+        "--run-model", default="", help="Model for this run (default: --model)"
+    )
+    spec_enqueue.add_argument(
+        "--no-require-code",
+        dest="require_code",
+        action="store_false",
+        help="Allow a candidate that changes only spec files",
+    )
+    spec_enqueue.add_argument(
+        "--auto-review", action="store_true", help="Review the candidate with a read-only agent"
+    )
+    spec_enqueue.add_argument("--reviewer", default=DEFAULT_REVIEWER, help="Plugin review agent")
+    spec_enqueue.add_argument(
+        "--auto-merge",
+        action="store_true",
+        help="Squash-merge after a Complete review and passing checks (needs --auto-review)",
+    )
     spec_run = sub.add_parser("spec-run", help="Run, publish, or reconcile one spec run")
     spec_run.add_argument("run_id")
     spec_run.add_argument("--max-pull-requests", type=int, default=1)
@@ -68,8 +115,15 @@ def main(argv: list[str]) -> None:
     spec_decide.add_argument("run_id")
     spec_decide.add_argument("tree")
     spec_decide.add_argument("decision", choices=("approve", "deny"))
+    spec_decide.add_argument(
+        "--stage", choices=("candidate", "spec"), default="candidate", help="What to decide on"
+    )
     sub.add_parser("spec-enable", help="Allow spec runs to start and publish")
     sub.add_parser("spec-pause", help="Prevent new spec run steps")
+    sub.add_parser("spec-plugins", help="List installed plugins and their agents")
+    sub.add_parser("spec-models", help="List models the Copilot CLI offers this account")
+    spec_cancel = sub.add_parser("spec-cancel", help="Cancel an inactive, unpublished spec run")
+    spec_cancel.add_argument("run_id")
     dashboard = sub.add_parser("dashboard", help="Open a loopback-only browser dashboard")
     dashboard.add_argument("--port", type=int, default=8765)
     args = parser.parse_args(argv)
@@ -118,6 +172,27 @@ def main(argv: list[str]) -> None:
         if args.action == "spec-pause":
             backlog.set_enabled(False, repo=spec_switch)
             print("Spec runs paused.")
+            return
+        if args.action == "spec-plugins":
+            from .harness import discover_plugins
+
+            for plugin in discover_plugins([plugin_path] if plugin_path else []):
+                print(
+                    json.dumps(
+                        {
+                            "name": plugin.name,
+                            "root": str(plugin.root),
+                            "agents": plugin.agent_names,
+                        }
+                    )
+                )
+            return
+        if args.action == "spec-models":
+            print("\n".join(list_models()))
+            return
+        if args.action == "spec-cancel":
+            cancel_spec_run(backlog, config.repo, args.main_branch, args.run_id)
+            print(f"Spec run {args.run_id} cancelled. Saved evidence is still available.")
             return
         if args.action == "pause":
             backlog.set_enabled(False, repo=config.repo)
@@ -171,27 +246,61 @@ def main(argv: list[str]) -> None:
                     client.get_repo(config.repo),
                     args.main_branch,
                     config.budget,
-                    agent=CopilotAgent(plugin_path, model=args.model) if plugin_path else None,
+                    agent_factory=copilot_factory(plugin_path, args.model),
+                    plugin_path=plugin_path,
                 )
                 if args.action == "spec-enqueue":
-                    spec = args.spec if args.spec.is_absolute() else config.local_path / args.spec
+                    prompt = ""
+                    if args.prompt_file:
+                        spec: str | Path = args.slug
+                        with args.prompt_file.open("rb") as handle:
+                            data = handle.read(32 * 1024 + 1)
+                        try:
+                            prompt = data.decode("utf-8")
+                        except UnicodeDecodeError as error:
+                            raise PilotError("Prompt file must be UTF-8 text") from error
+                    elif args.spec.is_absolute():
+                        spec = args.spec
+                    else:
+                        spec = config.local_path / args.spec
                     item = runner.enqueue(
                         spec,
                         allowed_paths=args.allowed_paths,
                         test_command=args.test_command,
                         mode=args.approval_mode,
+                        plugin=args.plugin,
+                        agent=args.agent,
+                        model=args.run_model,
+                        require_code=args.require_code,
+                        auto_review=args.auto_review,
+                        reviewer=args.reviewer,
+                        auto_merge=args.auto_merge,
+                        prompt=prompt,
+                        spec_agent=args.spec_agent,
+                        approve_spec=args.approve_spec,
                     )
                     print(f"Queued spec {item.path}: {item.run_id}")
                 elif args.action == "spec-run":
                     number = runner.run(args.run_id)
                     if number is None:
                         pending = runner.ledger(backlog.get(args.run_id)).restore().checkpoints
-                        print(f"Review {runner.patch_path(args.run_id)}")
-                        print(f"Waiting for human decision on tree {pending['approval_pending']}")
+                        if "approval_pending" in pending:
+                            print(f"Review {runner.patch_path(args.run_id)}")
+                            print(
+                                f"Waiting for human decision on tree {pending['approval_pending']}"
+                            )
+                        elif "spec_approval_pending" in pending:
+                            tree = pending["spec_approval_pending"]
+                            print(f"Review {runner.generated_spec_path(args.run_id)}")
+                            print(
+                                f"Waiting for a spec decision: spec-decide {args.run_id} {tree}"
+                                " approve --stage spec"
+                            )
                     else:
-                        print(f"Draft evidence: https://github.com/{config.repo}/pull/{number}")
+                        print(f"Pull request: https://github.com/{config.repo}/pull/{number}")
                 elif args.action == "spec-decide":
-                    runner.approve(args.run_id, args.tree, approved=args.decision == "approve")
+                    decide = runner.approve_spec if args.stage == "spec" else runner.approve
+                    decide(args.run_id, args.tree, approved=args.decision == "approve")
                     print("Decision recorded.")
                 return
             pilot = DocsPilot(

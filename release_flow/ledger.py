@@ -32,7 +32,7 @@ _EVENT_TYPES = {
     "harness_load_failed",
     "spec_activity",
 }
-SPEC_ACTIVITY_KINDS = frozenset({"step", "requested_model", "model", "agent", "phase"})
+SPEC_ACTIVITY_KINDS = frozenset({"step", "requested_model", "model", "agent", "phase", "actor"})
 
 
 class LedgerCorruptionError(ValueError):

@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import json
+import logging
 import os
 import secrets
 import shlex
@@ -13,33 +14,44 @@ from contextlib import contextmanager
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Lock
+from threading import Lock, Thread
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 from github import Auth, Github, GithubException
 
-from .backlog import Backlog, WorkItem
+from .backlog import CANCELLED, Backlog, WorkItem
 from .budget import BudgetLimitError, unresolved_usage_error
 from .config import BudgetConfig
-from .harness import HarnessPluginError
+from .dashboard_api import MissionControl, UnknownRun, explain_failure, operator_excerpt
+from .harness import HarnessPlugin, HarnessPluginError, discover_plugins
 from .ledger import LedgerCorruptionError, LedgerSnapshot, RunLedger
 from .pilot import LANE, DocsPilot, PilotError
 from .pilot_metrics import collect_baseline
 from .spec_run import LANE as SPEC_LANE
 from .spec_run import (
     TRANSCRIPT_NAME,
-    CopilotAgent,
+    DEFAULT_AGENT,
+    DEFAULT_REVIEWER,
+    DEFAULT_SPEC_AGENT,
+    GENERATED_SPEC_NAME,
+    SPEC_APPROVAL,
     SpecRequest,
     SpecRun,
+    cancel_spec_run,
+    copilot_factory,
+    inspect_target,
+    list_models,
     list_specs,
     read_transcript,
     resolve_spec,
+    spec_cancellation_reason,
     spec_slug,
 )
 
+logger = logging.getLogger(__name__)
 _MAX_PATCH_VIEW = 256 * 1024
 _MAX_CONVERSATION = 300
-_ERRORS = (PilotError, BudgetLimitError, ValueError, OSError, sqlite3.Error)
+_ERRORS = (PilotError, BudgetLimitError, HarnessPluginError, ValueError, OSError, sqlite3.Error)
 _STATUS_SCRIPT = """
 function setStatus(id, value) {
     const element = document.getElementById(id);
@@ -70,10 +82,10 @@ async function updateStatus() {
             const blocker = document.getElementById(`spec-blocker-${status.spec_run_id}`);
             const start = document.getElementById(`spec-start-${status.spec_run_id}`);
             if (blocker) blocker.hidden = !blocked;
-            if (start) start.hidden = blocked;
+            if (start) start.hidden = blocked || Boolean(status.spec_running);
         }
         const labels = {done: "Done", current: "In progress", blocked: "Blocked",
-                        pending: "Not started"};
+                        cancelled: "Cancelled", pending: "Not started"};
         (status.spec_stages ?? []).forEach((state, index) => {
             const stage = document.getElementById(`spec-stage-${index}-${status.spec_run_id}`);
             if (!stage || stage.dataset.state === state) return;
@@ -145,21 +157,40 @@ textarea { min-height: 10rem } pre { white-space: pre-wrap; overflow-wrap: anywh
 """
 
 
-def _spec_resume_error(state: LedgerSnapshot) -> BudgetLimitError | None:
+def _spec_resume_error(
+    state: LedgerSnapshot, *, review_pending: bool = False
+) -> BudgetLimitError | None:
     if (
         state.pull_request_ids
         or state.pending_publications
-        or {"candidate", "pr_attempted"}.intersection(state.checkpoints)
+        or "pr_attempted" in state.checkpoints
+        or ("candidate" in state.checkpoints and not review_pending)
     ):
-        return None  # Review, publication and reconciliation don't start an agent call.
+        return None  # Publication and reconciliation don't start an agent call.
     return unresolved_usage_error(state)
 
 
-def _spec_details(state: LedgerSnapshot, *, failed: bool = False) -> dict[str, str]:
+def _execution_evidence(state: LedgerSnapshot) -> str:
+    if not state.first_event_timestamp:
+        return "No execution recorded."
+    return (
+        f"Iterations started: {state.iteration_count}. Agent calls recorded: {state.agent_calls}."
+    )
+
+
+def _spec_details(
+    state: LedgerSnapshot,
+    *,
+    failed: bool = False,
+    cancelled: bool = False,
+    running: bool = False,
+    generated: bool = False,
+) -> dict[str, str]:
     activity = state.spec_activity
     model = activity.get("model")
     requested = activity.get("requested_model")
-    blocker = _spec_resume_error(state)
+    # A running call holds its own reservation open; that is progress, not a blocker.
+    blocker = None if running else _spec_resume_error(state)
     if blocker and blocker.limit_name == "incomplete_call":
         explanation = (
             "Another attempt is blocked by an incomplete call reservation. "
@@ -169,57 +200,121 @@ def _spec_details(state: LedgerSnapshot, *, failed: bool = False) -> dict[str, s
         explanation = str(blocker) if blocker else ""
     if blocker and state.unknown_usage_reasons:
         explanation += " Recorded reason: " + "; ".join(state.unknown_usage_reasons.values())
+    if explanation:
+        explanation = (
+            f"Previous blocker: {explanation}"
+            if cancelled
+            else f"{explanation} Increasing the budget will not clear this block."
+        )
     return {
         "step": activity.get("step", "No step reported"),
         "model": model
         or (f"{requested} (requested; not yet reported)" if requested else "Not reported"),
         "agent": activity.get("agent", "No subagent event reported"),
         "recent": "\n".join(state.recent_spec_activity) or "No events recorded",
-        "blocker": (
-            f"{explanation} Increasing the budget will not clear this block." if explanation else ""
-        ),
-        "stage_note": _stage_view(state, failed=failed or bool(explanation))[1],
+        "evidence": _execution_evidence(state),
+        "blocker": explanation,
+        "stage_note": _stage_view(
+            state, failed=failed or bool(explanation), cancelled=cancelled, generated=generated
+        )[1],
     }
 
 
-STAGES = ("Research", "Plan", "Implement", "Test", "Approval", "Draft PR")
+SPEC_STAGE = "Spec"
+STAGES = ("Research", "Plan", "Implement", "Test", "Review", "Approval", "Draft PR", "Merge")
 _STAGE_LABELS = {
     "done": "Done",
     "current": "In progress",
     "blocked": "Blocked",
+    "cancelled": "Cancelled",
     "pending": "Not started",
 }
 _PHASE_STAGE = {"research": 0, "plan": 1, "implement": 2, "review": 2, "done": 2}
-_AGENT_STEPS = {"Starting Copilot session", "Running DAH RPI in Copilot"}
 _TEST_STEPS = {"Checking candidate paths", "Running validation command"}
+_MERGE_STEPS = ("Marking PR ready", "Waiting for GitHub checks", "Squash-merging", "Auto-merge")
 
 
-def _stage_view(state: LedgerSnapshot, *, failed: bool = False) -> tuple[list[str], str]:
+def stage_names(generated: bool) -> tuple[str, ...]:
+    return (SPEC_STAGE, *STAGES) if generated else STAGES
+
+
+def _stage_view(
+    state: LedgerSnapshot,
+    *,
+    failed: bool = False,
+    cancelled: bool = False,
+    generated: bool = False,
+) -> tuple[list[str], str]:
+    """Derive stage states; prompt runs gain a leading Spec stage."""
+    if not generated:
+        return _implementation_stages(state, failed=failed, cancelled=cancelled)
+    checkpoints = state.checkpoints
+    decisions = [a.approved for a in state.approvals if a.action == SPEC_APPROVAL]
+    waiting = "spec_approval_pending" in checkpoints and not decisions
+    if "generated_spec" in checkpoints and not waiting and all(decisions):
+        states, note = _implementation_stages(state, failed=failed, cancelled=cancelled)
+        return ["done", *states], note
+    later = ["pending"] * len(STAGES)
+    if cancelled:
+        return [CANCELLED, *later], (
+            "Cancelled. This run cannot be resumed. Saved evidence is still available."
+        )
+    if decisions:
+        return ["blocked", *later], "The generated spec was denied. Queue a refined prompt."
+    if waiting:
+        return ["current", *later], "Spec written. Waiting for spec approval before implementing."
+    step = state.spec_activity.get("step", "")
+    if not step:
+        return ["pending", *later], "Not started."
+    note = f"{step}."
+    if failed:
+        return ["blocked", *later], note + " The run stopped here; see the blocker or lane status."
+    return ["current", *later], note
+
+
+def _implementation_stages(
+    state: LedgerSnapshot, *, failed: bool = False, cancelled: bool = False
+) -> tuple[list[str], str]:
     """Derive stage states from saved controller steps, checkpoints and the reported DAH phase."""
-    if state.pull_request_ids:
-        return ["done"] * len(STAGES), f"Draft PR #{state.pull_request_ids[0]} created."
     checkpoints = state.checkpoints
     step = state.spec_activity.get("step", "")
     phase = state.spec_activity.get("phase", "")
-    denied = bool(state.approvals) and not state.approvals[-1].approved
+    approvals = [a for a in state.approvals if a.action != SPEC_APPROVAL]
+    denied = bool(approvals) and not approvals[-1].approved
     current: int | None
-    if "pr_attempted" in checkpoints or step == "Preparing draft publication":
-        current, note = 5, "Publishing the approved candidate as a draft PR."
-    elif denied:
-        current, note, failed = 4, "Publication was denied.", True
-    elif "candidate" in checkpoints:
-        if state.approvals:
-            current, note = 5, "Candidate approved. Resume the run to publish the draft."
+    if "merged" in checkpoints:
+        number = state.pull_request_ids[0] if state.pull_request_ids else "?"
+        return ["done"] * len(STAGES), f"PR #{number} merged."
+    if state.pull_request_ids:
+        number = state.pull_request_ids[0]
+        if step.startswith(_MERGE_STEPS) or failed:
+            current, note = 7, f"Draft PR #{number} created. {step}."
         else:
-            current, note = 4, "Candidate tested. Waiting for a publication decision."
+            states = ["done"] * (len(STAGES) - 1) + ["pending"]
+            return states, f"Draft PR #{number} created. Merge is human-owned for this run."
+    elif "pr_attempted" in checkpoints or step == "Preparing draft publication":
+        current, note = 6, "Publishing the approved candidate as a draft PR."
+    elif denied:
+        current, note, failed = 5, "Publication was denied.", True
+    elif "candidate" in checkpoints:
+        if step.startswith("Reviewing with") or (
+            step == "Starting Copilot session" and "review" not in checkpoints
+        ):
+            current, note = 4, f"{step}."
+        elif approvals:
+            current, note = 6, "Candidate approved. Resume the run to publish the draft."
+        else:
+            current, note = 5, "Candidate tested. Waiting for a publication decision."
+            if step.startswith("Review verdict"):
+                note = f"{step}. " + note
     elif step in _TEST_STEPS:
         current, note = 3, f"{step}."
-    elif step in _AGENT_STEPS or phase:
+    elif step == "Starting Copilot session" or step.startswith("Running ") or phase:
         current = _PHASE_STAGE.get(phase, 0)
         note = (
-            f"DAH reports phase: {phase}."
+            f"Agent reports phase: {phase}."
             if phase
-            else "DAH RPI is running; the phase is not reported yet."
+            else f"{step or 'The agent is running'}; the phase is not reported yet."
         )
     elif step:
         current, note = 0, f"{step}."
@@ -228,11 +323,41 @@ def _stage_view(state: LedgerSnapshot, *, failed: bool = False) -> tuple[list[st
     states = [
         "pending" if current is None or index > current else "done" for index in range(len(STAGES))
     ]
-    if current is not None:
+    if cancelled:
+        if current is not None:
+            states[current] = CANCELLED
+        note = "Cancelled. This run cannot be resumed. Saved evidence is still available."
+    elif current is not None:
         states[current] = "blocked" if failed else "current"
         if failed:
             note += " The run stopped here; see the blocker or lane status."
     return states, note
+
+
+def _generated(item: WorkItem) -> bool:
+    """Report whether a spec run writes its spec from a prompt; unreadable items do not."""
+    try:
+        return bool(SpecRequest.load(item.text).prompt)
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+# The largest form (prompt → spec → implement with start) posts 18 fields.
+_MAX_FORM_FIELDS = 32
+_MISSION_ASSETS = {
+    "/": ("index.html", "text/html"),
+    "/assets/mission-control.css": ("mission-control.css", "text/css"),
+    "/assets/mission-control.js": ("mission-control.js", "text/javascript"),
+}
+_MISSION_ACTIONS = {
+    "/spec/enable",
+    "/spec/pause",
+    "/spec/run",
+    "/spec/decide",
+    "/spec/verify-usage",
+    "/spec/resubmit",
+    "/spec/cancel",
+}
 
 
 class Dashboard:
@@ -251,6 +376,7 @@ class Dashboard:
         self.source = source
         self.plugin_path = plugin_path
         self.model = model
+        self.models: list[str] = []
         self.spec_switch = f"{repo}#{SPEC_LANE}"
         self.backlog = backlog
         self.repo = repo
@@ -285,7 +411,6 @@ class Dashboard:
 
     @contextmanager
     def spec_runner(self, budget: BudgetConfig | None = None) -> Iterator[SpecRun]:
-        agent = CopilotAgent(self.plugin_path, model=self.model) if self.plugin_path else None
         with self.github() as client:
             yield SpecRun(
                 self.source,
@@ -293,8 +418,19 @@ class Dashboard:
                 client.get_repo(self.repo),
                 self.base,
                 budget or BudgetConfig(max_issues=0, max_pull_requests=1),
-                agent=agent,
+                agent_factory=copilot_factory(self.plugin_path, self.model),
+                plugin_path=self.plugin_path,
             )
+
+    def load_models(self) -> None:
+        """Fill the model suggestions; a failure leaves the free-text field usable."""
+        try:
+            self.models = list_models()
+        except Exception as error:  # noqa: BLE001 - suggestions are optional
+            logger.info("Could not list Copilot models: %s", error)
+
+    def plugins(self) -> list[HarnessPlugin]:
+        return discover_plugins([self.plugin_path] if self.plugin_path else [])
 
     def run(self, run_id: str, budget: BudgetConfig) -> str:
         with self.pilot(budget) as pilot:
@@ -308,20 +444,32 @@ class Dashboard:
     def run_spec(self, run_id: str, budget: BudgetConfig) -> str:
         with self.spec_runner(budget) as runner:
             number = runner.run(run_id)
-        return (
-            f"Spec run {run_id}: draft #{number} recorded."
-            if number
-            else f"Spec run {run_id}: candidate prepared for human review."
-        )
+        state = RunLedger(run_id, directory=self.backlog.directory).restore()
+        if "merged" in state.checkpoints:
+            return f"Spec run {run_id}: PR #{number} merged."
+        if number:
+            return f"Spec run {run_id}: draft #{number} recorded."
+        if "spec_approval_pending" in state.checkpoints and not any(
+            approval.action == SPEC_APPROVAL for approval in state.approvals
+        ):
+            return f"Spec run {run_id}: waiting for generated spec approval."
+        return f"Spec run {run_id}: candidate prepared for human review."
 
-    def schedule(self, run_id: str, lane: str, fields: dict[str, str]) -> None:
-        item = self.backlog.get(run_id)
-        if (item.repo, item.lane, item.base) != (self.repo.casefold(), lane, self.base):
-            raise PilotError("Run does not belong to this dashboard.")
-        if lane == SPEC_LANE and self.backlog.replacement(run_id):
-            raise PilotError("This run has been superseded; use its replacement.")
-        if item.retry_of and not fields.get("premium", "").strip():
-            raise PilotError("Enter a new premium request budget for the replacement run.")
+    def run_attempt(self, run_id: str, lane: str, budget: BudgetConfig, attempt_id: str) -> str:
+        """Persist the result of a scheduled attempt before the worker becomes idle."""
+        try:
+            message = (self.run if lane == LANE else self.run_spec)(run_id, budget)
+        except Exception as error:
+            code, reason = explain_failure(error)
+            self.backlog.finish_dashboard_attempt(run_id, attempt_id, code=code, message=reason)
+            if code == "unexpected":
+                logger.error("Run %s failed unexpectedly (%s)", run_id, type(error).__name__)
+            raise
+        self.backlog.finish_dashboard_attempt(run_id, attempt_id, code="", message=message or "")
+        return message
+
+    @staticmethod
+    def run_budget(fields: dict[str, str]) -> BudgetConfig:
         budget = BudgetConfig(
             max_issues=0,
             max_pull_requests=int(fields["quota"]),
@@ -330,10 +478,33 @@ class Dashboard:
         )
         if budget.max_pull_requests > 1:
             raise PilotError("Each run publishes at most one draft.")
+        return budget
+
+    def busy(self) -> bool:
+        with self.lock:
+            return any(not future.done() for _, future in self.jobs.values())
+
+    def spec_job_state(self, run_id: str) -> str:
+        with self.lock:
+            job = self.jobs.get(SPEC_LANE)
+        if job is not None and job[0] == run_id and not job[1].done():
+            return "running" if job[1].running() else "scheduled"
+        return ""
+
+    def schedule(self, run_id: str, lane: str, fields: dict[str, str]) -> None:
         is_docs = lane == LANE
-        task = self.run if is_docs else self.run_spec
         switch = self.repo if is_docs else self.spec_switch
         with self.lock:
+            item = self.backlog.get(run_id)
+            if (item.repo, item.lane, item.base) != (self.repo.casefold(), lane, self.base):
+                raise PilotError("Run does not belong to this dashboard.")
+            if item.state == CANCELLED:
+                raise PilotError("This spec run was cancelled. Queue the spec again for a new run.")
+            if lane == SPEC_LANE and self.backlog.replacement(run_id):
+                raise PilotError("This run has been superseded; use its replacement.")
+            if item.retry_of and not fields.get("premium", "").strip():
+                raise PilotError("Enter a new premium request budget for the replacement run.")
+            budget = self.run_budget(fields)
             if any(not future.done() for _, future in self.jobs.values()):
                 raise PilotError("A run is already active. Pause or wait for it to finish.")
             enabled = self.backlog.is_enabled(switch)
@@ -347,9 +518,70 @@ class Dashboard:
                     if is_docs:
                         raise PilotError("Docs pilot is paused. Verify rules and enable it first.")
                     raise PilotError("Spec runs are paused. Choose Allow spec runs first.")
-                if not is_docs and (error := _spec_resume_error(snapshot)):
-                    raise error
-            self.jobs[lane] = (run_id, self.worker.submit(task, run_id, budget))
+                if not is_docs:
+                    error = (
+                        self.spec_usage_block(snapshot, SpecRequest.load(item.text))
+                        if "candidate" in snapshot.checkpoints
+                        else _spec_resume_error(snapshot)
+                    )
+                    if error:
+                        raise error
+            attempt_id = self.backlog.start_dashboard_attempt(
+                run_id,
+                quota=budget.max_pull_requests,
+                minutes=budget.max_runtime_minutes,
+                premium=budget.max_premium_requests,
+            )
+            self.jobs[lane] = (
+                run_id,
+                self.worker.submit(self.run_attempt, run_id, lane, budget, attempt_id),
+            )
+
+    def enqueue_spec(self, fields: dict[str, str]) -> tuple[WorkItem, str | None]:
+        """Queue a spec using the shared CLI/controller validation, optionally starting it."""
+        prompt = fields.get("prompt", "").strip()
+        spec = Path(fields.get("spec", "").strip())
+        if prompt:
+            target: str | Path = fields.get("slug", "").strip()
+        elif str(spec) == ".":
+            raise PilotError("Choose a spec document or enter a prompt.")
+        else:
+            target = spec if spec.is_absolute() else self.source / spec
+        start = fields.get("start") == "1"
+        if start and not self.backlog.is_enabled(self.spec_switch):
+            raise PilotError(
+                "Spec runs are paused. Choose Allow spec runs, or queue without starting."
+            )
+        plugin, _, agent = fields.get("agent", f"::{DEFAULT_AGENT}").rpartition("::")
+        with self.spec_runner() as runner:
+            item = runner.enqueue(
+                target,
+                allowed_paths=fields["allowed"],
+                test_command=fields["command"],
+                mode=fields["mode"],
+                plugin=plugin or None,
+                agent=agent,
+                model=fields.get("model", ""),
+                require_code=fields.get("require_code") == "1",
+                auto_review=fields.get("auto_review") == "1",
+                reviewer=fields.get("reviewer") or DEFAULT_REVIEWER,
+                auto_merge=fields.get("auto_merge") == "1",
+                prompt=prompt,
+                spec_agent=fields.get("spec_agent") or DEFAULT_SPEC_AGENT,
+                approve_spec=fields.get("approve_spec") == "1",
+            )
+        if start:
+            budget = {
+                "quota": fields.get("quota", "1"),
+                "minutes": fields["minutes"],
+                "premium": fields["premium"],
+            }
+            try:
+                self.schedule(item.run_id, SPEC_LANE, budget)
+            except _ERRORS as error:
+                return item, f"Queued spec {item.path} but did not start it: {error}"
+            return item, None
+        return item, f"Queued spec {item.path}: {item.run_id}"
 
     def perform_spec(self, action: str, fields: dict[str, str]) -> str | None:
         if action == "/spec/pause":
@@ -361,33 +593,21 @@ class Dashboard:
                 self.backlog.set_enabled(True, repo=self.spec_switch)
             return "Spec runs enabled. Autonomous runs still require a review rule to publish."
         if action == "/spec/enqueue":
-            spec = Path(fields["spec"].strip())
-            start = fields.get("start") == "1"
-            if start and not self.backlog.is_enabled(self.spec_switch):
-                raise PilotError(
-                    "Spec runs are paused. Choose Allow spec runs, or queue without starting."
-                )
-            with self.spec_runner() as runner:
-                item = runner.enqueue(
-                    spec if spec.is_absolute() else self.source / spec,
-                    allowed_paths=fields["allowed"],
-                    test_command=fields["command"],
-                    mode=fields["mode"],
-                )
-            if start:
-                budget = {"quota": "1", "minutes": fields["minutes"], "premium": fields["premium"]}
-                try:
-                    self.schedule(item.run_id, SPEC_LANE, budget)
-                except _ERRORS as error:
-                    return f"Queued spec {item.path} ({item.run_id}) but did not start it: {error}"
-                return None
-            return f"Queued spec {item.path}: {item.run_id}"
+            return self.enqueue_spec(fields)[1]
         if action == "/spec/decide":
             decision = fields["decision"]
             if decision not in {"approve", "deny"}:
                 raise PilotError("Choose approve or deny.")
+            approved = decision == "approve"
             with self.spec_runner() as runner:
-                runner.approve(fields["run_id"], fields["tree"], approved=decision == "approve")
+                if fields.get("stage") == "spec":
+                    runner.approve_spec(fields["run_id"], fields["tree"], approved=approved)
+                    return (
+                        "Spec approved. Start the run again to implement it."
+                        if approved
+                        else "Spec denied. Queue a refined prompt for a new run."
+                    )
+                runner.approve(fields["run_id"], fields["tree"], approved=approved)
             return "Decision recorded. Resume the run to publish the approved candidate."
         if action == "/spec/verify-usage":
             evidence = fields["evidence"].strip()
@@ -399,11 +619,19 @@ class Dashboard:
                 runner.verify_usage(
                     fields["run_id"], fields["reservation"], float(fields["usage"]), evidence
                 )
-            return "Verified usage recorded. Check the run card before starting again."
+            return "Verified usage recorded. Review the run status before starting again."
         if action == "/spec/resubmit":
             with self.spec_runner() as runner:
                 item = runner.resubmit(fields["run_id"])
             return f"Queued replacement {item.run_id}. Enter a new budget to start it."
+        if action == "/spec/cancel":
+            run_id = fields["run_id"]
+            with self.lock:
+                job = self.jobs.get(SPEC_LANE)
+                if job is not None and not job[1].done():
+                    raise PilotError("Wait for the active spec run to stop before cancelling.")
+                cancel_spec_run(self.backlog, self.repo, self.base, run_id)
+            return f"Spec run {run_id} cancelled. Saved evidence is still available."
         if action == "/spec/run":
             self.schedule(fields["run_id"], SPEC_LANE, fields)
             return None
@@ -463,14 +691,15 @@ class Dashboard:
                 if future.running()
                 else f"Run {run_id} is waiting for the worker."
             )
+        if lane == SPEC_LANE and self.backlog.get(run_id).state == CANCELLED:
+            return f"Spec run {run_id} cancelled."
         error = future.exception()
         if error is None:
             return future.result()
-        if isinstance(error, GithubException):
-            return f"Run {run_id} stopped: GitHub returned HTTP {error.status}."
-        if isinstance(error, (*_ERRORS, HarnessPluginError)):
-            return f"Run {run_id} stopped: {error}"
-        return f"Run {run_id} stopped unexpectedly ({type(error).__name__})."
+        code, reason = explain_failure(error)
+        if code == "unexpected":
+            return f"Run {run_id} stopped unexpectedly ({type(error).__name__})."
+        return f"Run {run_id} stopped: {reason}"
 
     def activities(self) -> dict[str, str]:
         """Return live worker status without contacting the target or GitHub."""
@@ -490,11 +719,34 @@ class Dashboard:
         if job is not None:
             run_id, _ = job
             state = RunLedger(run_id, directory=self.backlog.directory).restore()
-            details = _spec_details(state, failed=self.failed(run_id))
+            item = self.backlog.get(run_id)
+            cancelled = item.state == CANCELLED
+            generated = _generated(item)
+            failed = self.failed(run_id)
+            running = self.running(run_id)
+            details = _spec_details(
+                state, failed=failed, cancelled=cancelled, running=running, generated=generated
+            )
             details["events"] = self.event_summary(run_id)
-            stages, _ = _stage_view(state, failed=self.failed(run_id) or bool(details["blocker"]))
-            status.update(spec_run_id=run_id, spec_details=details, spec_stages=stages)
+            stages, _ = _stage_view(
+                state,
+                failed=failed or bool(details["blocker"]),
+                cancelled=cancelled,
+                generated=generated,
+            )
+            status.update(
+                spec_run_id=run_id,
+                spec_details=details,
+                spec_stages=stages,
+                spec_running=running,
+            )
         return status
+
+    def running(self, run_id: str) -> bool:
+        """Report whether this session's worker is still executing the run."""
+        with self.lock:
+            job = self.jobs.get(SPEC_LANE)
+        return job is not None and job[0] == run_id and not job[1].done()
 
     def failed(self, run_id: str) -> bool:
         """Report whether this session's worker stopped the run with an error."""
@@ -503,6 +755,22 @@ class Dashboard:
         if job is None or job[0] != run_id or not job[1].done():
             return False
         return job[1].exception() is not None
+
+    def spec_stages(
+        self, state: LedgerSnapshot, *, generated: bool, failed: bool, cancelled: bool
+    ) -> tuple[list[dict[str, str]], str]:
+        states, note = _stage_view(state, generated=generated, failed=failed, cancelled=cancelled)
+        return [
+            {"name": name, "state": status, "label": _STAGE_LABELS[status]}
+            for name, status in zip(stage_names(generated), states, strict=True)
+        ], note
+
+    def spec_usage_block(
+        self, state: LedgerSnapshot, request: SpecRequest
+    ) -> BudgetLimitError | None:
+        return _spec_resume_error(
+            state, review_pending=request.auto_review and "review" not in state.checkpoints
+        )
 
     def transcript(self, run_id: str) -> Path:
         return self.backlog.directory / "spec-runs" / run_id / TRANSCRIPT_NAME
@@ -550,14 +818,22 @@ class Dashboard:
             f"{escape(self.event_summary(run_id))}</span></summary>{note}{body}</details>"
         )
 
-    def stage_graph(self, run_id: str, state: LedgerSnapshot, *, blocked: bool) -> str:
-        states, note = _stage_view(state, failed=blocked)
+    def stage_graph(
+        self,
+        run_id: str,
+        state: LedgerSnapshot,
+        *,
+        blocked: bool,
+        cancelled: bool = False,
+        generated: bool = False,
+    ) -> str:
+        states, note = _stage_view(state, failed=blocked, cancelled=cancelled, generated=generated)
         key = escape(run_id)
         items = "".join(
             f'<li id="spec-stage-{index}-{key}" data-state="{status}"'
             + (' aria-current="step"' if status in {"current", "blocked"} else "")
             + f'>{escape(name)} <span class="stage-state">{_STAGE_LABELS[status]}</span></li>'
-            for index, (name, status) in enumerate(zip(STAGES, states, strict=True))
+            for index, (name, status) in enumerate(zip(stage_names(generated), states, strict=True))
         )
         return (
             f'<ol class="stages" aria-label="Run stages">{items}</ol>'
@@ -594,9 +870,35 @@ class Dashboard:
                 f'<p class="notice">Cannot read run {escape(item.run_id)}: {escape(str(error))}</p>'
             )
         identity = {"run_id": item.run_id}
+        cancelled = item.state == CANCELLED
         tree = state.checkpoints.get("approval_pending")
+        spec_tree = state.checkpoints.get("spec_approval_pending")
+        spec_decisions = [a for a in state.approvals if a.action == SPEC_APPROVAL]
+        approvals = [a for a in state.approvals if a.action != SPEC_APPROVAL]
         review = ""
-        if tree and not state.approvals:
+        if spec_tree and not spec_decisions and not cancelled:
+            review = (
+                "<p>The generated spec is waiting for your decision. Read it below; approving"
+                " lets the next start implement it.</p>"
+                '<div class="actions">'
+                + self.form(
+                    f"{prefix}/decide",
+                    "",
+                    "Approve spec",
+                    hidden={**identity, "tree": spec_tree, "decision": "approve", "stage": "spec"},
+                )
+                + self.form(
+                    f"{prefix}/decide",
+                    "",
+                    "Deny spec",
+                    hidden={**identity, "tree": spec_tree, "decision": "deny", "stage": "spec"},
+                    style="stop",
+                )
+                + "</div>"
+            )
+        elif spec_decisions and not spec_decisions[-1].approved:
+            review = "<p>Generated spec denied.</p>"
+        elif tree and not approvals and not cancelled:
             review = (
                 f"<p>Pending decision for candidate tree <code>{escape(tree)}</code>.</p>"
                 '<div class="actions">'
@@ -615,10 +917,10 @@ class Dashboard:
                 )
                 + "</div>"
             )
-        elif state.approvals:
+        elif approvals:
             review = (
                 "<p>Publication approved.</p>"
-                if state.approvals[-1].approved
+                if approvals[-1].approved
                 else "<p>Publication denied.</p>"
             )
         prs = "".join(
@@ -630,6 +932,12 @@ class Dashboard:
         attempted = "pr_attempted" in state.checkpoints
         if attempted and not prs:
             review += "<p>Publication outcome uncertain. Resume to reconcile, not recreate.</p>"
+        spec_summary = state.checkpoints.get("spec_summary")
+        if spec_summary:
+            details += (
+                "<details><summary>Spec agent summary</summary>"
+                f"<pre>{escape(spec_summary)}</pre></details>"
+            )
         summary = state.checkpoints.get("agent_summary")
         if summary:
             details += f"<details><summary>RPI agent summary</summary><pre>{escape(summary)}</pre></details>"
@@ -638,12 +946,22 @@ class Dashboard:
         hidden_start = ""
         if spec_card:
             failed = self.failed(item.run_id)
-            metadata = _spec_details(state, failed=failed)
+            running = self.running(item.run_id)
+            generated = _generated(item)
+            metadata = _spec_details(
+                state, failed=failed, cancelled=cancelled, running=running, generated=generated
+            )
             run_key = escape(item.run_id)
-            hidden_start = " hidden" if metadata["blocker"] else ""
+            hidden_start = " hidden" if metadata["blocker"] or running else ""
             hidden_blocker = "" if metadata["blocker"] else " hidden"
             details = (
-                self.stage_graph(item.run_id, state, blocked=failed or bool(metadata["blocker"]))
+                self.stage_graph(
+                    item.run_id,
+                    state,
+                    blocked=failed or bool(metadata["blocker"]),
+                    cancelled=cancelled,
+                    generated=generated,
+                )
                 + details
             )
             details += f"""<div class="run-meta"><dl>
@@ -658,15 +976,17 @@ class Dashboard:
                 details += f'<p>Replacement for <a href="#run-{escape(item.retry_of)}">{escape(item.retry_of)}</a>.</p>'
             if replacement:
                 details += f'<p>Superseded by <a href="#run-{escape(replacement.run_id)}">{escape(replacement.run_id)}</a>.</p>'
-            elif metadata["blocker"]:
+            elif (cancelled and spec_cancellation_reason(state) is None) or (
+                metadata["blocker"] and not cancelled
+            ):
                 details += self.form(
                     "/spec/resubmit",
-                    "<p>Queue a linked replacement from the saved spec and current base. "
+                    "<p>Queue a linked replacement from the saved request and current base. "
                     "The original run and its workspace are kept. Enter a new budget on the replacement.</p>",
-                    "Re-submit blocked run",
+                    "Requeue saved request" if cancelled else "Re-submit blocked run",
                     hidden=identity,
                 )
-                for reservation in state.unknown_usage_reasons:
+                for reservation in () if cancelled else state.unknown_usage_reasons:
                     details += self.form(
                         "/spec/verify-usage",
                         '<label>Verified premium requests <input name="usage" type="number"'
@@ -678,14 +998,13 @@ class Dashboard:
                         "Record verified usage",
                         hidden={**identity, "reservation": reservation},
                     )
-        evidence = (
-            f"Iterations started: {state.iteration_count}. Agent calls recorded: {state.agent_calls}."
-            if state.first_event_timestamp
-            else "No execution recorded."
-        )
+        evidence = _execution_evidence(state)
+        if spec_card:
+            evidence = f'<span id="spec-evidence-{escape(item.run_id)}">{evidence}</span>'
         run = ""
         if (
             (enabled or attempted)
+            and not cancelled
             and not prs
             and replacement is None
             and (not state.approvals or state.approvals[-1].approved)
@@ -708,11 +1027,28 @@ class Dashboard:
             )
             if spec_card:
                 run = f'<div id="spec-start-{escape(item.run_id)}"{hidden_start}>{run}</div>'
+        cancel = ""
+        if spec_card and not cancelled and spec_cancellation_reason(state) is None:
+            with self.lock:
+                job = self.jobs.get(SPEC_LANE)
+            if job is None or job[1].done():
+                cancel = (
+                    "<details><summary>Cancel run</summary>"
+                    + self.form(
+                        "/spec/cancel",
+                        "<p>This run cannot be resumed after cancellation. Its logs and any "
+                        "remaining workspace are kept.</p>",
+                        "Cancel this run",
+                        hidden=identity,
+                        style="stop",
+                    )
+                    + "</details>"
+                )
         return (
             f'<article id="run-{escape(item.run_id)}"><h3>{heading}</h3>'
             f"<p><code>{escape(item.path)}</code><br><small>Run {escape(item.run_id)}"
             f"<br>Base {escape(item.base_sha)}</small></p>"
-            f"<p>{evidence}</p>{details}{review}{prs}{run}</article>"
+            f"<p>{evidence}</p>{details}{review}{prs}{run}{cancel}</article>"
         )
 
     def rows(self, *, enabled: bool) -> str:
@@ -724,14 +1060,65 @@ class Dashboard:
                 "</pre></details>",
                 enabled=enabled,
             )
-            for item in self.backlog.list(self.repo, LANE)
+            for item in reversed(self.backlog.list(self.repo, LANE))
             if item.base == self.base
         ]
         return "".join(rows) or "<p>No proposals queued for this branch.</p>"
 
+    def flow_fields(self, plugins: list[HarnessPlugin]) -> str:
+        """Render agent, reviewer, model and flow controls for a new spec run."""
+        groups = []
+        reviewers: set[str] = set()
+        names = [plugin.name for plugin in plugins]
+        for plugin in plugins:
+            label = plugin.name
+            if names.count(plugin.name) > 1:
+                label += f" ({plugin.root.name})"
+            options = "".join(
+                f'<option value="{escape(str(plugin.root))}::{escape(name)}"'
+                f'{" selected" if name == DEFAULT_AGENT else ""}>{escape(name)}</option>'
+                for name in plugin.agent_names
+            )
+            groups.append(f'<optgroup label="{escape(label)}">{options}</optgroup>')
+            reviewers.update(plugin.agent_names)
+        if not groups:
+            groups.append(f'<option value="::{DEFAULT_AGENT}">{DEFAULT_AGENT}</option>')
+        reviewer_options = "".join(
+            f'<option{" selected" if name == DEFAULT_REVIEWER else ""}>{escape(name)}</option>'
+            for name in sorted(reviewers or {DEFAULT_REVIEWER})
+        )
+        default_model = escape(self.model or "the SDK default")
+        check = (
+            '<label><input type="checkbox" name="{0}" value="1" style="width:auto"{1}> {2}</label>'
+        )
+        return (
+            "<fieldset><legend>Flow</legend>"
+            '<label>Implementing agent <select name="agent">'
+            + "".join(groups)
+            + "</select></label>"
+            f'<label>Model (blank uses {default_model}) <input name="model" list="spec-models"'
+            ' placeholder="e.g. claude-sonnet-4.5" autocomplete="off"></label>'
+            + check.format(
+                "require_code",
+                " checked",
+                "Require code changes (reject a candidate that only edits the spec)",
+            )
+            + check.format(
+                "auto_review", "", "Auto-review the candidate with a read-only reviewer agent"
+            )
+            + f'<label>Reviewer agent <select name="reviewer">{reviewer_options}</select></label>'
+            + check.format(
+                "auto_merge",
+                "",
+                "Auto-merge: squash-merge after a Complete review and passing checks"
+                " (needs auto-review and no required approval the token cannot bypass)",
+            )
+            + "</fieldset>"
+        )
+
     def spec_rows(self, *, enabled: bool) -> str:
         rows = []
-        for item in self.backlog.list(self.repo, SPEC_LANE):
+        for item in reversed(self.backlog.list(self.repo, SPEC_LANE)):  # newest first
             if item.base != self.base:
                 continue
             try:
@@ -742,11 +1129,28 @@ class Dashboard:
                 )
                 continue
             details = (
-                f"<p>Allowed paths: <code>{escape(', '.join(request.allowed_paths))}</code><br>"
+                f"<p>Flow: <code>{escape(request.flow)}</code><br>Allowed paths: <code>{escape(', '.join(request.allowed_paths))}</code><br>"
                 f"Test command: <code>{escape(shlex.join(request.test_command))}</code></p>"
-                f"<details><summary>Inspect queued spec</summary><pre>{escape(request.spec)}"
-                "</pre></details>"
             )
+            if request.prompt:
+                details += (
+                    f"<details><summary>Operator prompt</summary><pre>{escape(request.prompt)}"
+                    "</pre></details>"
+                )
+                written = self.backlog.directory / "spec-runs" / item.run_id / GENERATED_SPEC_NAME
+                if written.is_file():
+                    text = written.read_text(encoding="utf-8", errors="replace")
+                    details += (
+                        f"<details open><summary>Generated spec · <code>{escape(item.path)}"
+                        f"</code></summary><pre>{escape(text)}</pre></details>"
+                    )
+                else:
+                    details += f"<p>Spec <code>{escape(item.path)}</code> not written yet.</p>"
+            else:
+                details += (
+                    f"<details><summary>Inspect queued spec</summary><pre>{escape(request.spec)}"
+                    "</pre></details>"
+                )
             patch = self.backlog.directory / "spec-runs" / item.run_id / "candidate.patch"
             if patch.is_file():
                 with patch.open("rb") as handle:
@@ -794,39 +1198,90 @@ class Dashboard:
             spec_files, files_error = list_specs(self.source), ""
         except PilotError as error:
             spec_files, files_error = [], str(error)
+        try:
+            profile = inspect_target(self.source)
+            detected = "".join(
+                f"<li><small>{escape(line)}</small></li>" for line in profile.evidence
+            )
+            detected = (
+                f"<p><small>Detected from <code>{escape(str(self.source))}</code>; edit if"
+                f" needed:</small></p><ul>{detected}</ul>"
+            )
+            allowed_value, command_value = "\n".join(profile.allowed_paths), profile.test_command
+        except PilotError as error:
+            detected, allowed_value, command_value = (
+                f'<p class="notice">{escape(str(error))}</p>',
+                "",
+                "",
+            )
         preview_path = preview_text = preview_error = ""
         if preview.strip():
             try:
                 preview_path, preview_text = resolve_spec(self.source, preview.strip())
             except (PilotError, OSError, UnicodeDecodeError, ValueError) as error:
                 preview_path, preview_error = "", f"Cannot preview {preview.strip()}: {error}"
+        plugins = self.plugins()
         agent = (
-            f"DAH plugin: <code>{escape(str(self.plugin_path))}</code>"
-            if self.plugin_path
-            else "<strong>No DAH plugin configured.</strong> Set DAH_PLUGIN_PATH or pass"
-            " --harness-plugin-path before starting spec runs."
+            "Installed plugins: "
+            + ", ".join(f"<code>{escape(plugin.name)}</code>" for plugin in plugins)
+            if plugins
+            else "<strong>No plugin found.</strong> Install one with <code>copilot plugin"
+            " install</code>, set DAH_PLUGIN_PATH, or pass --harness-plugin-path."
         )
+        flow = self.flow_fields(plugins)
+
+        def run_fields(*, start: bool) -> str:
+            return (
+                '<label>Approval mode <select name="mode"><option value="human">Human approval'
+                '</option><option value="autonomous">Autonomous draft (needs review rule)'
+                "</option></select></label>"
+                f"{flow}{detected}"
+                "<label>Allowed paths (one glob per line; the spec folder is always allowed)"
+                '<textarea name="allowed" rows="4" style="min-height:5rem" required'
+                f' placeholder="src/**&#10;tests/**">{escape(allowed_value)}</textarea></label>'
+                "<label>Test command (run in the isolated clone, no shell)"
+                f' <input name="command" value="{escape(command_value)}" placeholder="npm test"'
+                " required></label>"
+                '<label><input type="checkbox" name="start" value="1" style="width:auto"'
+                f'{" checked" if start else ""}> Start immediately'
+                " (needs spec runs allowed)</label>"
+                '<div class="actions"><label>Runtime limit (minutes) <input name="minutes"'
+                ' type="number" min="0" value="120" required></label>'
+                '<label>Premium request budget <input name="premium" type="number" min="0"'
+                ' value="100" required></label></div>'
+            )
+
         spec_form = self.form(
             "/spec/enqueue",
             '<label>Spec document (path in the target checkout) <input name="spec"'
             f' list="spec-files" value="{escape(preview_path)}"'
             ' placeholder="specs/my-feature/prd.md" required></label>'
-            '<label>Approval mode <select name="mode"><option value="human">Human approval'
-            '</option><option value="autonomous">Autonomous draft (needs review rule)</option>'
-            "</select></label>"
-            "<label>Allowed paths (one glob per line; the spec folder is always allowed)"
-            '<textarea name="allowed" rows="4" style="min-height:5rem" required'
-            ' placeholder="src/**&#10;tests/**"></textarea></label>'
-            "<label>Test command (run in the isolated clone, no shell)"
-            ' <input name="command" placeholder="pytest -q" required></label>'
-            '<label><input type="checkbox" name="start" value="1" style="width:auto"'
-            f'{" checked" if preview_path and spec_enabled else ""}> Start immediately'
-            " (needs spec runs allowed)</label>"
-            '<div class="actions"><label>Runtime limit (minutes) <input name="minutes"'
-            ' type="number" min="0" value="120" required></label>'
-            '<label>Premium request budget <input name="premium" type="number" min="0"'
-            ' value="100" required></label></div>',
+            + run_fields(start=bool(preview_path and spec_enabled)),
             "Queue and start" if preview_path else "Queue spec run",
+        )
+        authors = sorted({name for plugin in plugins for name in plugin.agent_names}) or [
+            DEFAULT_SPEC_AGENT
+        ]
+        author_options = "".join(
+            f'<option{" selected" if name == DEFAULT_SPEC_AGENT else ""}>{escape(name)}</option>'
+            for name in authors
+        )
+        prompt_form = self.form(
+            "/spec/enqueue",
+            "<label>What should be built? The spec agent turns this into"
+            " <code>specs/&lt;name&gt;/prd.md</code>, then the implementing agent builds it"
+            '<textarea name="prompt" rows="6" required maxlength="32768"'
+            ' placeholder="Add a dark mode toggle to the settings screen that remembers the'
+            ' choice between launches."></textarea></label>'
+            '<label>Spec name (blank derives one from the prompt) <input name="slug"'
+            ' pattern="[a-z0-9]+(-[a-z0-9]+)*" maxlength="60" placeholder="dark-mode-toggle"'
+            ' autocomplete="off"></label>'
+            f'<label>Spec-writing agent <select name="spec_agent">{author_options}</select>'
+            "</label>"
+            '<label><input type="checkbox" name="approve_spec" value="1" style="width:auto">'
+            " Pause for my approval of the generated spec before implementing</label>"
+            + run_fields(start=spec_enabled),
+            "Write spec and implement",
         )
         options = "".join(
             f'<option value="{escape(path)}"{" selected" if path == preview_path else ""}>'
@@ -834,13 +1289,17 @@ class Dashboard:
             for path in spec_files
         )
         picker = (
-            '<form method="get" action="/#spec-start"><label>Pick a Markdown spec in the target'
+            '<form method="get" action="/classic#spec-start"><label>Pick a Markdown spec in the target'
             f' checkout <select name="preview" required>{options}</select></label>'
             "<button>Preview spec</button></form>"
             if spec_files
             else f'<p class="notice">{escape(files_error or "No Markdown files found in the target checkout.")}</p>'
         )
-        datalist = f'<datalist id="spec-files">{options}</datalist>'
+        models = "".join(f'<option value="{escape(model)}">' for model in self.models)
+        datalist = (
+            f'<datalist id="spec-files">{options}</datalist>'
+            f'<datalist id="spec-models">{models}</datalist>'
+        )
         preview_panel = ""
         if preview_error:
             preview_panel = f'<p class="notice" role="alert">{escape(preview_error)}</p>'
@@ -868,10 +1327,19 @@ class Dashboard:
 <p>{switch_help}</p>
 <p>Point at a spec in the target checkout. The DAH RPI agent researches, plans, implements and
 reviews in an isolated clone; the controller runs your test command, checks paths, and opens one
-draft PR. Merge stays human-owned.</p><p>{agent}</p>
+draft PR. Choose the plugin agent and model per run. With auto-review, a read-only reviewer agent
+records a verdict; with auto-merge, the controller squash-merges only after a Complete verdict and
+passing checks, at most {SpecRun.DAILY_MERGE_CAP} times a day. A branch rule requiring an approving
+review blocks auto-merge, because a token cannot approve its own PR: the run stops before any agent
+call unless the token can bypass that rule. Otherwise merge stays human-owned.</p><p>{agent}</p>
 <div class="actions">{switch}
-<form method="get" action="/#spec-runs"><button>Refresh spec run status</button></form></div>
-<div class="grid"><div><h3 id="spec-start">Start from a spec</h3>{picker}{preview_panel}
+<form method="get" action="/classic#spec-runs"><button>Refresh spec run status</button></form></div>
+<div class="grid"><div><h3 id="spec-prompt">Start from a prompt</h3>
+<p>Describe the change. The selected spec agent writes a DAH PRD in the isolated clone, then the
+implementing agent researches, plans, implements and tests it, and the run continues through
+review, approval, draft PR and, if chosen, merge. The spec is committed with the code.</p>
+{prompt_form}
+<h3 id="spec-start">Start from a spec</h3>{picker}{preview_panel}
 {spec_form}{datalist}</div>
 <div><h3>Spec run queue and review</h3>{self.spec_rows(enabled=spec_enabled)}</div></div></section>"""
         metrics = ""
@@ -911,7 +1379,7 @@ draft PR. Merge stays human-owned.</p><p>{agent}</p>
 <p>Paused runs cannot start new preparation or publication. A request already in flight may finish.</p>
 <div class="actions">{self.form('/enable', '', 'Verify rules and enable')}
 {self.form('/pause', '', 'Stop / pause docs pilot', style='stop')}
-<form method="get" action="/#docs-pilot"><button>Refresh docs pilot status</button></form></div>
+<form method="get" action="/classic#docs-pilot"><button>Refresh docs pilot status</button></form></div>
 <p>Drafts only. Review and merge remain human-owned in GitHub.</p>
 <a href="/baseline">Load pilot metrics</a>
 {metrics}</section>
@@ -922,6 +1390,8 @@ draft PR. Merge stays human-owned.</p><p>{agent}</p>
 
 def create_server(dashboard: Dashboard, port: int) -> ThreadingHTTPServer:
     """Bind the owner UI exclusively to IPv4 loopback."""
+
+    mission = MissionControl(dashboard)
 
     class Handler(BaseHTTPRequestHandler):
         def setup(self) -> None:
@@ -951,7 +1421,7 @@ def create_server(dashboard: Dashboard, port: int) -> ThreadingHTTPServer:
         def send_json(self, data: dict[str, object], status: int = 200) -> None:
             self.send_body(json.dumps(data), "application/json; charset=utf-8", status)
 
-        def send_body(self, body: str, content_type: str, status: int) -> None:
+        def send_body(self, body: str, content_type: str, status: int = 200) -> None:
             payload = body.encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", content_type)
@@ -961,9 +1431,9 @@ def create_server(dashboard: Dashboard, port: int) -> ThreadingHTTPServer:
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header(
                 "Content-Security-Policy",
-                "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; "
+                "default-src 'none'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; "
                 "base-uri 'none'; form-action 'self'; connect-src 'self'; "
-                f"script-src 'sha256-{_STATUS_SCRIPT_HASH}'",
+                f"script-src 'self' 'sha256-{_STATUS_SCRIPT_HASH}'",
             )
             self.end_headers()
             self.wfile.write(payload)
@@ -976,7 +1446,13 @@ def create_server(dashboard: Dashboard, port: int) -> ThreadingHTTPServer:
                 return
             url = urlsplit(self.path)
             try:
-                if url.path == "/":
+                if url.path in _MISSION_ASSETS and not (
+                    url.path == "/" and "preview=" in url.query
+                ):
+                    name, mime = _MISSION_ASSETS[url.path]
+                    content = (Path(__file__).parent / "web" / name).read_text(encoding="utf-8")
+                    self.send_body(content, f"{mime}; charset=utf-8")
+                elif url.path in {"/classic", "/"}:
                     query = parse_qs(url.query)
                     self.send_page(
                         dashboard.page(
@@ -985,17 +1461,39 @@ def create_server(dashboard: Dashboard, port: int) -> ThreadingHTTPServer:
                     )
                 elif url.path == "/status":
                     self.send_json(dashboard.live_status())
+                elif url.path == "/api/overview":
+                    self.send_json(mission.overview())
+                elif url.path == "/api/setup":
+                    self.send_json(mission.setup())
+                elif url.path == "/api/spec-preview":
+                    path, text = resolve_spec(
+                        dashboard.source, parse_qs(url.query).get("path", [""])[0]
+                    )
+                    self.send_json({"path": path, "text": text})
+                elif url.path.startswith("/api/runs/"):
+                    parts = url.path.removeprefix("/api/runs/").split("/")
+                    if len(parts) == 1:
+                        self.send_json(mission.run(parts[0]))
+                    elif len(parts) == 3 and parts[1] == "artifacts":
+                        self.send_json(mission.artifact(parts[0], parts[2]))
+                    else:
+                        self.send_json({"error": "Not found."}, 404)
                 elif url.path == "/baseline":
                     with dashboard.pilot() as pilot:
                         baseline = collect_baseline(pilot)
                     self.send_page(dashboard.page(baseline=baseline))
                 else:
                     self.send_page("Not found.", 404)
+            except UnknownRun as error:
+                self.send_json({"error": str(error)}, 404)
             except GithubException as error:
-                self.send_page(f"GitHub request failed (HTTP {error.status}).", 502)
+                if url.path.startswith("/api/"):
+                    self.send_json({"error": explain_failure(error)[1]}, 502)
+                else:
+                    self.send_page(f"GitHub request failed (HTTP {error.status}).", 502)
             except _ERRORS as error:
-                if url.path == "/status":
-                    self.send_json({"error": str(error)}, 409)
+                if url.path == "/status" or url.path.startswith("/api/"):
+                    self.send_json({"error": operator_excerpt(str(error))}, 409)
                 else:
                     self.send_page(escape(str(error)), 409)
 
@@ -1009,6 +1507,7 @@ def create_server(dashboard: Dashboard, port: int) -> ThreadingHTTPServer:
                 return
             if not self.authenticate():
                 return
+            api = self.path.startswith("/api/")
             try:
                 length = int(self.headers.get("Content-Length", "0"))
                 if not 0 < length <= 1200 * 1024:
@@ -1017,7 +1516,7 @@ def create_server(dashboard: Dashboard, port: int) -> ThreadingHTTPServer:
                     raise ValueError("Unsupported form encoding.")
                 submitted = parse_qs(
                     self.rfile.read(length).decode("ascii"),
-                    max_num_fields=12,
+                    max_num_fields=_MAX_FORM_FIELDS,
                     keep_blank_values=True,
                     errors="strict",
                 )
@@ -1025,22 +1524,63 @@ def create_server(dashboard: Dashboard, port: int) -> ThreadingHTTPServer:
                 if not secrets.compare_digest(
                     fields.get("csrf", "").encode(), dashboard.token.encode()
                 ):
-                    self.send_page("Invalid dashboard form token.", 403)
+                    if api:
+                        self.send_json({"error": "Invalid dashboard form token."}, 403)
+                    else:
+                        self.send_page("Invalid dashboard form token.", 403)
+                    return
+                if api:
+                    self.perform_api(fields)
                     return
                 notice = dashboard.perform(self.path, fields)
             except GithubException as error:
-                self.send_page(f"GitHub request failed (HTTP {error.status}).", 502)
+                if api:
+                    self.send_json({"error": explain_failure(error)[1]}, 502)
+                else:
+                    self.send_page(f"GitHub request failed (HTTP {error.status}).", 502)
                 return
             except (KeyError, *_ERRORS) as error:
-                self.send_page(escape(str(error)), 400)
+                if api:
+                    self.send_json({"error": operator_excerpt(str(error))}, 400)
+                else:
+                    self.send_page(escape(str(error)), 400)
                 return
             self.send_response(303)
             if notice is None:
-                location = "/#spec-runs" if self.path.startswith("/spec/") else "/#docs-pilot"
+                location = (
+                    "/classic#spec-runs"
+                    if self.path.startswith("/spec/")
+                    else "/classic#docs-pilot"
+                )
             else:
-                location = "/?" + urlencode({"notice": notice})
+                location = "/classic?" + urlencode({"notice": notice})
             self.send_header("Location", location)
             self.end_headers()
+
+        def perform_api(self, fields: dict[str, str]) -> None:
+            action = self.path.removeprefix("/api")
+            if action == "/preflight":
+                self.send_json(mission.preflight(fields))
+            elif action == "/spec/enqueue":
+                budget = dashboard.run_budget(fields)
+                item, notice = dashboard.enqueue_spec(fields)
+                dashboard.backlog.save_dashboard_limits(
+                    item.run_id,
+                    quota=budget.max_pull_requests,
+                    minutes=budget.max_runtime_minutes,
+                    premium=budget.max_premium_requests,
+                )
+                self.send_json({"id": item.run_id, "notice": notice or "Run scheduled."})
+            elif action in _MISSION_ACTIONS:
+                notice = dashboard.perform(action, fields)
+                run_id = fields.get("run_id")
+                if action == "/spec/resubmit" and run_id:
+                    replacement = dashboard.backlog.replacement(run_id)
+                    if replacement:
+                        run_id = replacement.run_id
+                self.send_json({"id": run_id, "notice": notice or "Run scheduled."})
+            else:
+                self.send_json({"error": "Not found."}, 404)
 
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     return server
@@ -1058,6 +1598,7 @@ def serve(
 ) -> None:
     """Run until interrupted; wait for any active operation on shutdown."""
     dashboard = Dashboard(source, backlog, repo, base, plugin_path=plugin_path, model=model)
+    Thread(target=dashboard.load_models, daemon=True).start()
     try:
         with create_server(dashboard, port) as server:
             print(f"Release Flow dashboard: http://127.0.0.1:{server.server_port}/", flush=True)

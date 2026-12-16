@@ -55,23 +55,45 @@ class AgentSession(Protocol):
 
 class _UsageCapture:
     def __init__(self) -> None:
-        self.premium_requests: float | None = None
+        self.reported_total: float | None = None
+        self._user_cost: float | None = None
+        self._invalid_user_cost = False
 
     def __call__(self, event: object) -> None:
         event_type = getattr(event, "type", None)
-        if getattr(event_type, "value", event_type) != "session.usage_info":
-            return
-
+        kind = getattr(event_type, "value", event_type)
         data = getattr(event, "data", None)
-        value = getattr(data, "total_premium_requests", None)
+        if kind == "session.usage_info":
+            total = self._valid_cost(getattr(data, "total_premium_requests", None))
+            if total is not None:
+                self.reported_total = total
+        elif kind == "assistant.usage" and getattr(data, "initiator", None) == "user":
+            # The CLI's session total counts user-initiated requests, not follow-up tool turns.
+            cost = self._valid_cost(getattr(data, "cost", None))
+            if cost is None:
+                self._invalid_user_cost = True
+            else:
+                total = (self._user_cost or 0.0) + cost
+                if math.isfinite(total):
+                    self._user_cost = total
+                else:
+                    self._invalid_user_cost = True
+
+    @property
+    def premium_requests(self) -> float | None:
+        if self.reported_total is not None:
+            return self.reported_total
+        return None if self._invalid_user_cost else self._user_cost
+
+    @staticmethod
+    def _valid_cost(value: object) -> float | None:
         if isinstance(value, bool) or not isinstance(value, (int, float)):
-            return
+            return None
         try:
             numeric_value = float(value)
         except OverflowError:
-            return
-        if math.isfinite(numeric_value) and numeric_value >= 0:
-            self.premium_requests = numeric_value
+            return None
+        return numeric_value if math.isfinite(numeric_value) and numeric_value >= 0 else None
 
 
 class BudgetManager:
@@ -164,7 +186,7 @@ class BudgetManager:
         *,
         timeout: int | float,
     ) -> object:
-        """Admit one SDK call, capture its usage event, and persist the result.
+        """Admit one SDK call, capture its billing events, and persist the result.
 
         A fixed 1.0 premium-request unit is reserved before each call. If the
         SDK does not report actual usage, the call is recorded as unknown and
@@ -213,7 +235,7 @@ class BudgetManager:
             except asyncio.CancelledError:
                 self._settle_call(
                     reservation_id,
-                    usage,
+                    usage.reported_total,
                     call_started,
                     enforce_limits=False,
                 )
@@ -221,21 +243,21 @@ class BudgetManager:
             except Exception as error:
                 self._settle_call(
                     reservation_id,
-                    usage,
+                    usage.reported_total,
                     call_started,
                     enforce_limits=False,
                 )
-                if usage.premium_requests is None:
+                if usage.reported_total is None:
                     raise BudgetLimitError(
                         "unknown_usage",
-                        "Budget admission stopped: the SDK call failed without "
-                        "reporting premium-request usage.",
+                        "Budget admission stopped: the SDK call failed before "
+                        "complete premium-request usage could be verified.",
                     ) from error
                 raise
 
             self._settle_call(
                 reservation_id,
-                usage,
+                usage.premium_requests,
                 call_started,
                 enforce_limits=True,
             )
@@ -345,18 +367,18 @@ class BudgetManager:
     def _settle_call(
         self,
         reservation_id: str,
-        usage: _UsageCapture,
+        premium_requests: float | None,
         call_started: float,
         *,
         enforce_limits: bool,
     ) -> None:
         runtime_seconds = max(0.0, self._clock() - call_started)
-        if usage.premium_requests is None:
+        if premium_requests is None:
             self.ledger.record_unknown_usage(
                 reservation_id=reservation_id,
                 agent_calls=1,
                 runtime_seconds=runtime_seconds,
-                reason="SDK did not report session.usage_info total_premium_requests",
+                reason="SDK did not provide complete, valid premium-request billing data",
             )
             if enforce_limits:
                 raise BudgetLimitError(
@@ -368,7 +390,7 @@ class BudgetManager:
 
         self.ledger.record_call_usage(
             reservation_id=reservation_id,
-            premium_requests=usage.premium_requests,
+            premium_requests=premium_requests,
             agent_calls=1,
             runtime_seconds=runtime_seconds,
         )

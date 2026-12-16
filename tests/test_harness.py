@@ -142,3 +142,31 @@ async def test_given_sdk_rejects_harness_session_when_evaluated_then_fallback_is
     flow._fallback_copilot_cli.assert_not_awaited()
     failure = flow.ledger.restore().harness_loads[0]
     assert failure.failure_reason == ("Copilot SDK session creation failed with RuntimeError")
+
+
+def test_generic_plugin_discovery_and_selected_agent_prompt(tmp_path, monkeypatch):
+    from release_flow.harness import discover_plugins, load_plugin
+
+    home = tmp_path / "copilot"
+    dah = create_harness_plugin(home / "installed-plugins/_direct/dah")
+    other = home / "installed-plugins/market/other"
+    (other / "agents").mkdir(parents=True)
+    (other / "plugin.json").write_text('{"name":"other","description":"x"}', encoding="utf-8")
+    (other / "agents/coder.agent.md").write_text(
+        "---\nname: Coder\ndescription: Writes code.\n---\nWrite tests first.", encoding="utf-8"
+    )
+    broken = home / "installed-plugins/market/broken"
+    broken.mkdir(parents=True)
+    (broken / "plugin.json").write_text("{", encoding="utf-8")
+    monkeypatch.setenv("COPILOT_HOME", str(home))
+
+    plugins = {plugin.name: plugin for plugin in discover_plugins([dah])}
+    assert set(plugins) == {"disciplined-ai-harness", "other"}
+    assert plugins["disciplined-ai-harness"].dah and not plugins["other"].dah
+
+    generic = load_plugin(other)
+    options = generic.session_options("coder")
+    assert "Write tests first." in options["system_message"]["content"]
+    assert "skill_directories" not in options and "dah" not in options.get("mcp_servers", {})
+    with pytest.raises(HarnessPluginError, match="coder"):
+        generic.agent("missing")

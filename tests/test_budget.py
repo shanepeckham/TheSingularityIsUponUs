@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from copilot.generated.session_events import SessionEvent
 
 from release_flow.budget import BudgetLimitError, BudgetManager
 from release_flow.config import (
@@ -35,11 +36,14 @@ class FakeSession:
         premium_requests=None,
         runtime_seconds=0,
         error=None,
+        *,
+        events=(),
     ):
         self.clock = clock
         self.premium_requests = premium_requests
         self.runtime_seconds = runtime_seconds
         self.error = error
+        self.events = events
         self.handlers = set()
         self.send_calls = 0
         self.destroyed = False
@@ -51,6 +55,9 @@ class FakeSession:
     async def send_and_wait(self, message, *, timeout):
         self.send_calls += 1
         self.clock.advance(self.runtime_seconds)
+        for event in self.events:
+            for handler in tuple(self.handlers):
+                handler(event)
         if self.premium_requests is not None:
             event = SimpleNamespace(
                 type=SimpleNamespace(value="session.usage_info"),
@@ -109,6 +116,78 @@ async def test_given_usage_event_when_call_completes_then_settles_fractional_usa
     assert not snapshot.pending_reservations
 
 
+def _wire_event(kind, **data):
+    return SessionEvent.from_dict(
+        {
+            "id": "00000000-0000-0000-0000-000000000001",
+            "timestamp": "2026-12-16T10:00:00Z",
+            "type": kind,
+            "ephemeral": True,
+            "data": data,
+        }
+    )
+
+
+@pytest.mark.asyncio
+async def test_given_cli_usage_events_when_calls_complete_then_only_user_costs_are_charged(
+    tmp_path,
+):
+    clock = FakeClock()
+    manager = create_manager(tmp_path, clock, max_premium_requests=5)
+    session = FakeSession(
+        clock,
+        events=(
+            _wire_event(
+                "session.usage_info", tokenLimit=80000, currentTokens=400, messagesLength=2
+            ),
+            _wire_event("assistant.usage", initiator="user", cost=0.25),
+            _wire_event("assistant.usage", initiator="agent", cost=2.0),
+            _wire_event("assistant.usage", initiator="sub-agent", cost=3.0),
+            _wire_event("assistant.usage", initiator="user", cost=0.5),
+        ),
+    )
+
+    await manager.send_and_wait(session, "first", timeout=10)
+    assert manager.ledger.restore().premium_requests == 0.75
+    session.events = (_wire_event("assistant.usage", initiator="user", cost=0.0),)
+    await manager.send_and_wait(session, "second", timeout=10)
+
+    snapshot = manager.ledger.restore()
+    assert snapshot.premium_requests == 0.75
+    assert snapshot.agent_calls == 2
+    assert not snapshot.usage_unknown
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("extra_data", "error"),
+    [
+        ({"initiator": "user"}, None),
+        ({"initiator": "user", "cost": -1.0}, None),
+        ({"initiator": "agent", "cost": 2.0}, TimeoutError("never reached idle")),
+    ],
+)
+async def test_given_partial_cli_usage_when_call_ends_then_budget_stays_blocked(
+    tmp_path, extra_data, error
+):
+    clock = FakeClock()
+    manager = create_manager(tmp_path, clock)
+    session = FakeSession(
+        clock,
+        events=(
+            _wire_event("assistant.usage", initiator="user", cost=0.25),
+            _wire_event("assistant.usage", **extra_data),
+        ),
+        error=error,
+    )
+
+    with pytest.raises(BudgetLimitError) as stopped:
+        await manager.send_and_wait(session, "prompt", timeout=10)
+
+    assert stopped.value.limit_name == "unknown_usage"
+    assert manager.ledger.restore().usage_unknown
+
+
 @pytest.mark.asyncio
 async def test_given_premium_reservation_exceeds_limit_when_call_requested_then_refuses(
     tmp_path,
@@ -130,7 +209,15 @@ async def test_given_usage_is_unknown_when_call_completes_then_stops_before_next
 ):
     clock = FakeClock()
     manager = create_manager(tmp_path, clock, max_premium_requests=10)
-    session = FakeSession(clock)
+    session = FakeSession(
+        clock,
+        events=(
+            _wire_event(
+                "session.usage_info", tokenLimit=80000, currentTokens=400, messagesLength=2
+            ),
+            _wire_event("assistant.usage", initiator="sub-agent", cost=2.0),
+        ),
+    )
 
     with pytest.raises(BudgetLimitError, match="unknown usage") as first_error:
         await manager.send_and_wait(session, "first", timeout=10)

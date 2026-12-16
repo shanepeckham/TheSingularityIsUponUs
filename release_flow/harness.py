@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
-from dataclasses import dataclass
+from collections.abc import Iterable
+from dataclasses import dataclass, field
 from pathlib import Path
 
 _REQUIRED_AGENTS = {"dah-prd-builder", "dah-rpi"}
@@ -44,26 +46,155 @@ class HarnessPlugin:
     agents: tuple[HarnessAgent, ...]
     skill_names: tuple[str, ...]
     rules: str
+    name: str = "disciplined-ai-harness"
+    description: str = ""
+    dah: bool = True
+    mcp_servers: dict[str, dict[str, object]] | None = field(default=None, compare=False)
 
     @property
     def agent_names(self) -> tuple[str, ...]:
         """Return the stable identifiers of the loaded agents."""
         return tuple(agent.name for agent in self.agents)
 
-    def session_options(self) -> dict[str, object]:
-        """Build the additional session options for the Copilot SDK."""
-        return {
-            "custom_agents": [agent.to_sdk_config() for agent in self.agents],
-            "skill_directories": [str(self.root / "skills")],
-            "system_message": {"mode": "append", "content": self.rules},
-            "mcp_servers": {
+    def agent(self, name: str) -> HarnessAgent:
+        """Return one agent by identifier or explain which agents exist."""
+        for agent in self.agents:
+            if agent.name == name:
+                return agent
+        raise HarnessPluginError(
+            f"Plugin {self.name} has no agent {name!r}; choose one of: "
+            + ", ".join(self.agent_names)
+        )
+
+    def session_options(self, agent: str | None = None) -> dict[str, object]:
+        """Build session options; a selected agent's instructions lead the session.
+
+        The SDK cannot pin a session to one custom agent, so the selected agent's prompt
+        is appended to the system message and the others remain available as subagents.
+        """
+        content = self.rules
+        if agent:
+            selected = self.agent(agent)
+            content = (
+                f"{content}\n\n# Selected agent: {selected.name}\n\nAct as the "
+                f"`{selected.name}` agent ({selected.description}) for this whole session.\n\n"
+                f"{selected.prompt}"
+            ).strip()
+        options: dict[str, object] = {
+            "custom_agents": [item.to_sdk_config() for item in self.agents],
+        }
+        if self.skill_names:
+            options["skill_directories"] = [str(self.root / "skills")]
+        if content:
+            options["system_message"] = {"mode": "append", "content": content}
+        servers = self.mcp_servers
+        if servers is None and self.dah:
+            servers = {
                 "dah": {
                     "type": "local",
                     "command": sys.executable,
                     "args": ["-I", str(self.root / "dah" / "plugin_entry.py"), "mcp"],
                 }
-            },
+            }
+        if servers:
+            options["mcp_servers"] = servers
+        return options
+
+
+def installed_plugins_directory() -> Path:
+    """Return where the Copilot CLI installs plugins."""
+    home = os.environ.get("COPILOT_HOME")
+    return (Path(home) if home else Path.home() / ".copilot") / "installed-plugins"
+
+
+def discover_plugins(extra: Iterable[Path | str | None] = ()) -> list[HarnessPlugin]:
+    """Load every installed Copilot plugin with agents, plus explicitly configured ones."""
+    candidates = [path for path in extra if path]
+    directory = installed_plugins_directory()
+    if directory.is_dir():
+        candidates.extend(marker.parent for marker in sorted(directory.glob("*/*/plugin.json")))
+    plugins: dict[Path, HarnessPlugin] = {}
+    for candidate in candidates:
+        try:
+            plugin = load_plugin(candidate)
+        except HarnessPluginError:
+            continue  # Plugins without usable agents cannot run a spec.
+        plugins.setdefault(plugin.root, plugin)
+    return list(plugins.values())
+
+
+def load_plugin(plugin_path: Path | str) -> HarnessPlugin:
+    """Load a DAH plugin with strict checks, or any other plugin that defines agents."""
+    try:
+        root = Path(plugin_path).expanduser().resolve(strict=True)
+    except (OSError, RuntimeError, ValueError) as error:
+        raise HarnessPluginError(f"Plugin path cannot be resolved: {plugin_path}") from error
+    marker = root / "plugin.json"
+    try:
+        metadata = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise HarnessPluginError(f"Plugin marker is missing or invalid: {marker}") from error
+    if not isinstance(metadata, dict):
+        raise HarnessPluginError(f"Plugin marker is not a JSON object: {marker}")
+    name = str(metadata.get("name") or root.name)
+    description = str(metadata.get("description") or "")
+    try:
+        plugin = load_harness_plugin(root)
+    except HarnessPluginError:
+        pass
+    else:
+        return HarnessPlugin(
+            plugin.root, plugin.agents, plugin.skill_names, plugin.rules, name, description
+        )
+    directory = next(
+        (path for path in (root / "com.github.copilot/agents", root / "agents") if path.is_dir()),
+        root / "agents",
+    )
+    skills = root / "skills"
+    skill_names = (
+        tuple(sorted(c.name for c in skills.iterdir() if (c / "SKILL.md").is_file()))
+        if skills.is_dir()
+        else ()
+    )
+    rules = "\n\n".join(
+        _read_required_text(path)
+        for path in sorted((root / "com.github.copilot/rules").glob("*.instructions.md"))
+    )
+    return HarnessPlugin(
+        root,
+        _load_agents(directory),
+        skill_names,
+        rules,
+        name,
+        description,
+        dah=False,
+        mcp_servers=_plugin_mcp_servers(root),
+    )
+
+
+def _plugin_mcp_servers(root: Path) -> dict[str, dict[str, object]]:
+    """Adapt a plugin's local stdio MCP servers; remote servers are not started."""
+    path = root / "mcp.json"
+    if not path.is_file():
+        return {}
+    try:
+        config = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise HarnessPluginError(f"Plugin MCP configuration is invalid: {path}") from error
+    servers = config.get("mcpServers") if isinstance(config, dict) else None
+    adapted: dict[str, dict[str, object]] = {}
+    for key, server in (servers or {}).items():
+        if not isinstance(server, dict) or server.get("type", "stdio") not in {"stdio", "local"}:
+            continue
+        command, args = server.get("command"), server.get("args", [])
+        if not isinstance(command, str) or not all(isinstance(a, str) for a in args):
+            continue
+        adapted[str(key)] = {
+            "type": "local",
+            "command": sys.executable if command == "python3" else command,
+            "args": [arg.replace("${PLUGIN_ROOT}", str(root)) for arg in args],
         }
+    return adapted
 
 
 def load_harness_plugin(plugin_path: Path | str) -> HarnessPlugin:

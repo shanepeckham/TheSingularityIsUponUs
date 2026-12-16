@@ -3,8 +3,8 @@
 > **⚠️ Experimental — Use with caution**
 >
 > This framework uses **unmanaged AI** to autonomously modify code, create branches,
-> and open pull requests. Autonomous mode never merges; human mode requires approval
-> before issues, pull requests, and merges. AI-generated changes may introduce bugs, security
+> and open pull requests. Autonomous mode never merges unless a spec run opts in to
+> auto-merge; human mode requires approval before issues, pull requests, and merges. AI-generated changes may introduce bugs, security
 > vulnerabilities, or unintended behaviour. **Always review PRs before merging in
 > production repositories.** Run in a sandboxed or non-critical repo until you are
 > confident in the workflow.
@@ -75,9 +75,13 @@ remain reserved after restart, and exhausted-quota refusals are recorded.
 DAH integration is opt-in when no plugin path is configured. Autonomous mode
 never merges; human mode prompts before each issue, pull request, and merge.
 
-Each SDK call reserves 1.0 premium-request unit, then settles against the SDK's
-reported cumulative usage. A call may exceed its reservation; once actual usage
-reaches a limit, the run stops. Missing usage stops the authoring iteration
+Each SDK call reserves 1.0 premium-request unit, then settles against the
+Copilot CLI's reported `assistant.usage` costs for user-initiated requests.
+Tool continuations and subagent usage are not counted separately. SDKs that
+report a premium-request total in `session.usage_info` can still supply that
+total; context-window token counts are not billing data. A call may exceed its
+reservation; once actual usage reaches a limit, the run stops. Missing usage
+stops the authoring iteration
 before publication. The CLI fallback is also budget-admitted, then stops the
 iteration because it does not expose equivalent per-call telemetry. When
 Operator judging is enabled, it reviews the candidate diff, changed files, and
@@ -329,7 +333,63 @@ candidate, then:
 4. Opens one draft PR whose commit carries `Refs: <slug>` and `Run-ID:`
    trailers.
 
-The source checkout is never modified. Merge stays human-owned.
+The source checkout is never modified. By default, merge stays human-owned.
+
+Each run records its own flow, chosen when it is queued:
+
+- **Implementing agent.** Any agent from an installed plugin. The dashboard
+  lists plugins under `~/.copilot/installed-plugins` (or `$COPILOT_HOME`) and
+  the configured `DAH_PLUGIN_PATH`. The default is `dah-rpi`. The SDK cannot
+  pin a session to one agent, so the controller adds the selected agent's
+  instructions to the session's system message. DAH agents get the DAH RPI
+  workflow prompt; other agents get a generic implementation prompt.
+- **Model.** Any model ID the Copilot CLI accepts; blank uses `--model` or the
+  SDK default. `pilot spec-models` lists the models for your account.
+- **Require code** (on by default). Rejects a candidate that changes only files
+  under `specs/`. A spec that needs device or manual evidence cannot produce a
+  code change and stops here, with the agent summary explaining why.
+- **Auto-review.** After the tests pass, a second session with the reviewer
+  agent (default `dah-reviewer`) reviews the diff read-only and ends with
+  `VERDICT: Complete` or `VERDICT: Iterate`. The controller rejects the review
+  if the reviewer changed the workspace. The verdict and findings go in the PR
+  body.
+- **Auto-merge** (requires auto-review). After the PR opens, the controller:
+  1. Merges only on a `Complete` verdict. `Iterate` leaves the PR open.
+  2. Marks the draft ready for review.
+  3. Waits for every check run and commit status on the reviewed commit to
+     pass. If the repository reports none within a minute, merge proceeds.
+  4. Squash-merges on that exact commit.
+  5. Merges at most 10 PRs per repository per 24 hours.
+  An autonomous run with auto-merge skips the GitHub review-rule check, because
+  the AI review replaces human approval.
+
+GitHub never lets a token approve a pull request that its own identity opened.
+A base-branch rule that requires an approving review therefore blocks
+auto-merge unless the token's identity can bypass the rule. The controller
+checks this when you queue the run, again before the first agent call, and
+again before it merges:
+
+- **Ruleset** (`pull_request` rule with at least one required approval): the
+  run proceeds only if GitHub reports that this token can bypass the ruleset
+  (`always`, `pull_requests_only`, or `exempt`). To allow it, add the token's
+  user or GitHub App to the ruleset bypass list (**Settings → Rules →
+  Rulesets → Bypass list**, *For pull requests only*), or remove the required
+  approval for the base branch.
+- **Classic branch protection** with required reviews: the run proceeds only
+  if the token belongs to a repository admin and **Do not allow bypassing the
+  above settings** is off. If the token cannot read branch protection, the
+  check passes. If GitHub then refuses the merge for a missing review, the
+  run reports that.
+
+When blocked, the run stops with `Auto-merge blocked:` and names the change
+needed. A block at queue or start time happens before any agent spend. A
+block at merge time leaves the pull request open and ready for review; approve
+and merge it yourself, or change the rule and select **Start / resume**.
+Reading rulesets needs only **Metadata** read; reading classic protection
+needs **Administration** read.
+
+Auto-merge needs a fine-grained token with **Contents** and **Pull requests**
+read and write, plus **Checks** and **Commit statuses** read.
 
 ```bash
 export GITHUB_TOKEN=...   # scoped to the target repository
@@ -338,14 +398,59 @@ git -C /path/to/target fetch origin main
 uv run release-flow pilot --repo OWNER/TARGET --path /path/to/target dashboard --port 8765
 ```
 
-In the **Spec runs** section of the dashboard:
+### Mission Control
+
+The dashboard opens in **Mission Control**. It shows the configured
+repository and branch, open runs, recent history and measured premium requests.
+Usage the SDK did not report is shown separately. **Runs** filters saved work
+by status or searches by name, spec path, agent or run ID.
+
+1. Select **New run** and choose **Full SDLC from a prompt** or
+   **Implement an existing spec**. Pick a plugin, implementing agent and model.
+   The **Guided** preset requires generated-spec and candidate approvals.
+   **Supervised** requires candidate approval only, and **Autonomous** can
+   publish a draft under repository policy. Auto-review and auto-merge are
+   separate controls; auto-merge still requires successful review and GitHub checks.
+2. Expand **Budget, tests and review policy** to confirm detected test commands
+   and allowed paths, choose the spec-writing and review agents, or adjust
+   premium requests, runtime and the draft quota. **Run preflight** checks
+   local setup and reads branch policy. It does not execute tests, start an
+   agent or prove write access. Select **Queue run**, or allow spec runs and
+   select **Start run** when the worker is free.
+3. Use **Inbox** to review generated specs and candidates, reconcile verified
+   usage or uncertain PR publication, or open a replacement where available.
+   An approval records the exact saved tree; resume the run to continue.
+   Failure reasons and the last configured limits stay with the run after a restart.
+   To retry a cancelled run, open it in **Runs** and select **Requeue saved
+   request**. This queues a linked replacement with the saved inputs and current
+   base. Enter a new premium-request budget before starting it.
+4. Open a run to see its stage timeline, recorded agent and model, budget,
+   filtered conversation, and saved evidence. The artifact viewer displays
+   specs, a unified diff, validation output, and harness artifacts when the
+   run produced them. Active browser views update every few seconds without
+   a page reload.
+
+The dashboard runs one job at a time. **Pause spec runs** prevents new
+steps or publication; work already in flight can finish. **Cancel inactive
+run** preserves the run's evidence and does not interrupt an active worker.
+The **Docs pilot** and the **Classic dashboard** remain available in the sidebar.
+
+### Classic dashboard
+
+In the **Spec runs** section of the classic dashboard:
 
 1. Choose **Allow spec runs**. This lane's owner kill switch starts paused so
    nothing runs until you allow it; once allowed, the button becomes **Pause
    spec runs**. The **Docs pilot** can stay paused.
 2. Pick a Markdown spec from the target checkout and select **Preview spec** to
-   read the exact text the agent will receive, or type a path. Enter the allowed
-   paths (one glob per line), the test command, and the approval mode.
+   read the exact text the agent will receive, or type a path. The dashboard
+   inspects the target checkout and pre-fills the test command (from
+   `package.json` `scripts.test`, Python test files, `Cargo.toml`, `go.mod`,
+   .NET projects, or a `Makefile` `test` target) and the allowed paths
+   (conventional source and test folders, plus Python packages). It shows what
+   it detected; edit either field before queuing. Choose the approval mode,
+   then set the **Flow**: the implementing agent, the model, and whether to
+   require code, auto-review, and auto-merge.
 3. Select **Queue spec run**, then **Start / resume** with a draft quota,
    runtime limit, and premium request budget. Alternatively, tick **Start
    immediately** and enter the limits to queue and start in one step; this
@@ -359,7 +464,8 @@ In the **Spec runs** section of the dashboard:
    unconfirmed until Copilot reports it, and work done by the main session
    does not necessarily produce subagent events. Saved activity remains
    visible after restarting the dashboard.
-   The stage graph (Research → Plan → Implement → Test → Approval → Draft PR)
+   The stage graph (Research → Plan → Implement → Test → Review → Approval →
+   Draft PR → Merge)
    highlights the current stage, drawn from saved controller steps and the
    phase DAH writes to its spec `state.json`. **Conversation** groups the
    session's messages, tool calls, subagent and skill events by phase. Text is
@@ -378,11 +484,50 @@ In the **Spec runs** section of the dashboard:
 4. In human mode, inspect the candidate patch and the RPI summary, approve or
    deny, and resume to publish. Use **Refresh spec run status** to load new
    candidate details and PR links.
+5. To retire an inactive queued, blocked, or awaiting-approval spec run,
+   expand **Cancel run** on its card and select **Cancel this run**.
+   The run stays visible and keeps its records and any remaining workspace,
+   but cannot be resumed or approved. Queue the spec again to create a fresh
+   run. Cancellation does not interrupt active work and is unavailable once
+   draft publication preparation has started. Reconcile an uncertain draft,
+   or manage an already published PR in GitHub.
+
+#### Starting from a prompt
+
+Use **Start from a prompt** when no spec exists yet. Describe the change, give
+the spec a name (lowercase letters, digits, and hyphens; derived from the
+prompt when blank), and choose the spec-writing agent. The default is
+`dah-prd-builder`. Set the same run fields and flow as for a spec run, then
+select **Write spec and implement**.
+
+The run writes the spec first, then implements it in the same isolated
+checkout:
+
+1. The spec agent creates `specs/<name>/prd.md` with the DAH workflow. It
+   records open points as assumptions instead of stopping, and may change only
+   files under `specs/<name>/`. The controller rejects the run if the agent
+   changes anything else or does not write a non-empty UTF-8 `prd.md`.
+2. The generated spec is saved with the run and shown on its card, and the
+   stage graph gains a **Spec** stage before Research.
+3. When **Pause for my approval of the generated spec** is ticked, the run waits on
+   the Spec stage. Select **Approve spec** and then **Start / resume** to
+   implement it, or **Deny spec** to stop the run and queue a refined prompt.
+4. The implementing agent then follows the usual flow. The draft PR contains
+   both the generated spec and the code.
+
+A prompt run uses two iterations, one for the spec and one for the
+implementation. The name must not match an existing spec in the target.
 
 The same flow is available from the CLI with `spec-enable`, `spec-enqueue
 --spec … --allowed-paths … --test-command …`, `spec-run RUN_ID`, `spec-decide
-RUN_ID TREE approve`, and `spec-pause`. The spec pause switch is separate from
-the docs pilot switch.
+RUN_ID TREE approve`, `spec-cancel RUN_ID`, and `spec-pause`. `spec-enqueue`
+also accepts `--plugin`, `--agent`, `--run-model`, `--no-require-code`,
+`--auto-review`, `--reviewer`, and `--auto-merge`. Replace `--spec` with
+`--prompt-file FILE` (plus optional `--slug`, `--spec-agent`, and
+`--approve-spec`) to start from a prompt, and decide on a waiting spec with
+`spec-decide RUN_ID TREE approve --stage spec`. Use `spec-plugins` and
+`spec-models` to list choices. The spec pause
+switch is separate from the docs pilot switch.
 
 Safety notes:
 
@@ -390,8 +535,11 @@ Safety notes:
 - The test command executes code the agent wrote, so run the dashboard on a
   machine where that is acceptable.
 - Human review and required CI on the draft are the backstop.
-- Autonomous mode refuses to publish unless the base branch has a rule
-  requiring at least one approving review.
+- Autonomous mode without auto-merge refuses to publish unless the base
+  branch has a rule requiring at least one approving review. Autonomous mode
+  with auto-merge needs the opposite: no required approval that the token
+  cannot bypass. Use auto-merge only on repositories where an AI review in
+  place of human approval is acceptable.
 - If the base branch advances or is missing locally, fetch it and queue again.
 
 ---

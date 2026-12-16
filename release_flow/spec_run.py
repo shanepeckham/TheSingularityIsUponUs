@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Coroutine, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
@@ -23,10 +24,10 @@ from github.PullRequest import PullRequest
 from github.Repository import Repository
 
 from .approval import _matches_path_pattern
-from .backlog import Backlog, WorkItem
+from .backlog import CANCELLED, Backlog, WorkItem
 from .budget import BudgetManager, unresolved_usage_error
 from .config import BudgetConfig
-from .ledger import RunLedger
+from .ledger import LedgerSnapshot, RunLedger
 from .pilot import PilotError, _isolated_environment, _run
 
 if TYPE_CHECKING:
@@ -34,13 +35,14 @@ if TYPE_CHECKING:
 
 LANE = "spec-run"
 _APPROVAL = "publish_spec_draft"
+SPEC_APPROVAL = "implement_generated_spec"
 _SHA = re.compile(r"[0-9a-f]{40}\Z")
 _SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\Z")
 _MAX_SPEC_BYTES = 256 * 1024
 _MAX_FILES = 200
 _MAX_FILE_BYTES = 1024 * 1024
 TRANSCRIPT_NAME = "transcript.jsonl"
-# Changes here could weaken the review and CI gates that keep merge human-owned.
+# Changes here could weaken the review and CI gates that guard every merge.
 DENIED_PATHS = (
     ".git/**",
     ".github/workflows/**",
@@ -52,6 +54,12 @@ DENIED_PATHS = (
 _TEST_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "UV_CACHE_DIR", "JAVA_HOME", "GOPATH")
 
 Agent = Callable[[Path, str, BudgetManager], Coroutine[Any, Any, str]]
+AgentFactory = Callable[["SpecRequest", str], Agent]
+DEFAULT_AGENT = "dah-rpi"
+DEFAULT_REVIEWER = "dah-reviewer"
+DEFAULT_SPEC_AGENT = "dah-prd-builder"
+GENERATED_SPEC_NAME = "generated-spec.md"
+_MAX_PROMPT_BYTES = 32 * 1024
 
 
 @dataclass(frozen=True)
@@ -61,11 +69,56 @@ class SpecRequest:
     spec: str
     allowed_paths: tuple[str, ...]
     test_command: tuple[str, ...]
+    plugin: str = ""
+    agent: str = DEFAULT_AGENT
+    model: str = ""
+    require_code: bool = True
+    auto_review: bool = False
+    reviewer: str = DEFAULT_REVIEWER
+    auto_merge: bool = False
+    prompt: str = ""
+    spec_agent: str = DEFAULT_SPEC_AGENT
+    approve_spec: bool = False
 
     @classmethod
     def load(cls, text: str) -> "SpecRequest":
         data = json.loads(text)
-        return cls(data["spec"], tuple(data["allowed_paths"]), tuple(data["test_command"]))
+        options = {key: data[key] for key in _FLOW_OPTIONS if key in data}
+        return cls(
+            data["spec"], tuple(data["allowed_paths"]), tuple(data["test_command"]), **options
+        )
+
+    @property
+    def flow(self) -> str:
+        """Summarize the selected flow for cards and PR bodies."""
+        steps = ["code required" if self.require_code else "code optional"]
+        if self.auto_review:
+            steps.append(f"auto-review by {self.reviewer}")
+        if self.auto_merge:
+            steps.append("auto-merge (squash)")
+        source = ""
+        if self.prompt:
+            gate = ", spec approval" if self.approve_spec else ""
+            source = f"spec by {self.spec_agent}{gate} → "
+        return f"{source}{self.agent} · {self.model or 'default model'} · " + ", ".join(steps)
+
+
+_FLOW_OPTIONS = (
+    "plugin",
+    "agent",
+    "model",
+    "require_code",
+    "auto_review",
+    "reviewer",
+    "auto_merge",
+    "prompt",
+    "spec_agent",
+    "approve_spec",
+)
+_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,99}\Z")
+_VERDICT = re.compile(r"^\W*VERDICT\W*:\W*(Complete|Iterate)\b", re.IGNORECASE | re.MULTILINE)
+_MAX_REVIEW_DIFF = 200 * 1024
+_PASSING = {"success", "neutral", "skipped"}
 
 
 @dataclass(frozen=True)
@@ -88,6 +141,33 @@ def spec_slug(spec_path: str) -> str:
     return slug
 
 
+def prompt_slug(prompt: str, *, words: int = 6) -> str:
+    """Derive a short DAH spec slug from the first words of an operator prompt."""
+    tokens = re.findall(r"[a-z0-9]+", prompt.casefold())[:words]
+    slug = "-".join(tokens)[:60].strip("-")
+    if not slug:
+        raise PilotError("Cannot derive a spec name from the prompt; enter a spec name")
+    return slug
+
+
+def generated_spec_target(source: Path, prompt: str, name: str = "") -> str:
+    """Validate prompt intake and resolve the new spec's repo-relative destination."""
+    if len(prompt.encode()) > _MAX_PROMPT_BYTES:
+        raise PilotError(f"Prompt exceeds {_MAX_PROMPT_BYTES} bytes")
+    slug = name.strip() or prompt_slug(prompt)
+    if not _SLUG.fullmatch(slug) or len(slug) > 60:
+        raise PilotError(
+            "Spec name must be lowercase words joined by hyphens, at most 60 characters"
+        )
+    path = f"specs/{slug}/prd.md"
+    if (source / path).exists():
+        raise PilotError(
+            f"{path} already exists in the target checkout; choose another spec name"
+            " or start from that spec"
+        )
+    return path
+
+
 def resolve_spec(source: Path, spec: str | Path) -> tuple[str, str]:
     """Return the repo-relative path and text of a Markdown spec inside the checkout."""
     root = source.resolve()
@@ -107,8 +187,7 @@ def resolve_spec(source: Path, spec: str | Path) -> tuple[str, str]:
     return relative, data.decode("utf-8")
 
 
-def list_specs(source: Path, limit: int = 500) -> list[str]:
-    """List tracked and untracked Markdown files the operator may pick as a spec."""
+def _checkout_files(source: Path) -> list[str]:
     try:
         output = subprocess.run(
             (
@@ -126,19 +205,120 @@ def list_specs(source: Path, limit: int = 500) -> list[str]:
             timeout=10,
         ).stdout.decode("utf-8", errors="replace")
     except (OSError, subprocess.SubprocessError) as error:
-        raise PilotError(
-            f"Cannot list Markdown files in {source}; is it a Git checkout?"
-        ) from error
+        raise PilotError(f"Cannot list files in {source}; is it a Git checkout?") from error
+    return [path for path in output.split("\0") if path]
+
+
+def list_specs(source: Path, limit: int = 500) -> list[str]:
+    """List tracked and untracked Markdown files the operator may pick as a spec."""
     specs = sorted(
         {
             path
-            for path in output.split("\0")
+            for path in _checkout_files(source)
             if path.casefold().endswith(".md")
             and not {".git", ".release-flow", "node_modules"}.intersection(path.split("/"))
             and (source / path).is_file()
         }
     )
     return specs[:limit]
+
+
+_SOURCE_DIRS = (
+    "src", "lib", "app", "pkg", "cmd", "internal", "packages", "tests", "test", "__tests__",
+)  # fmt: skip
+_CODE_SUFFIXES = {
+    ".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".go", ".rs", ".java", ".kt", ".cs",
+    ".rb", ".php", ".swift", ".c", ".cc", ".cpp", ".h",
+}  # fmt: skip
+_NOT_SOURCE_DIRS = {"node_modules", "vendor", "dist", "build", "out", "target", "specs"}
+_JS_RUNNERS = (
+    ("pnpm-lock.yaml", "pnpm test"),
+    ("yarn.lock", "yarn test"),
+    ("bun.lock", "bun run test"),
+)
+
+
+@dataclass(frozen=True)
+class TargetProfile:
+    """Suggested spec-run defaults inferred from the target checkout; the owner may edit them."""
+
+    test_command: str
+    allowed_paths: tuple[str, ...]
+    evidence: tuple[str, ...]
+
+
+def _read_small(source: Path, path: str) -> str:
+    file = source / path
+    if not file.is_file() or file.stat().st_size > _MAX_SPEC_BYTES:
+        return ""
+    return file.read_text(encoding="utf-8", errors="replace")
+
+
+def _detect_test_command(source: Path, files: list[str]) -> tuple[str, str]:
+    names = set(files)
+    if "package.json" in names:
+        try:
+            scripts = json.loads(_read_small(source, "package.json") or "{}").get("scripts")
+        except (ValueError, AttributeError):
+            scripts = None
+        script = scripts.get("test") if isinstance(scripts, dict) else None
+        if isinstance(script, str) and script.strip() and "no test specified" not in script:
+            runner = next((cmd for lock, cmd in _JS_RUNNERS if lock in names), "npm test")
+            return runner, f"package.json scripts.test: {script.strip()}"
+    python_tests = [
+        path
+        for path in files
+        if path.endswith(".py")
+        and (PurePosixPath(path).name.startswith("test_") or path.endswith("_test.py"))
+    ]
+    if python_tests:
+        return "python3 -m pytest -q", f"{len(python_tests)} Python test files"
+    if "Cargo.toml" in names:
+        return "cargo test", "Cargo.toml"
+    if "go.mod" in names:
+        return "go test ./...", "go.mod"
+    if any(path.endswith((".sln", ".csproj")) for path in files):
+        return "dotnet test", ".NET solution or project file"
+    if "Makefile" in names and re.search(r"^test:", _read_small(source, "Makefile"), re.M):
+        return "make test", "Makefile test target"
+    return "", "No test command detected; enter the command that proves the change"
+
+
+def _detect_allowed_paths(files: list[str]) -> tuple[str, ...]:
+    tops = {path.split("/", 1)[0] for path in files if "/" in path}
+    dirs = {name for name in _SOURCE_DIRS if name in tops}
+    dirs |= {
+        path.split("/", 1)[0]
+        for path in files
+        if path.count("/") == 1 and path.endswith("/__init__.py")
+    }
+    if not dirs:
+        dirs = {
+            path.split("/", 1)[0]
+            for path in files
+            if "/" in path
+            and PurePosixPath(path).suffix in _CODE_SUFFIXES
+            and not path.startswith(".")
+            and path.split("/", 1)[0] not in _NOT_SOURCE_DIRS
+        }
+    return tuple(f"{name}/**" for name in sorted(dirs))
+
+
+def inspect_target(source: Path) -> TargetProfile:
+    """Suggest a test command and allowed paths from files in the target checkout."""
+    files = [
+        path
+        for path in _checkout_files(source)
+        if not {".git", ".release-flow", "node_modules"}.intersection(path.split("/"))
+    ]
+    command, why = _detect_test_command(source, files)
+    allowed = _detect_allowed_paths(files)
+    where = (
+        f"source and test folders: {', '.join(allowed)}"
+        if allowed
+        else "No source folders detected; enter the globs the agent may change"
+    )
+    return TargetProfile(command, allowed, (why, where))
 
 
 def parse_allowed_paths(value: str | list[str] | tuple[str, ...]) -> tuple[str, ...]:
@@ -168,24 +348,104 @@ def _test_environment() -> dict[str, str]:
 
 
 def build_prompt(repo: str, item: WorkItem, request: SpecRequest) -> str:
-    """Ask DAH RPI to deliver the spec within the owner's limits."""
+    """Ask the selected agent to deliver the spec within the owner's limits."""
     slug = spec_slug(item.path)
-    return f"""You are working in an isolated clone of {repo}. The specification is `{item.path}`.
-
-Use the Disciplined AI Harness RPI workflow in auto mode to deliver this specification:
+    if request.agent.startswith("dah-"):
+        workflow = f"""Use the Disciplined AI Harness RPI workflow in auto mode to deliver this specification:
 research, plan, implement with tests, and review. Keep DAH artifacts in `specs/{slug}/`
 (create it with `python3 -m dah new {slug}` if it does not exist) and cite `{slug}/T-###`
-task IDs in `log.md`.
+task IDs in `log.md`."""
+    else:
+        workflow = f"""Act as the `{request.agent}` agent and deliver this specification end to end:
+understand it, plan the work, implement it with tests, and check your result. Keep any notes
+in `specs/{slug}/`."""
+    code = (
+        """
+Deliverable: working code. Implement the specification in the product source and tests
+within the allowed paths. Specification, plan, or state documents alone are not a deliverable;
+a change that touches only `specs/**` fails the run. If the specification cannot be delivered
+as code (for example, it needs manual device testing or a missing decision), record the
+blocker and stop; do not edit documents to look complete.
+"""
+        if request.require_code
+        else ""
+    )
+    return f"""You are working in an isolated clone of {repo}. The specification is `{item.path}`.
 
+{workflow}
+{code}
 Limits enforced by the controller; a change outside them stops the run:
 - Change only files matching: {", ".join(request.allowed_paths)}, plus `specs/{slug}/**`.
 - Never change CI workflows, CODEOWNERS, or Git configuration.
-- Do not push, open pull requests, or contact GitHub. The controller publishes a draft.
+- Do not push, open pull requests, or contact GitHub. The controller publishes the change.
 - The controller runs `{shlex.join(request.test_command)}`; it must pass.
 
 If a decision or evidence is missing, record the blocker in `specs/{slug}/state.json`
 and stop instead of guessing. Finish with a short summary of changes and evidence.
 """
+
+
+def build_spec_prompt(repo: str, item: WorkItem, request: SpecRequest) -> str:
+    """Ask the spec author to turn the operator prompt into a testable spec, without code."""
+    slug = spec_slug(item.path)
+    if request.spec_agent.startswith("dah-"):
+        method = f"""Use the Disciplined AI Harness PRD workflow. Scaffold the folder with
+`python3 -m dah new {slug} --with prd` if it does not exist, record the operator request
+verbatim in `specs/{slug}/inputs.md`, then draft `specs/{slug}/prd.md` with functional
+requirements, acceptance criteria and success measures. Run `python3 -m dah eval` and fix
+findings. When the PRD is ready, set `specs/{slug}/state.json` to `phase: research`,
+`next: RPI research` so implementation can start."""
+    else:
+        method = f"""Act as the `{request.spec_agent}` agent. Write `specs/{slug}/prd.md`: the problem,
+scope, functional requirements, and testable acceptance criteria for this request."""
+    return f"""You are working in an isolated clone of {repo}. Write a specification for the
+operator request below so that a separate agent can implement it in code next.
+
+{method}
+
+The operator request is the authoritative input. Read the existing code so the spec fits it.
+Where the request is silent on a detail that does not change the outcome, choose the simplest
+behaviour that fits the code and list it under Assumptions so a reviewer can see it. Record a
+blocker in `specs/{slug}/state.json` only when the request is contradictory or impossible.
+
+Limits enforced by the controller; a change outside them stops the run:
+- Change only files under `specs/{slug}/`. Do not write product code or tests yet.
+- `{item.path}` must exist when you finish.
+- Do not push, open pull requests, or contact GitHub.
+
+Finish with a short summary of the spec and its assumptions.
+
+Operator request:
+<<<
+{request.prompt}
+>>>
+"""
+
+
+def build_review_prompt(item: WorkItem, request: SpecRequest, diff: str) -> str:
+    """Ask an independent reviewer for a verdict on the tested candidate."""
+    if len(diff.encode()) > _MAX_REVIEW_DIFF:
+        diff = diff.encode()[:_MAX_REVIEW_DIFF].decode(errors="ignore") + "\n… [diff truncated]"
+    return f"""You are `{request.reviewer}`, an independent code reviewer. Do not modify any file,
+run formatters, or commit; the controller rejects a review that changes the workspace.
+
+Review the candidate change below against the specification `{item.path}` in this checkout.
+The controller already ran `{shlex.join(request.test_command)}` and it passed. Check that the
+change implements the specification in code, is correct, is tested, and stays in scope.
+
+End your reply with exactly one line `VERDICT: Complete` (ready to merge) or
+`VERDICT: Iterate` (must not merge), followed by a short bulleted list of findings.
+
+```diff
+{diff}
+```
+"""
+
+
+def parse_verdict(text: str) -> str:
+    """Return the last stated verdict; a missing verdict fails closed as Iterate."""
+    found = _VERDICT.findall(text)
+    return found[-1].capitalize() if found else "Iterate"
 
 
 def _record_sdk_activity(ledger: RunLedger, event: "SessionEvent") -> None:
@@ -309,8 +569,8 @@ class Transcript:
 
 
 def read_transcript(path: Path, limit: int = _TRANSCRIPT_ENTRIES + 1) -> list[dict[str, str]]:
-    """Return well-formed transcript entries, skipping a partially written final line."""
-    entries: list[dict[str, str]] = []
+    """Return the latest well-formed entries, skipping a partially written final line."""
+    entries: deque[dict[str, str]] = deque(maxlen=limit)
     try:
         with path.open(encoding="utf-8") as handle:
             for line in handle:
@@ -320,61 +580,90 @@ def read_transcript(path: Path, limit: int = _TRANSCRIPT_ENTRIES + 1) -> list[di
                     continue
                 if isinstance(entry, dict):
                     entries.append({key: str(entry.get(key, "")) for key in _TRANSCRIPT_KEYS})
-                if len(entries) >= limit:
-                    break
     except OSError:
         return []
-    return entries
+    return list(entries)
 
 
 _TRANSCRIPT_KEYS = ("time", "phase", "type", "title", "text")
 
 
+def _copilot_client() -> Any:
+    from copilot.client import CopilotClient
+
+    local_cli = Path(sys.prefix) / "copilot-cli/node_modules/.bin/copilot"
+    cli = os.environ.get("COPILOT_CLI_PATH") or (
+        str(local_cli) if local_cli.is_file() else "copilot"
+    )
+    # A cached CLI update can switch RPC protocols even with a pinned executable.
+    return CopilotClient({"cli_path": cli, "env": {**os.environ, "COPILOT_AUTO_UPDATE": "false"}})
+
+
+async def _start(client: Any) -> None:
+    try:
+        await client.start()
+    except (FileNotFoundError, ValueError, RuntimeError) as error:
+        raise PilotError(
+            f"Copilot CLI startup failed: {error}. "
+            "Check COPILOT_CLI_PATH and SDK compatibility. "
+            "For SDK 0.1.22 use @github/copilot@0.0.403."
+        ) from error
+
+
+def list_models() -> list[str]:
+    """Ask the Copilot CLI which models this account can use."""
+
+    async def fetch() -> list[str]:
+        client = _copilot_client()
+        try:
+            await _start(client)
+            return sorted({str(model.id) for model in await client.list_models() if model.id})
+        finally:
+            await client.stop()
+
+    return asyncio.run(fetch())
+
+
 class CopilotAgent:
-    """Run one budgeted Copilot SDK session with the DAH plugin loaded."""
+    """Run one budgeted Copilot SDK session with a plugin and an optional selected agent."""
 
     def __init__(
-        self, plugin_path: Path | None, *, model: str | None = None, timeout: float = 3600
+        self,
+        plugin_path: Path | None,
+        *,
+        model: str | None = None,
+        timeout: float = 3600,
+        agent: str | None = None,
+        activity: str | None = None,
     ) -> None:
         self.plugin_path = plugin_path
         self.model = model
         self.timeout = timeout
+        self.agent = agent
+        self.activity = activity or f"Running {agent or 'DAH RPI'} in Copilot"
 
     async def __call__(self, workspace: Path, prompt: str, budget: BudgetManager) -> str:
-        from copilot.client import CopilotClient
-
-        from .harness import load_harness_plugin
+        from .harness import load_plugin
 
         options: dict[str, object] = {"working_directory": str(workspace)}
         budget.ledger.record_spec_activity("step", "Starting Copilot session")
+        budget.ledger.record_spec_activity("actor", self.agent or "Default Copilot agent")
         if self.model:
             options["model"] = self.model
             budget.ledger.record_spec_activity("requested_model", self.model)
         if self.plugin_path is not None:
-            plugin = load_harness_plugin(self.plugin_path)
-            options.update(plugin.session_options())
+            plugin = load_plugin(self.plugin_path)
+            options.update(plugin.session_options(self.agent))
             budget.ledger.record_harness_loaded(
                 plugin_path=str(plugin.root),
                 agents=plugin.agent_names,
                 skills=plugin.skill_names,
             )
-        local_cli = Path(sys.prefix) / "copilot-cli/node_modules/.bin/copilot"
-        cli = os.environ.get("COPILOT_CLI_PATH") or (
-            str(local_cli) if local_cli.is_file() else "copilot"
-        )
-        # A cached CLI update can switch RPC protocols even with a pinned executable.
-        client: Any = CopilotClient(
-            {"cli_path": cli, "env": {**os.environ, "COPILOT_AUTO_UPDATE": "false"}}
-        )
+        elif self.agent:
+            raise PilotError(f"Agent {self.agent} needs a plugin; configure a plugin path")
+        client = _copilot_client()
         try:
-            try:
-                await client.start()
-            except (FileNotFoundError, ValueError, RuntimeError) as error:
-                raise PilotError(
-                    f"Copilot CLI startup failed: {error}. "
-                    "Check COPILOT_CLI_PATH and SDK compatibility. "
-                    "For SDK 0.1.22 use @github/copilot@0.0.403."
-                ) from error
+            await _start(client)
             session: Any = await client.create_session(options)
             try:
                 transcript = Transcript(
@@ -387,7 +676,7 @@ class CopilotAgent:
 
                 unsubscribe = session.on(observe)
                 try:
-                    budget.ledger.record_spec_activity("step", "Running DAH RPI in Copilot")
+                    budget.ledger.record_spec_activity("step", self.activity)
                     response = await budget.send_and_wait(session, prompt, timeout=self.timeout)
                 finally:
                     unsubscribe()
@@ -399,8 +688,74 @@ class CopilotAgent:
         return str(getattr(data, "content", data) or "")
 
 
+def copilot_factory(default_plugin: Path | None, default_model: str | None) -> AgentFactory:
+    """Build per-run Copilot agents from each request's plugin, agent and model."""
+
+    def build(request: SpecRequest, role: str) -> Agent:
+        name = {"review": request.reviewer, "spec": request.spec_agent}.get(role, request.agent)
+        activity = {
+            "review": f"Reviewing with {name} in Copilot",
+            "spec": f"Writing spec with {name} in Copilot",
+        }.get(role)
+        return CopilotAgent(
+            Path(request.plugin) if request.plugin else default_plugin,
+            model=request.model or default_model,
+            agent=name,
+            activity=activity,
+        )
+
+    return build
+
+
+def _spec_item(backlog: Backlog, repo: str, base: str, run_id: str) -> WorkItem:
+    item = backlog.get(run_id)
+    if (item.repo, item.lane, item.base) != (repo.casefold(), LANE, base):
+        raise PilotError("Run belongs to a different repository, branch, or lane")
+    return item
+
+
+@contextmanager
+def _spec_run_lock(backlog: Backlog, repo: str) -> Iterator[None]:
+    import fcntl
+
+    repository = quote(repo.casefold(), safe="")
+    lock_path = backlog.directory / f"spec-run-{repository}.lock"
+    with lock_path.open("a", encoding="utf-8") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise PilotError("Another spec run is already active for this repository") from error
+        yield
+
+
+def spec_cancellation_reason(state: LedgerSnapshot) -> str | None:
+    """Explain when publication evidence prevents cancelling a spec run."""
+    if state.pull_request_ids:
+        return "This run already published a draft PR. Manage the PR in GitHub."
+    if "pr_attempted" in state.checkpoints:
+        return "Draft PR outcome is uncertain. Reconcile it before taking other action."
+    if state.pending_publications:
+        return "Draft publication preparation has already started. Resume the run to finish it."
+    return None
+
+
+def cancel_spec_run(backlog: Backlog, repo: str, base: str, run_id: str) -> None:
+    """Cancel inactive work before publication without changing its ledger or workspace."""
+    with _spec_run_lock(backlog, repo):
+        item = _spec_item(backlog, repo, base, run_id)
+        if item.state == CANCELLED:
+            return
+        snapshot = RunLedger(run_id, directory=backlog.directory).restore()
+        if reason := spec_cancellation_reason(snapshot):
+            raise PilotError(reason)
+        if not backlog.cancel(run_id):
+            raise PilotError(f"Run {run_id} cannot be cancelled from state {item.state}.")
+
+
 class SpecRun:
-    """One spec, one isolated RPI execution, and at most one draft PR per run."""
+    """One spec, one isolated agent execution, and at most one PR per run."""
+
+    DAILY_MERGE_CAP = 10
 
     def __init__(
         self,
@@ -411,7 +766,14 @@ class SpecRun:
         budget: BudgetConfig,
         *,
         agent: Agent | None = None,
+        agent_factory: AgentFactory | None = None,
+        plugin_path: Path | None = None,
         test_timeout: float = 1800,
+        daily_merge_cap: int = DAILY_MERGE_CAP,
+        check_grace: float = 60,
+        check_timeout: float = 1800,
+        poll_interval: float = 15,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self.source = source.resolve()
         self.backlog = backlog
@@ -419,7 +781,14 @@ class SpecRun:
         self.base = base
         self.budget = budget
         self.agent = agent
+        self.agent_factory = agent_factory
+        self.plugin_path = plugin_path
         self.test_timeout = test_timeout
+        self.daily_merge_cap = daily_merge_cap
+        self.check_grace = check_grace
+        self.check_timeout = check_timeout
+        self.poll_interval = poll_interval
+        self.sleep = sleep
 
     @property
     def switch(self) -> str:
@@ -428,18 +797,75 @@ class SpecRun:
 
     def enqueue(
         self,
-        spec: str | Path,
+        spec: str | Path = "",
         *,
         allowed_paths: str | list[str] | tuple[str, ...],
         test_command: str | list[str] | tuple[str, ...],
         mode: str,
+        plugin: str | Path | None = None,
+        agent: str = DEFAULT_AGENT,
+        model: str = "",
+        require_code: bool = True,
+        auto_review: bool = False,
+        reviewer: str = DEFAULT_REVIEWER,
+        auto_merge: bool = False,
+        prompt: str = "",
+        spec_agent: str = DEFAULT_SPEC_AGENT,
+        approve_spec: bool = False,
     ) -> WorkItem:
-        """Snapshot the spec and run inputs without executing anything."""
+        """Snapshot the spec (or the prompt to write one from), run inputs and flow options.
+
+        With ``prompt``, ``spec`` is the new spec slug (derived from the prompt when blank) and
+        the run first asks ``spec_agent`` to write ``specs/<slug>/prd.md`` before implementing.
+        """
         if mode not in {"human", "autonomous"}:
             raise ValueError("Approval mode must be human or autonomous")
-        path, text = resolve_spec(self.source, spec)
+        if auto_merge and not auto_review:
+            raise PilotError("Auto-merge requires auto-review; enable auto-review first")
+        if auto_merge:
+            self._require_merge_permitted()
+        model = model.strip()
+        prompt = prompt.strip()
+        names = [("agent", agent), ("reviewer", reviewer), ("model", model)]
+        if prompt:
+            names.append(("spec agent", spec_agent))
+        for label, value in names:
+            if (value or label != "model") and not _NAME.fullmatch(value):
+                raise PilotError(f"Invalid {label} name {value!r}")
+        plugin_root = ""
+        if plugin or self.plugin_path:
+            from .harness import HarnessPluginError, load_plugin
+
+            try:
+                loaded = load_plugin(plugin or self.plugin_path)  # type: ignore[arg-type]
+                loaded.agent(agent)
+                if prompt:
+                    loaded.agent(spec_agent)
+                if auto_review:
+                    loaded.agent(reviewer)
+            except HarnessPluginError as error:
+                raise PilotError(str(error)) from error
+            plugin_root = str(loaded.root)
+        if prompt:
+            path, text = generated_spec_target(self.source, prompt, str(spec)), ""
+        elif not str(spec).strip():
+            raise PilotError("Choose a spec document or enter a prompt")
+        else:
+            path, text = resolve_spec(self.source, spec)
         request = SpecRequest(
-            text, parse_allowed_paths(allowed_paths), parse_test_command(test_command)
+            text,
+            parse_allowed_paths(allowed_paths),
+            parse_test_command(test_command),
+            plugin=plugin_root,
+            agent=agent,
+            model=model,
+            require_code=require_code,
+            auto_review=auto_review,
+            reviewer=reviewer,
+            auto_merge=auto_merge,
+            prompt=prompt,
+            spec_agent=spec_agent if prompt else DEFAULT_SPEC_AGENT,
+            approve_spec=approve_spec and bool(prompt),
         )
         base_sha = self.repo.get_branch(self.base).commit.sha
         if not _SHA.fullmatch(base_sha):
@@ -463,14 +889,20 @@ class SpecRun:
     def _blocked_run(self, item: WorkItem) -> RunLedger:
         ledger = self.ledger(item)
         state = ledger.restore()
+        review_pending = (
+            "candidate" in state.checkpoints
+            and "review" not in state.checkpoints
+            and SpecRequest.load(item.text).auto_review
+        )
         if (
             state.pull_request_ids
             or state.pending_publications
-            or {"candidate", "pr_attempted"}.intersection(state.checkpoints)
+            or "pr_attempted" in state.checkpoints
+            or ("candidate" in state.checkpoints and not review_pending)
             or not unresolved_usage_error(state)
         ):
             raise PilotError(
-                "Only usage-blocked runs without a candidate or publication can be recovered here."
+                "Only usage-blocked agent work before publication can be recovered here."
             )
         return ledger
 
@@ -478,19 +910,25 @@ class SpecRun:
         self, run_id: str, reservation_id: str, premium_requests: float, evidence: str
     ) -> None:
         """Record spend attested by the local operator against a specific call."""
-        item = self._item(run_id)
         with self._exclusive():
+            item = self._item(run_id)
             if self.backlog.replacement(run_id):
                 raise PilotError("This run has been superseded; use its replacement.")
             self._blocked_run(item).verify_usage(reservation_id, premium_requests, evidence)
 
     def resubmit(self, run_id: str) -> WorkItem:
-        """Queue one linked replacement with the saved spec and the current base."""
-        item = self._item(run_id)
+        """Queue one linked replacement for cancelled or usage-blocked work."""
         with self._exclusive():
+            item = _spec_item(self.backlog, self.repo.full_name, self.base, run_id)
             if replacement := self.backlog.replacement(run_id):
+                if replacement.state == CANCELLED:
+                    raise PilotError("Open the cancelled replacement to requeue its saved request.")
                 return replacement
-            self._blocked_run(item)
+            if item.state == CANCELLED:
+                if reason := spec_cancellation_reason(self.ledger(item).restore()):
+                    raise PilotError(reason)
+            else:
+                self._blocked_run(item)
             base_sha = self.repo.get_branch(self.base).commit.sha
             if not _SHA.fullmatch(base_sha):
                 raise PilotError("GitHub did not return a valid base commit SHA")
@@ -515,24 +953,14 @@ class SpecRun:
         return self.workspace(run_id) / TRANSCRIPT_NAME
 
     def _item(self, run_id: str) -> WorkItem:
-        item = self.backlog.get(run_id)
-        if (item.repo, item.lane, item.base) != (self.repo.full_name.casefold(), LANE, self.base):
-            raise PilotError("Run belongs to a different repository, branch, or lane")
+        item = _spec_item(self.backlog, self.repo.full_name, self.base, run_id)
+        if item.state == CANCELLED:
+            raise PilotError("This spec run was cancelled. Queue the spec again for a new run.")
         return item
 
     @contextmanager
     def _exclusive(self) -> Iterator[None]:
-        import fcntl
-
-        repository = quote(self.repo.full_name.casefold(), safe="")
-        lock_path = self.backlog.directory / f"spec-run-{repository}.lock"
-        with lock_path.open("a", encoding="utf-8") as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as error:
-                raise PilotError(
-                    "Another spec run is already active for this repository"
-                ) from error
+        with _spec_run_lock(self.backlog, self.repo.full_name):
             yield
 
     def _require_enabled(self) -> None:
@@ -554,10 +982,78 @@ class SpecRun:
                 "approving review; use human mode or add the rule"
             )
 
+    def _api(self, path: str) -> Any:
+        _, data = self.repo.requester.requestJsonAndCheck("GET", f"{self.repo.url}/{path}")
+        return data
+
+    def merge_policy_blocker(self) -> str | None:
+        """Explain why GitHub would refuse a token merge for lack of human approval, if it would.
+
+        GitHub never lets a token approve a PR its own identity opened, so a required
+        approving review blocks auto-merge unless this token's identity can bypass it.
+        """
+        branch = quote(self.base, safe="")
+        rules = self._api(f"rules/branches/{branch}")
+        rulesets: set[int] = set()
+        for rule in rules if isinstance(rules, list) else []:
+            parameters = rule.get("parameters") or {}
+            if rule.get("type") == "pull_request" and (
+                parameters.get("required_approving_review_count", 0) >= 1
+            ):
+                rulesets.add(int(rule.get("ruleset_id", 0)))
+        blocking = []
+        for ruleset_id in sorted(rulesets):
+            try:
+                ruleset = self._api(f"rulesets/{ruleset_id}") if ruleset_id else {}
+            except GithubException:
+                ruleset = {}
+            if ruleset.get("current_user_can_bypass") not in {
+                "always",
+                "pull_requests_only",
+                "exempt",
+            }:
+                blocking.append(str(ruleset.get("name") or ruleset_id or "unknown"))
+        if blocking:
+            return (
+                f"The {self.base} ruleset {', '.join(repr(n) for n in blocking)} requires an "
+                "approving review, and GitHub does not let this token approve its own PR. To "
+                "allow auto-merge, add the token's user or GitHub App as a bypass actor on that "
+                "ruleset (Settings → Rules → Rulesets → Bypass list, 'For pull requests only'), "
+                f"or remove the required approval for {self.base}. Otherwise turn off auto-merge "
+                "and merge after a human review."
+            )
+        try:
+            reviews = self._api(f"branches/{branch}/protection/required_pull_request_reviews")
+        except GithubException:
+            return None  # no classic rule, or the token cannot read it; merge reports refusals
+        if int(reviews.get("required_approving_review_count", 0) or 0) < 1:
+            return None
+        try:
+            enforced = bool(self._api(f"branches/{branch}/protection/enforce_admins")["enabled"])
+        except (GithubException, KeyError, TypeError):
+            enforced = True
+        permissions = getattr(self.repo, "permissions", None)
+        if not enforced and getattr(permissions, "admin", False) is True:
+            return None
+        return (
+            f"Classic branch protection on {self.base} requires an approving review, and "
+            "GitHub does not let this token approve its own PR. To allow auto-merge, remove "
+            "the required approval, or use an admin token with 'Do not allow bypassing the "
+            "above settings' turned off. Otherwise turn off auto-merge and merge after a "
+            "human review."
+        )
+
+    def _require_merge_permitted(self, ledger: RunLedger | None = None) -> None:
+        blocker = self.merge_policy_blocker()
+        if blocker:
+            if ledger is not None:
+                ledger.record_spec_activity("step", f"Auto-merge blocked: {blocker}")
+            raise PilotError(f"Auto-merge blocked: {blocker}")
+
     def approve(self, run_id: str, tree: str, *, approved: bool) -> None:
         """Record a decision for the exact pending tree."""
-        item = self._item(run_id)
         with self._exclusive():
+            item = self._item(run_id)
             ledger = self.ledger(item)
             snapshot = ledger.restore()
             if item.mode != "human" or snapshot.checkpoints.get("approval_pending") != tree:
@@ -568,21 +1064,62 @@ class SpecRun:
             if not approved:
                 shutil.rmtree(self.workspace(run_id) / "work", ignore_errors=True)
 
+    def approve_spec(self, run_id: str, tree: str, *, approved: bool) -> None:
+        """Record a decision on the exact generated spec before implementation starts."""
+        with self._exclusive():
+            item = self._item(run_id)
+            ledger = self.ledger(item)
+            snapshot = ledger.restore()
+            if snapshot.checkpoints.get("spec_approval_pending") != tree:
+                raise PilotError("No matching generated spec awaits approval")
+            if any(record.action == SPEC_APPROVAL for record in snapshot.approvals):
+                raise PilotError("The generated spec already has a recorded decision")
+            ledger.record_approval(action=SPEC_APPROVAL, approved=approved, actor="local-operator")
+            if not approved:
+                shutil.rmtree(self.workspace(run_id) / "work", ignore_errors=True)
+
+    def _spec_ready(
+        self, item: WorkItem, request: SpecRequest, ledger: RunLedger, budget: BudgetManager
+    ) -> bool:
+        """Write the spec from the prompt once, then honour the optional spec approval gate."""
+        snapshot = ledger.restore()
+        if any(a.action == SPEC_APPROVAL and not a.approved for a in snapshot.approvals):
+            raise PilotError("Human denied the generated spec; queue a refined prompt")
+        tree = snapshot.checkpoints.get("generated_spec")
+        if tree is None:
+            budget.begin_iteration()
+            tree = self._write_spec(item, budget)
+        else:
+            workspace = self.workspace(item.run_id) / "work"
+            if not workspace.is_dir() or self._snapshot_tree(workspace) != tree:
+                raise PilotError(
+                    "Saved workspace no longer matches the generated spec; queue the prompt again"
+                )
+        if not request.approve_spec:
+            return True
+        if any(a.action == SPEC_APPROVAL for a in ledger.restore().approvals):
+            return True
+        ledger.record_checkpoint("spec_approval_pending", tree)
+        ledger.record_spec_activity("step", "Waiting for spec approval")
+        return False
+
     def run(self, run_id: str) -> int | None:
         """Prepare, wait for a decision, publish, or reconcile without duplicate creation."""
-        item = self._item(run_id)
         with self._exclusive():
+            item = self._item(run_id)
             if self.backlog.replacement(run_id):
                 raise PilotError("This run has been superseded; use its replacement.")
             ledger = self.ledger(item)
             snapshot = ledger.restore()
-            if snapshot.pull_request_ids:
-                return int(snapshot.pull_request_ids[0])
+            request = SpecRequest.load(item.text)
             checkpoints = snapshot.checkpoints
-            branch = f"release-flow/spec-{run_id}"
             sha = checkpoints.get("candidate_sha")
+            if snapshot.pull_request_ids:
+                return self._finish(item, request, ledger, int(snapshot.pull_request_ids[0]))
+            branch = f"release-flow/spec-{run_id}"
             if "pr_attempted" in checkpoints:
-                return self._reconcile(item, ledger, branch, checkpoints["pr_attempted"], sha)
+                number = self._reconcile(item, ledger, branch, checkpoints["pr_attempted"], sha)
+                return self._finish(item, request, ledger, number)
             if any(a.action == _APPROVAL and not a.approved for a in snapshot.approvals):
                 raise PilotError("Human denied publication of this candidate")
 
@@ -595,16 +1132,26 @@ class SpecRun:
             else:
                 if self.repo.get_branch(self.base).commit.sha != item.base_sha:
                     raise PilotError("Base branch advanced; enqueue the spec again")
+                if request.auto_merge:
+                    self._require_merge_permitted(ledger)
+                generated = bool(request.prompt)
+                if generated:
+                    if not self._spec_ready(item, request, ledger, budget):
+                        return None
+                    self._require_enabled()
                 budget.begin_iteration()
                 ledger.record_checkpoint("spec", item.path)
-                candidate = self._prepare(item, budget)
+                candidate = self._prepare(item, budget, generated=generated)
                 ledger.record_checkpoint("candidate", json.dumps(asdict(candidate), sort_keys=True))
+            if request.auto_review and "review" not in ledger.restore().checkpoints:
+                self._review(item, request, candidate, budget)
 
             if not self._authorized(item, ledger, candidate):
                 ledger.record_spec_activity("step", "Waiting for candidate approval")
                 return None
             ledger.record_spec_activity("step", "Preparing draft publication")
-            if item.mode == "autonomous":
+            if item.mode == "autonomous" and not request.auto_merge:
+                # With auto-merge, the controller's AI review gate replaces the GitHub rule.
                 self.verify_review_rule()
             pending = ledger.restore().pending_publications
             reservation = (
@@ -637,7 +1184,135 @@ class SpecRun:
             )
             ledger.record_spec_activity("step", "Draft PR created")
             shutil.rmtree(self.workspace(run_id) / "work", ignore_errors=True)
-            return pr.number
+            return self._finish(item, request, ledger, pr.number)
+
+    def _finish(self, item: WorkItem, request: SpecRequest, ledger: RunLedger, number: int) -> int:
+        """Merge an existing PR when the run asked for auto-merge and the review passed."""
+        checkpoints = ledger.restore().checkpoints
+        if not request.auto_merge or "merged" in checkpoints:
+            return number
+        verdict = json.loads(checkpoints.get("review", "{}")).get("verdict")
+        if verdict != "Complete":
+            ledger.record_spec_activity(
+                "step", f"Auto-merge skipped: review verdict {verdict or 'missing'}"
+            )
+            return number
+        self._require_enabled()
+        self._merge(item, ledger, number, checkpoints["candidate_sha"])
+        return number
+
+    def _review(
+        self, item: WorkItem, request: SpecRequest, candidate: SpecCandidate, budget: BudgetManager
+    ) -> None:
+        workspace = self.workspace(item.run_id) / "work"
+        diff = self.patch_path(item.run_id).read_text(encoding="utf-8")
+        reviewer = self._agent(request, "review")
+        response = asyncio.run(
+            reviewer(workspace, build_review_prompt(item, request, diff), budget)
+        )
+        if self._snapshot_tree(workspace) != candidate.tree:
+            raise PilotError("The reviewer changed the workspace; reviews must be read-only")
+        verdict = parse_verdict(response)
+        review = {"reviewer": request.reviewer, "verdict": verdict, "findings": response[-4000:]}
+        budget.ledger.record_checkpoint("review", json.dumps(review, sort_keys=True))
+        budget.ledger.record_spec_activity("step", f"Review verdict: {verdict}")
+
+    def _merge_log(self) -> Path:
+        repository = quote(self.repo.full_name.casefold(), safe="")
+        return self.backlog.directory / f"auto-merges-{repository}.jsonl"
+
+    def _reserve_merge(self, item: WorkItem, number: int) -> None:
+        """Count merges in the last 24 hours; the slot is used even if the merge then fails."""
+        path = self._merge_log()
+        now = time.time()
+        recent = []
+        if path.is_file():
+            for line in path.read_text(encoding="utf-8").splitlines():
+                try:
+                    entry = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if now - float(entry.get("time", 0)) < 86400:
+                    recent.append(entry)
+        if any(entry.get("run_id") == item.run_id for entry in recent):
+            return
+        if len(recent) >= self.daily_merge_cap:
+            raise PilotError(
+                f"Daily auto-merge cap of {self.daily_merge_cap} reached; merge PR #{number} "
+                "manually or wait"
+            )
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"run_id": item.run_id, "pr": number, "time": now}) + "\n")
+
+    def _checks(self, sha: str) -> str:
+        commit = self.repo.get_commit(sha)
+        runs = list(commit.get_check_runs())
+        combined = commit.get_combined_status()
+        if not runs and not combined.statuses:
+            return "none"
+        if any(run.status != "completed" for run in runs):
+            return "pending"
+        if any(run.conclusion not in _PASSING for run in runs):
+            return "failure"
+        if combined.statuses and combined.state != "success":
+            return "pending" if combined.state == "pending" else "failure"
+        return "success"
+
+    def _wait_for_checks(self, ledger: RunLedger, sha: str) -> None:
+        """Require every reported check to pass; allow merge when the repo has none."""
+        ledger.record_spec_activity("step", "Waiting for GitHub checks")
+        started = time.monotonic()
+        while True:
+            state = self._checks(sha)
+            elapsed = time.monotonic() - started
+            if state == "success" or (state == "none" and elapsed >= self.check_grace):
+                return
+            if state == "failure":
+                raise PilotError("A GitHub check failed for the candidate; auto-merge stopped")
+            if elapsed >= self.check_timeout:
+                raise PilotError("GitHub checks did not finish in time; resume to wait again")
+            self.sleep(self.poll_interval)
+
+    def _merge(self, item: WorkItem, ledger: RunLedger, number: int, sha: str) -> None:
+        pr = self.repo.get_pull(number)
+        if pr.merged:
+            ledger.record_checkpoint("merged", pr.merge_commit_sha or sha)
+            return
+        if pr.head.sha != sha or pr.base.ref != self.base:
+            raise PilotError(f"PR #{number} no longer points at the reviewed candidate")
+        try:
+            if pr.draft:
+                ledger.record_spec_activity("step", "Marking PR ready for review")
+                pr.mark_ready_for_review()
+            self._require_merge_permitted(ledger)
+            self._wait_for_checks(ledger, sha)
+            self._require_enabled()
+            self._reserve_merge(item, number)
+            ledger.record_spec_activity("step", "Squash-merging PR")
+            status = pr.merge(
+                merge_method="squash",
+                sha=sha,
+                commit_title=f"feat: implement {spec_slug(item.path)} (#{number})",
+            )
+        except GithubException as error:
+            message = error.data.get("message") if isinstance(error.data, dict) else error.data
+            if re.search(r"approv|review", str(message), re.IGNORECASE):
+                reason = (
+                    f"GitHub requires a human approving review on PR #{number}: {message}. "
+                    "The PR stays open. Add the token's identity as a ruleset bypass actor or "
+                    f"remove the required approval for {self.base}, then resume; or approve "
+                    "and merge it yourself."
+                )
+                ledger.record_spec_activity("step", f"Auto-merge blocked: {reason}")
+                raise PilotError(f"Auto-merge blocked: {reason}") from error
+            raise PilotError(
+                f"GitHub refused auto-merge of PR #{number} (HTTP {error.status}): {message}. "
+                "Check branch rules and that the token can write pull requests and contents."
+            ) from error
+        if not status.merged:
+            raise PilotError(f"GitHub did not merge PR #{number}: {status.message}")
+        ledger.record_checkpoint("merged", status.sha or sha)
+        ledger.record_spec_activity("step", f"PR #{number} merged")
 
     def _git(self, workspace: Path, *args: str, timeout: float = 60) -> str:
         env = _isolated_environment(workspace.parent / "home")
@@ -658,10 +1333,102 @@ class SpecRun:
         self._git(workspace, "add", "--all")
         return self._git(workspace, "write-tree")
 
-    def _prepare(self, item: WorkItem, budget: BudgetManager) -> SpecCandidate:
+    def _agent(self, request: SpecRequest, role: str) -> Agent:
+        if self.agent_factory is not None:
+            return self.agent_factory(request, role)
         if self.agent is None:
-            raise PilotError("No agent is configured for spec runs")
+            raise PilotError("Set DAH_PLUGIN_PATH or --harness-plugin-path to run spec agents")
+        return self.agent
+
+    def _prepare(
+        self, item: WorkItem, budget: BudgetManager, *, generated: bool = False
+    ) -> SpecCandidate:
+        """Implement and test the spec; ``generated`` reuses the spec-stage workspace."""
         request = SpecRequest.load(item.text)
+        agent = self._agent(request, "implement")
+        if generated:
+            workspace = self.workspace(item.run_id) / "work"
+        else:
+            workspace = self._checkout(item, budget)
+            spec_file = workspace / item.path
+            if not spec_file.is_file() or spec_file.read_text(encoding="utf-8") != request.spec:
+                spec_file.parent.mkdir(parents=True, exist_ok=True)
+                spec_file.write_text(request.spec, encoding="utf-8")
+
+        prompt = build_prompt(self.repo.full_name, item, request)
+        summary = asyncio.run(agent(workspace, prompt, budget))
+        budget.ledger.record_checkpoint("agent_summary", summary[-4000:])
+
+        budget.ledger.record_spec_activity("step", "Checking candidate paths")
+        candidate = self._candidate(item, request, workspace)
+        budget.ledger.record_spec_activity("step", "Running validation command")
+        output = _run(
+            workspace, request.test_command, env=_test_environment(), timeout=self.test_timeout
+        )
+        if self._snapshot_tree(workspace) != candidate.tree:
+            raise PilotError("The test command changed tracked files; fix it to be read-only")
+        self.patch_path(item.run_id).write_text(
+            self._git(workspace, "diff", "--cached", "--no-renames", candidate.base),
+            encoding="utf-8",
+        )
+        evidence = self.workspace(item.run_id)
+        (evidence / "validation.txt").write_text(
+            f"Validation passed.\n\n{_excerpt(output, 8000)}", encoding="utf-8"
+        )
+        folder = Path("specs") / spec_slug(item.path)
+        for name in ("research.md", "plan.md", "log.md", "review.md"):
+            path = folder / name
+            if path.as_posix() in candidate.files and (workspace / path).is_file():
+                shutil.copyfile(workspace / path, evidence / name)
+        return candidate
+
+    def generated_spec_path(self, run_id: str) -> Path:
+        return self.backlog.directory / "spec-runs" / run_id / GENERATED_SPEC_NAME
+
+    def _write_spec(self, item: WorkItem, budget: BudgetManager) -> str:
+        """Have the spec agent write ``item.path`` from the prompt; return the spec tree."""
+        request = SpecRequest.load(item.text)
+        agent = self._agent(request, "spec")
+        workspace = self._checkout(item, budget)
+        summary = asyncio.run(
+            agent(workspace, build_spec_prompt(self.repo.full_name, item, request), budget)
+        )
+        budget.ledger.record_checkpoint("spec_summary", summary[-4000:])
+        budget.ledger.record_spec_activity("step", "Checking generated spec")
+        tree = self._snapshot_tree(workspace)
+        changes = self._git(
+            workspace, "diff", "--cached", "-z", "--name-only", "--no-renames", item.base_sha
+        ).split("\0")
+        folder = f"specs/{spec_slug(item.path)}/**"
+        for path in filter(None, changes):
+            if not _matches_path_pattern(path, folder):
+                raise PilotError(
+                    f"The spec agent changed {path}; the spec stage may change only {folder}"
+                )
+        spec_file = workspace / item.path
+        for component in (Path(item.path), *Path(item.path).parents[:-1]):
+            if (workspace / component).is_symlink():
+                raise PilotError("The generated spec path must not traverse a symlink")
+        if not spec_file.is_file():
+            raise PilotError(
+                f"The spec agent did not write {item.path}. Read the spec agent summary for its"
+                " blocker, then refine the prompt and queue it again"
+            )
+        data = spec_file.read_bytes()
+        if not data.strip() or len(data) > _MAX_SPEC_BYTES:
+            raise PilotError(f"The generated spec must be 1 byte to {_MAX_SPEC_BYTES} bytes")
+        try:
+            data.decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise PilotError("The generated spec is not UTF-8 text") from error
+        target = self.generated_spec_path(item.run_id)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        budget.ledger.record_checkpoint("generated_spec", tree)
+        budget.ledger.record_spec_activity("step", f"Spec written: {item.path}")
+        return tree
+
+    def _checkout(self, item: WorkItem, budget: BudgetManager) -> Path:
         budget.ledger.record_spec_activity("step", "Preparing isolated checkout")
         root = self.workspace(item.run_id)
         shutil.rmtree(root, ignore_errors=True)
@@ -694,31 +1461,10 @@ class SpecRun:
         self._git(workspace, "config", "user.email", "release-flow@users.noreply.github.com")
         (workspace / ".git/info").mkdir(parents=True, exist_ok=True)
         (workspace / ".git/info/exclude").write_text(".eval/\n", encoding="utf-8")
-        spec_file = workspace / item.path
         for component in (Path(item.path), *Path(item.path).parents[:-1]):
             if (workspace / component).is_symlink():
                 raise PilotError("Spec path in the base commit must not traverse a symlink")
-        if not spec_file.is_file() or spec_file.read_text(encoding="utf-8") != request.spec:
-            spec_file.parent.mkdir(parents=True, exist_ok=True)
-            spec_file.write_text(request.spec, encoding="utf-8")
-
-        if self.agent is None:
-            raise PilotError("Set DAH_PLUGIN_PATH or --harness-plugin-path to run the RPI agent")
-        prompt = build_prompt(self.repo.full_name, item, request)
-        summary = asyncio.run(self.agent(workspace, prompt, budget))
-        budget.ledger.record_checkpoint("agent_summary", summary[-4000:])
-
-        budget.ledger.record_spec_activity("step", "Checking candidate paths")
-        candidate = self._candidate(item, request, workspace)
-        budget.ledger.record_spec_activity("step", "Running validation command")
-        _run(workspace, request.test_command, env=_test_environment(), timeout=self.test_timeout)
-        if self._snapshot_tree(workspace) != candidate.tree:
-            raise PilotError("The test command changed tracked files; fix it to be read-only")
-        self.patch_path(item.run_id).write_text(
-            self._git(workspace, "diff", "--cached", "--no-renames", candidate.base),
-            encoding="utf-8",
-        )
-        return candidate
+        return workspace
 
     def _candidate(self, item: WorkItem, request: SpecRequest, workspace: Path) -> SpecCandidate:
         tree = self._snapshot_tree(workspace)
@@ -736,6 +1482,14 @@ class SpecRun:
                 raise PilotError(f"Change to protected path {path} blocks publication")
             if not any(_matches_path_pattern(path, pattern) for pattern in allowed):
                 raise PilotError(f"Change to {path} is outside the allowed paths")
+        if request.require_code and all(
+            path == item.path or _matches_path_pattern(path, "specs/**") for path in changes
+        ):
+            raise PilotError(
+                "The agent changed only specification files, but this run requires code. "
+                "Read the agent summary for its blocker, or queue a spec that can be "
+                "implemented in code"
+            )
         for entry in self._tree_entries(workspace, tree, changes, "-l"):
             meta, _ = entry.split("\t", 1)
             mode, kind, _, size = meta.split()
@@ -832,12 +1586,25 @@ class SpecRun:
         request = SpecRequest.load(item.text)
         files = "".join(f"- `{path}`\n" for path in candidate.files)
         lineage = f"- Replaces run: `{item.retry_of}`\n" if item.retry_of else ""
+        merge = (
+            "auto-merge (squash) after review and checks"
+            if request.auto_merge
+            else "draft only, human-owned merge"
+        )
+        review = ""
+        if raw := self.ledger(item).restore().checkpoints.get("review"):
+            data = json.loads(raw)
+            review = (
+                f"\n### Auto-review by `{data['reviewer']}`: {data['verdict']}\n\n"
+                f"{data['findings'][-3000:]}\n"
+            )
         return (
             f"{self._marker(item, sha)}\n\n## Spec run (DAH RPI)\n\n"
             f"- Spec: `{item.path}`\n- Refs: `{spec_slug(item.path)}`\n- Run ID: `{item.run_id}`\n"
             f"{lineage}- Base tested: `{candidate.base}`\n- Candidate: `{sha}` (tree `{candidate.tree}`)\n"
             f"- Test command passed: `{shlex.join(request.test_command)}`\n"
             f"- Allowed paths: `{', '.join(request.allowed_paths)}`\n"
-            f"- Approval: `{item.mode}`; draft only, human-owned merge.\n\n"
-            f"### Changed files\n\n{files}"
+            f"- Flow: {request.flow}\n"
+            f"- Approval: `{item.mode}`; {merge}.\n\n"
+            f"### Changed files\n\n{files}{review}"
         )

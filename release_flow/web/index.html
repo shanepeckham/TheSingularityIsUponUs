@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>Release Flow | Mission Control</title>
+  <link rel="stylesheet" href="/assets/mission-control.css">
+  <script defer src="/assets/mission-control.js"></script>
+</head>
+<body>
+  <a class="skip" href="#content">Skip to content</a>
+  <header class="topbar">
+    <a class="brand" href="#overview"><span class="mark" aria-hidden="true">RF</span> Release Flow</a>
+    <div class="target"><strong id="repo">Local operator</strong><span id="base"></span></div>
+    <p id="connection" class="muted" role="status">Connecting</p>
+    <button id="lane" type="button" disabled>Spec runs</button>
+    <a class="button primary" href="#new">New run</a>
+  </header>
+  <div class="shell">
+    <aside class="sidebar">
+      <nav aria-label="Main navigation">
+        <p class="eyebrow">Workspace</p>
+        <a href="#overview" id="nav-overview">Mission Control</a>
+        <a href="#runs" id="nav-runs">Runs</a>
+        <a href="#inbox" id="nav-inbox">Inbox <span id="inbox-count" class="count">0</span></a>
+        <p class="eyebrow">Tools</p>
+        <a href="/classic#docs-pilot">Docs pilot</a>
+        <a href="/classic">Classic dashboard</a>
+      </nav>
+      <p class="sidebar-note">Local controller<br>One active run at a time</p>
+    </aside>
+    <main id="content" tabindex="-1">
+      <div id="notice" role="status" hidden></div>
+      <div id="screen"><h1>Mission Control</h1><p>Loading saved runs.</p></div>
+      <noscript><p>Mission Control needs JavaScript. <a href="/classic">Open the classic dashboard</a>.</p></noscript>
+    </main>
+  </div>
+
+  <template id="create-template">
+    <div class="heading"><div><p class="eyebrow">Run setup</p><h1>New run</h1>
+      <p>Describe the outcome or start from an existing specification.</p></div></div>
+    <form id="create-form" class="panel form-stack">
+      <label>Workflow template
+        <select name="template">
+          <option value="prompt">Full SDLC from a prompt</option>
+          <option value="spec">Implement an existing spec</option>
+        </select>
+      </label>
+      <div id="prompt-fields" class="form-stack">
+        <label>What should be built?
+          <textarea name="prompt" rows="5" maxlength="32768" required
+            placeholder="Describe the change and how you’ll know it works."></textarea>
+        </label>
+        <label>Spec name <span class="muted">(optional)</span>
+          <input name="slug" pattern="[a-z0-9]+(-[a-z0-9]+)*" maxlength="60" placeholder="Derived from the prompt">
+        </label>
+      </div>
+      <div id="existing-fields" class="form-stack" hidden>
+        <label>Specification <input name="spec" list="available-specs" placeholder="specs/feature/prd.md">
+          <datalist id="available-specs"></datalist>
+        </label>
+        <div><button type="button" id="preview-spec">Preview spec</button></div>
+        <div id="spec-preview"></div>
+      </div>
+      <label>Autonomy preset
+        <select name="preset">
+          <option value="guided">Guided — approve the spec and candidate</option>
+          <option value="supervised">Supervised — approve the candidate</option>
+          <option value="autonomous">Autonomous — publish a draft if policy allows</option>
+        </select>
+      </label>
+      <p id="policy-summary" class="muted"></p>
+      <div class="fields">
+        <label>Agent plugin <select id="plugin" required></select></label>
+        <label>Implementing agent <select id="implementer" required></select></label>
+        <label>Model <input name="model" list="available-models" placeholder="Copilot default">
+          <datalist id="available-models"></datalist>
+        </label>
+      </div>
+      <details class="section">
+        <summary>Budget, tests and review policy</summary>
+        <div class="form-stack">
+          <div class="fields">
+            <label>Premium request limit <input name="premium" type="number" min="0" value="100" required></label>
+            <label>Runtime limit (minutes) <input name="minutes" type="number" min="0" value="120" required></label>
+            <label>Draft PR quota <input name="quota" type="number" min="0" max="1" value="1" required></label>
+          </div>
+          <div class="fields">
+            <label id="author-field">Spec-writing agent <select name="spec_agent"></select></label>
+            <label>Review agent <select name="reviewer"></select></label>
+          </div>
+          <div class="options">
+            <label><input name="require_code" type="checkbox" value="1" checked> Require code changes</label>
+            <label id="spec-gate"><input name="approve_spec" type="checkbox" value="1" checked> Pause for spec approval</label>
+            <label><input name="auto_review" type="checkbox" value="1"> Run an independent agent review</label>
+            <label><input name="auto_merge" type="checkbox" value="1"> Auto-merge only after review and required checks</label>
+          </div>
+          <p id="detection" class="muted"></p>
+          <label>Allowed paths <span class="muted">(one glob per line)</span>
+            <textarea name="allowed" rows="3" required></textarea>
+          </label>
+          <label>Test command <input name="command" required placeholder="pytest -q"></label>
+        </div>
+      </details>
+      <div id="preflight" aria-live="polite"></div>
+      <div class="actions">
+        <button type="button" id="check-setup">Run preflight</button>
+        <button type="submit" value="queue">Queue run</button>
+        <button class="primary" type="submit" value="start" id="start-new">Start run</button>
+      </div>
+      <p id="start-hint" class="muted"></p>
+    </form>
+  </template>
+</body>
+</html>

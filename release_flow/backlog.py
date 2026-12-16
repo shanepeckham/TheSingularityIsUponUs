@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 _TASK_REF = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*/T-[0-9]{3,}\Z")
+CANCELLED = "cancelled"
 
 
 def validate_task_ref(value: str) -> str:
@@ -38,6 +39,22 @@ class WorkItem:
     retry_of: str | None = None
 
 
+class BacklogMissingError(sqlite3.DatabaseError):
+    """The backlog database vanished after it was opened."""
+
+
+@dataclass(frozen=True)
+class DashboardAttempt:
+    """Last scheduled operator attempt and its durable outcome."""
+
+    state: str
+    code: str
+    message: str
+    quota: int
+    minutes: int
+    premium: float
+
+
 class Backlog:
     """Deduplicate intake atomically and retain completed and interrupted work."""
 
@@ -45,7 +62,11 @@ class Backlog:
         self.directory = directory
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.path = directory / "backlog.sqlite3"
-        with closing(self._connect()) as db, db:
+        # Keep controller state out of the target checkout's git operations.
+        ignore = directory / ".gitignore"
+        if not ignore.exists():
+            ignore.write_text("*\n", encoding="utf-8")
+        with closing(self._connect(create=True)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             db.execute(
                 """
@@ -64,8 +85,21 @@ class Backlog:
             if not any(row["name"] == "retry_of" for row in db.execute("PRAGMA table_info(work)")):
                 db.execute("ALTER TABLE work ADD COLUMN retry_of TEXT")
             db.execute("CREATE UNIQUE INDEX IF NOT EXISTS work_retry_of ON work(retry_of)")
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS dashboard_attempt (
+                    run_id TEXT PRIMARY KEY, attempt_id TEXT NOT NULL, state TEXT NOT NULL,
+                    code TEXT NOT NULL, message TEXT NOT NULL, quota INTEGER NOT NULL,
+                    minutes INTEGER NOT NULL, premium REAL NOT NULL
+                )"""
+            )
 
-    def _connect(self) -> sqlite3.Connection:
+    def _connect(self, *, create: bool = False) -> sqlite3.Connection:
+        if not create and (not self.path.is_file() or self.path.stat().st_size == 0):
+            raise BacklogMissingError(
+                f"Release Flow state {self.path} was removed or emptied while running, for"
+                " example by git stash, clean, or pull in the target checkout. Restore it and"
+                " restart the dashboard."
+            )
         db = sqlite3.connect(self.path, timeout=5)
         db.row_factory = sqlite3.Row
         return db
@@ -131,6 +165,48 @@ class Backlog:
             row = db.execute("SELECT * FROM work WHERE retry_of=?", (run_id,)).fetchone()
         return self._item(row) if row is not None else None
 
+    def start_dashboard_attempt(
+        self, run_id: str, *, quota: int, minutes: int, premium: float
+    ) -> str:
+        """Record admission and the limits before dispatching to the worker."""
+        attempt_id = uuid.uuid4().hex
+        with closing(self._connect()) as db, db:
+            db.execute(
+                "INSERT OR REPLACE INTO dashboard_attempt VALUES (?, ?, 'active', '', '', ?, ?, ?)",
+                (run_id, attempt_id, quota, minutes, premium),
+            )
+        return attempt_id
+
+    def save_dashboard_limits(self, run_id: str, *, quota: int, minutes: int, premium: int) -> None:
+        """Store limits for a queued run without replacing a previous attempt."""
+        with closing(self._connect()) as db, db:
+            db.execute(
+                """INSERT INTO dashboard_attempt VALUES (?, '', 'queued', '', '', ?, ?, ?)
+                   ON CONFLICT(run_id) DO NOTHING""",
+                (run_id, quota, minutes, premium),
+            )
+
+    def finish_dashboard_attempt(
+        self, run_id: str, attempt_id: str, *, code: str, message: str
+    ) -> None:
+        """Settle an attempt without overwriting a newer attempt's record."""
+        with closing(self._connect()) as db, db:
+            db.execute(
+                """UPDATE dashboard_attempt SET state=?, code=?, message=?
+                   WHERE run_id=? AND attempt_id=?""",
+                ("failed" if code else "finished", code, message, run_id, attempt_id),
+            )
+
+    def dashboard_attempt(self, run_id: str) -> DashboardAttempt | None:
+        """Read the last known operator attempt, including its available limits."""
+        with closing(self._connect()) as db:
+            row = db.execute(
+                "SELECT state, code, message, quota, minutes, premium "
+                "FROM dashboard_attempt WHERE run_id=?",
+                (run_id,),
+            ).fetchone()
+        return DashboardAttempt(*row) if row is not None else None
+
     def get(self, run_id: str) -> WorkItem:
         """Return one durable run by its identifier."""
         with closing(self._connect()) as db:
@@ -162,6 +238,16 @@ class Backlog:
                 "UPDATE work SET state=?, execution_id=COALESCE(?, execution_id) "
                 "WHERE run_id=? AND state=?",
                 (state, execution_id, run_id, previous),
+            )
+            return cursor.rowcount == 1
+
+    def cancel(self, run_id: str) -> bool:
+        """Retain a queued entry but release its intake fingerprint for a fresh run."""
+        with closing(self._connect()) as db, db:
+            cursor = db.execute(
+                "UPDATE work SET state=?, fingerprint='cancelled:' || run_id "
+                "WHERE run_id=? AND state='queued'",
+                (CANCELLED, run_id),
             )
             return cursor.rowcount == 1
 

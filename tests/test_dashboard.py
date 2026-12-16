@@ -1,19 +1,24 @@
 """Verify the dashboard's local boundary and pilot wiring."""
 
 import json
+import re
+import shutil
 import subprocess
 from contextlib import contextmanager
 from http.client import HTTPConnection
 from threading import Event, Thread
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 from urllib.parse import urlencode
 
 import pytest
+from github import GithubException
 
 from release_flow.backlog import Backlog, WorkItem
 from release_flow.config import BudgetConfig
-from release_flow.dashboard import Dashboard, _stage_view, create_server
+from release_flow.dashboard import _STATUS_SCRIPT, Dashboard, _stage_view, create_server
+from release_flow.dashboard_api import MissionControl
 from release_flow.ledger import RunLedger
 from release_flow.pilot import LANE, PilotError
 from release_flow.spec_run import LANE as SPEC_LANE
@@ -27,7 +32,7 @@ def operator(tmp_path):
         thread = Thread(target=server.serve_forever)
         thread.start()
 
-        def request(path="/", fields=None, *, auth=True, **headers):
+        def request(path="/classic", fields=None, *, auth=True, **headers):
             connection = HTTPConnection("127.0.0.1", server.server_port, timeout=5)
             if auth:
                 headers["Authorization"] = dashboard.authorization.decode()
@@ -171,12 +176,12 @@ def test_enable_uses_existing_rules_gate_and_baseline_labels_unknowns(operator, 
     assert "<dt>Premium requests per accepted PR</dt><dd>Not measured</dd>" in page
 
 
-def _queue_spec(dashboard: Dashboard) -> WorkItem:
+def _queue_spec(dashboard: Dashboard, spec: str = "specs/feat/prd.md") -> WorkItem:
     request_text = json.dumps(
         {"spec": "<b>spec</b>", "allowed_paths": ["src/**"], "test_command": ["pytest", "-q"]}
     )
     return dashboard.backlog.enqueue(
-        dashboard.repo, request_text, lane=SPEC_LANE, path="specs/feat/prd.md", base="main"
+        dashboard.repo, request_text, lane=SPEC_LANE, path=spec, base="main"
     )
 
 
@@ -246,7 +251,7 @@ def test_given_paused_spec_lane_when_started_then_requires_enable_and_shows_lane
     try:
         assert request("/spec/enable", csrf)[0] == 303
         status, _, headers = request("/spec/run", fields)
-        assert status == 303 and headers["Location"] == "/#spec-runs"
+        assert status == 303 and headers["Location"] == "/classic#spec-runs"
         assert started.wait(2)
         spec_section, docs_section = request()[1].split('<section id="docs-pilot">', 1)
         assert "Spec runs · Enabled" in spec_section
@@ -275,6 +280,7 @@ def test_given_paused_spec_lane_when_publication_uncertain_then_reconciliation_i
 
     page = request()[1]
     assert "Spec runs · Paused" in page and ">Reconcile</button>" in page
+    assert 'action="/spec/cancel"' not in page
     fields = {"csrf": dashboard.token, "run_id": item.run_id, "quota": "1", "minutes": "5"}
     assert request("/spec/run", fields)[0] == 303
     dashboard.worker.submit(lambda: None).result(timeout=2)
@@ -324,14 +330,81 @@ def test_given_unresolved_usage_when_dashboard_reopens_then_spec_retry_is_blocke
     runner.assert_not_called()
 
 
-def test_given_blocked_run_when_resubmitted_then_dashboard_requires_new_budget(
+def test_given_call_in_flight_when_polling_then_run_shows_progress_not_a_blocker(operator):
+    dashboard, request = operator
+    older = _queue_spec(dashboard)
+    item = _queue_spec(dashboard, spec="specs/other/prd.md")
+    ledger = RunLedger(item.run_id, directory=dashboard.backlog.directory)
+    ledger.record_iteration_start()
+    ledger.record_spec_activity("step", "Running DAH RPI in Copilot")
+    _record_unsettled_call(ledger, settled_unknown=False)
+    assert request("/spec/enable", {"csrf": dashboard.token})[0] == 303
+    release = Event()
+    dashboard.jobs[SPEC_LANE] = (item.run_id, dashboard.worker.submit(release.wait, 5))
+    try:
+        page = request()[1]
+        assert page.index(f'id="run-{item.run_id}"') < page.index(f'id="run-{older.run_id}"')
+        assert "incomplete call reservation" not in page and "Re-submit blocked run" not in page
+        assert f'id="spec-start-{item.run_id}" hidden' in page
+        assert f'<span id="spec-evidence-{item.run_id}">Iterations started: 1.' in page
+        status = json.loads(request("/status")[1])
+        assert status["spec_running"] is True and status["spec_details"]["blocker"] == ""
+        assert status["spec_stages"][0] == "current"
+        assert status["spec_details"]["evidence"].startswith("Iterations started: 1.")
+    finally:
+        release.set()
+    dashboard.jobs[SPEC_LANE][1].result(timeout=2)
+    assert (
+        "incomplete call reservation"
+        in json.loads(request("/status")[1])["spec_details"]["blocker"]
+    )
+
+
+def test_given_past_blocked_spec_when_cancelled_then_dashboard_disables_run_actions(
     operator, monkeypatch
 ):
     dashboard, request = operator
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
     item = _queue_spec(dashboard)
-    _record_unsettled_call(
-        RunLedger(item.run_id, directory=dashboard.backlog.directory), settled_unknown=True
-    )
+    ledger = RunLedger(item.run_id, directory=dashboard.backlog.directory)
+    ledger.record_spec_activity("phase", "plan")
+    _record_unsettled_call(ledger, settled_unknown=True)
+    fields = {"csrf": dashboard.token, "run_id": item.run_id}
+
+    page = request()[1]
+    assert 'action="/spec/cancel"' in page and "Re-submit blocked run" in page
+    assert request("/spec/cancel", {**fields, "csrf": "wrong"})[0] == 403
+    assert request("/spec/cancel", fields)[0] == 303
+    assert request("/spec/enable", {"csrf": dashboard.token})[0] == 303
+
+    page = request()[1]
+    assert f'id="spec-stage-1-{item.run_id}" data-state="cancelled"' in page
+    assert "Cancelled. This run cannot be resumed." in page
+    assert "Previous blocker:" in page and "Missing SDK usage" in page
+    assert "Requeue saved request" in page
+    for action in ("cancel", "run", "verify-usage"):
+        assert f'action="/spec/{action}"' not in page
+    summary = json.loads(request(f"/api/runs/{item.run_id}")[1])
+    assert summary["resubmit"] and not summary["resume"] and not summary["reservations"]
+    status, body, _ = request("/spec/run", {**fields, "quota": "1", "minutes": "5"})
+    assert status == 400 and "was cancelled" in body
+    assert SPEC_LANE not in dashboard.jobs
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_given_blocked_or_cancelled_run_when_resubmitted_then_requires_new_budget(
+    operator, monkeypatch, cancelled
+):
+    dashboard, request = operator
+    item = _queue_spec(dashboard)
+    csrf = {"csrf": dashboard.token}
+    original = {**csrf, "run_id": item.run_id}
+    if cancelled:
+        assert request("/spec/cancel", original)[0] == 303
+    else:
+        _record_unsettled_call(
+            RunLedger(item.run_id, directory=dashboard.backlog.directory), settled_unknown=True
+        )
     repo = Mock(full_name=dashboard.repo)
     repo.get_branch.return_value = SimpleNamespace(commit=SimpleNamespace(sha="a" * 40))
 
@@ -342,10 +415,23 @@ def test_given_blocked_run_when_resubmitted_then_dashboard_requires_new_budget(
     monkeypatch.setattr(dashboard, "spec_runner", spec_runner)
     worker = Mock(return_value="started")
     monkeypatch.setattr(dashboard, "run_spec", worker)
-    csrf = {"csrf": dashboard.token}
-    assert request("/spec/resubmit", {**csrf, "run_id": item.run_id})[0] == 303
+    route = f"/api/runs/{item.run_id}"
+    assert json.loads(request(route)[1])["resubmit"] is True
+    assert request("/spec/resubmit", original)[0] == 303
     replacement = dashboard.backlog.replacement(item.run_id)
     assert replacement is not None
+    assert replacement.run_id != item.run_id and replacement.retry_of == item.run_id
+    assert (replacement.text, replacement.path, replacement.mode) == (
+        item.text,
+        item.path,
+        item.mode,
+    )
+    assert replacement.base_sha == "a" * 40
+    summary = json.loads(request(route)[1])
+    assert summary["replacement"] == replacement.run_id and not summary["resubmit"]
+    assert summary["status"] == ("cancelled" if cancelled else "superseded")
+    assert request("/spec/resubmit", original)[0] == 303
+    repo.get_branch.assert_called_once_with(dashboard.base)
     assert "Superseded by" in request()[1]
     assert request("/spec/enable", csrf)[0] == 303
     fields = {**csrf, "run_id": replacement.run_id, "quota": "1", "minutes": "120"}
@@ -381,6 +467,8 @@ def test_given_worker_failure_when_polling_then_status_reports_the_run_error(ope
         assert request("/spec/enable", csrf)[0] == 303
         assert request("/spec/run", fields)[0] == 303
         assert started.wait(2)
+        status, body, _ = request("/spec/cancel", {**csrf, "run_id": item.run_id})
+        assert status == 400 and "active spec run" in body
         status, body, headers = request("/status")
         assert status == 200 and headers["Cache-Control"] == "no-store"
         assert headers["Content-Type"] == "application/json; charset=utf-8"
@@ -406,6 +494,11 @@ def test_given_worker_failure_when_polling_then_status_reports_the_run_error(ope
     assert "stopped" not in status["docs"]
     assert status["spec_stages"][0] == "blocked"
 
+    assert request("/spec/cancel", {**csrf, "run_id": item.run_id})[0] == 303
+    status = json.loads(request("/status")[1])
+    assert status["spec"] == f"Spec run {item.run_id} cancelled."
+    assert status["spec_stages"][0] == "cancelled"
+
 
 def test_stage_view_follows_controller_steps_phase_and_publication(tmp_path):
     def stages(record):
@@ -413,9 +506,9 @@ def test_stage_view_follows_controller_steps_phase_and_publication(tmp_path):
         record(ledger)
         return _stage_view(ledger.restore())
 
-    assert stages(lambda ledger: None) == (["pending"] * 6, "Not started.")
+    assert stages(lambda ledger: None) == (["pending"] * 8, "Not started.")
     plan, note = stages(lambda ledger: ledger.record_spec_activity("phase", "plan"))
-    assert plan == ["done", "current"] + ["pending"] * 4 and note == "DAH reports phase: plan."
+    assert plan == ["done", "current"] + ["pending"] * 6 and note == "Agent reports phase: plan."
     testing, _ = stages(
         lambda ledger: ledger.record_spec_activity("step", "Running validation command")
     )
@@ -426,10 +519,32 @@ def test_stage_view_follows_controller_steps_phase_and_publication(tmp_path):
         if decision is not None:
             ledger.record_approval(action="publish_spec_draft", approved=decision, actor="owner")
 
-    assert stages(candidate)[0].index("current") == 4
+    def reviewing(ledger):
+        candidate(ledger)
+        ledger.record_spec_activity("step", "Reviewing with dah-reviewer in Copilot")
+
+    assert stages(reviewing)[0].index("current") == 4
+    assert stages(candidate)[0].index("current") == 5
     denied, note = stages(lambda ledger: candidate(ledger, False))
-    assert denied[4] == "blocked" and "denied" in note
-    assert stages(lambda ledger: candidate(ledger, True))[0].index("current") == 5
+    assert denied[5] == "blocked" and "denied" in note
+    assert stages(lambda ledger: candidate(ledger, True))[0].index("current") == 6
+
+    def published(ledger, step=None):
+        candidate(ledger, True)
+        ledger.record_pull_request("7")
+        if step:
+            ledger.record_spec_activity("step", step)
+
+    human, note = stages(published)
+    assert human[-1] == "pending" and human[-2] == "done" and "human-owned" in note
+    merging = stages(lambda ledger: published(ledger, "Waiting for GitHub checks"))[0]
+    assert merging.index("current") == 7
+
+    def merged(ledger):
+        published(ledger)
+        ledger.record_checkpoint("merged", "c" * 40)
+
+    assert stages(merged) == (["done"] * 8, "PR #7 merged.")
 
 
 def test_spec_card_shows_stage_graph_and_escaped_conversation_by_phase(operator):
@@ -475,6 +590,16 @@ def test_spec_picker_previews_target_markdown_and_rejects_outside_paths(operator
     assert '<option value="specs/feat/prd.md" selected>' in page
     assert "<pre># &lt;Feature&gt;\n</pre>" in page
     assert 'name="spec" list="spec-files" value="specs/feat/prd.md"' in page
+    assert '<textarea name="allowed"' in page and "</textarea>" in page
+    (dashboard.source / "src").mkdir()
+    (dashboard.source / "src/main.js").write_text("", encoding="utf-8")
+    (dashboard.source / "package.json").write_text(
+        '{"scripts": {"test": "node --test"}}', encoding="utf-8"
+    )
+    page = request("/classic")[1]
+    assert 'placeholder="src/**&#10;tests/**">src/**</textarea>' in page
+    assert 'name="command" value="npm test"' in page
+    assert "package.json scripts.test: node --test" in page
     for bad in ("../outside.md", "app.py"):
         page = request("/?" + urlencode({"preview": bad}))[1]
         assert f"Cannot preview {bad}" in page and "Preview ·" not in page
@@ -503,7 +628,7 @@ def test_queue_and_start_schedules_spec_run_only_when_spec_runs_are_allowed(oper
 
     dashboard.backlog.set_enabled(True, repo=dashboard.spec_switch)
     status, _, headers = request("/spec/enqueue", fields)
-    assert status == 303 and headers["Location"] == "/#spec-runs"
+    assert status == 303 and headers["Location"] == "/classic#spec-runs"
     dashboard.worker.submit(lambda: None).result(timeout=2)
     assert budgets == [item.run_id]
 
@@ -528,3 +653,391 @@ def test_given_checkout_moved_when_polling_then_status_explains_how_to_reconnect
     status, body, _ = request("/status")
     assert status == 409
     assert "Restart with --path" in json.loads(body)["error"]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs Node.js to run the page script")
+def test_status_poll_updates_the_spec_evidence_line():
+    harness = """
+var window = {location: {origin: "http://127.0.0.1:1"}};
+var elements = Object.fromEntries(["live-status", "spec-activity", "docs-activity"]
+    .map((id) => [id, {textContent: ""}]));
+elements["spec-evidence-r1"] = {textContent: "No execution recorded."};
+var document = {getElementById: (id) => elements[id] ?? null};
+var statuses = [1, 2].map((calls) => ({spec: "", docs: "", spec_run_id: "r1",
+    spec_details: {evidence: `Iterations started: 1. Agent calls recorded: ${calls}.`}}));
+var seen = [];
+globalThis.fetch = async () => ({ok: true, status: 200, json: async () => statuses[seen.length]});
+globalThis.setTimeout = (next) => {
+    seen.push(elements["spec-evidence-r1"].textContent);
+    if (seen.length < statuses.length) next(); else console.log(JSON.stringify(seen));
+};
+"""
+    result = subprocess.run(
+        ["node", "-e", harness + _STATUS_SCRIPT],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    )
+    assert json.loads(result.stdout) == [
+        "Iterations started: 1. Agent calls recorded: 1.",
+        "Iterations started: 1. Agent calls recorded: 2.",
+    ]
+
+
+def test_github_permission_failure_names_the_missing_token_grants(operator):
+    dashboard, _ = operator
+    item = _queue_spec(dashboard)
+
+    def refuse():
+        raise GithubException(403, {"message": "Resource not accessible by personal access token"})
+
+    dashboard.jobs[SPEC_LANE] = (item.run_id, dashboard.worker.submit(refuse))
+    dashboard.worker.submit(lambda: None).result(timeout=2)
+    assert dashboard.activity(SPEC_LANE) == (
+        f"Run {item.run_id} stopped: GitHub returned HTTP 403 (Resource not accessible by"
+        " personal access token). The GitHub token cannot write to this repository: grant it"
+        " Contents and Pull requests read and write, then select Start / resume."
+    )
+
+    def throttle():
+        raise GithubException(403, {"message": "API rate limit exceeded for user."})
+
+    dashboard.jobs[SPEC_LANE] = (item.run_id, dashboard.worker.submit(throttle))
+    dashboard.worker.submit(lambda: None).result(timeout=2)
+    assert dashboard.activity(SPEC_LANE) == (
+        f"Run {item.run_id} stopped: GitHub returned HTTP 403 (API rate limit exceeded for user.)."
+    )
+
+
+def test_spec_form_offers_installed_plugin_agents_and_posts_flow_options(operator, monkeypatch):
+    dashboard, request = operator
+    plugin = SimpleNamespace(
+        name="disciplined-ai-harness",
+        root=Path("/plugins/dah"),
+        agent_names=("dah-reviewer", "dah-rpi"),
+    )
+    monkeypatch.setattr(dashboard, "plugins", lambda: [plugin])
+    dashboard.models = ["gpt-5"]
+    page = request()[1]
+    assert '<option value="/plugins/dah::dah-rpi" selected>dah-rpi</option>' in page
+    assert "<option selected>dah-reviewer</option>" in page
+    assert '<option value="gpt-5">' in page and 'name="auto_merge"' in page
+
+    runner = Mock()
+
+    @contextmanager
+    def use_runner(budget=None):
+        yield runner
+
+    monkeypatch.setattr(dashboard, "spec_runner", use_runner)
+    fields = {"csrf": dashboard.token, "spec": "specs/feat/prd.md", "mode": "autonomous"}
+    fields |= {"allowed": "src/**", "command": "pytest -q", "agent": "/plugins/dah::dah-rpi"}
+    fields |= {"model": "gpt-5", "auto_review": "1", "reviewer": "dah-reviewer", "auto_merge": "1"}
+    assert request("/spec/enqueue", fields)[0] == 303
+    options = runner.enqueue.call_args.kwargs
+    assert (options["plugin"], options["agent"], options["model"]) == (
+        "/plugins/dah",
+        "dah-rpi",
+        "gpt-5",
+    )
+    assert options["auto_review"] and options["auto_merge"] and not options["require_code"]
+
+
+def test_prompt_form_posts_prompt_spec_agent_and_spec_gate(operator, monkeypatch):
+    dashboard, request = operator
+    plugin = SimpleNamespace(
+        name="dah", root=Path("/plugins/dah"), agent_names=("dah-prd-builder", "dah-rpi")
+    )
+    monkeypatch.setattr(dashboard, "plugins", lambda: [plugin])
+    page = request()[1]
+    assert 'name="prompt"' in page and "<option selected>dah-prd-builder</option>" in page
+    assert page.count('id="spec-models"') == 1
+
+    runner = Mock()
+
+    @contextmanager
+    def use_runner(budget=None):
+        yield runner
+
+    monkeypatch.setattr(dashboard, "spec_runner", use_runner)
+    fields = {"csrf": dashboard.token, "prompt": "Add dark mode", "slug": "dark-mode"}
+    fields |= {"spec_agent": "dah-prd-builder", "approve_spec": "1", "mode": "human"}
+    fields |= {"allowed": "src/**", "command": "pytest -q", "agent": "/plugins/dah::dah-rpi"}
+    form = page[page.index('name="prompt"') :]
+    form = form[: form.index("</form>")]
+    names = set(re.findall(r'name="([a-z_]+)"', form)) | {"csrf"}
+    fields |= {name: fields.get(name, "1") for name in names - {"start"}}
+    assert len(names) > 12  # the browser posts every field, including unticked defaults
+    assert request("/spec/enqueue", fields)[0] == 303
+    args, options = runner.enqueue.call_args
+    assert args == ("dark-mode",) and options["prompt"] == "Add dark mode"
+    assert options["spec_agent"] == "dah-prd-builder" and options["approve_spec"]
+
+
+def test_prompt_run_shows_spec_stage_and_spec_decision(operator, monkeypatch):
+    dashboard, request = operator
+    text = json.dumps(
+        {
+            "spec": "",
+            "allowed_paths": ["src/**"],
+            "test_command": ["pytest"],
+            "prompt": "Add <b>dark</b> mode",
+        }
+    )
+    item = dashboard.backlog.enqueue(
+        dashboard.repo,
+        text,
+        lane=SPEC_LANE,
+        path="specs/dark-mode/prd.md",
+        mode="human",
+        base=dashboard.base,
+        base_sha="a" * 40,
+    )
+    ledger = RunLedger(item.run_id, directory=dashboard.backlog.directory)
+    ledger.record_spec_activity("step", "Writing spec with dah-prd-builder in Copilot")
+    assert _stage_view(ledger.restore(), generated=True)[0][:2] == ["current", "pending"]
+    ledger.record_checkpoint("generated_spec", "t" * 40)
+    ledger.record_checkpoint("spec_approval_pending", "t" * 40)
+    states, note = _stage_view(ledger.restore(), generated=True)
+    assert states == ["current"] + ["pending"] * 8 and "spec approval" in note
+
+    page = request()[1]
+    assert f'id="spec-stage-0-{item.run_id}" data-state="current"' in page
+    assert "Approve spec" in page and "Add &lt;b&gt;dark&lt;/b&gt; mode" in page
+    runner = Mock()
+
+    @contextmanager
+    def use_runner(budget=None):
+        yield runner
+
+    monkeypatch.setattr(dashboard, "spec_runner", use_runner)
+    fields = {"csrf": dashboard.token, "run_id": item.run_id, "tree": "t" * 40}
+    fields |= {"decision": "approve", "stage": "spec"}
+    assert request("/spec/decide", fields)[0] == 303
+    runner.approve_spec.assert_called_once_with(item.run_id, "t" * 40, approved=True)
+    runner.approve.assert_not_called()
+
+    ledger.record_approval(action="implement_generated_spec", approved=True, actor="me")
+    assert _stage_view(ledger.restore(), generated=True)[0][:2] == ["done", "current"]
+
+
+def test_given_saved_spec_gate_when_opening_mission_control_then_exposes_review_evidence(
+    operator, monkeypatch
+):
+    dashboard, request = operator
+    item = dashboard.backlog.enqueue(
+        dashboard.repo,
+        json.dumps(
+            {
+                "spec": "",
+                "prompt": "Make <em>dark</em> mode",
+                "allowed_paths": ["src/**"],
+                "test_command": ["pytest"],
+            }
+        ),
+        lane=SPEC_LANE,
+        path="specs/dark-mode/prd.md",
+        base=dashboard.base,
+    )
+    other = dashboard.backlog.enqueue(
+        dashboard.repo,
+        item.text,
+        lane=SPEC_LANE,
+        path=item.path,
+        base="other-branch",
+    )
+    ledger = RunLedger(item.run_id, directory=dashboard.backlog.directory)
+    for checkpoint in ("generated_spec", "spec_approval_pending"):
+        ledger.record_checkpoint(checkpoint, "a" * 40)
+    directory = dashboard.transcript(item.run_id).parent
+    directory.mkdir(parents=True)
+    (directory / "generated-spec.md").write_text("# Dark mode", encoding="utf-8")
+    dashboard.transcript(item.run_id).write_text(
+        '{"type":"subagent.started","title":"Started: researcher","phase":"research"}\n',
+        encoding="utf-8",
+    )
+
+    assert "mission-control.js" in request("/")[1]
+    assert request("/api/overview", auth=False)[0] == 401
+    assert request("/api/overview", Host="other.example")[0] == 403
+    runs = json.loads(request("/api/overview")[1])["runs"]
+    assert [run["id"] for run in runs] == [item.run_id]
+    assert runs[0]["status"] == "awaiting_spec" and runs[0]["attention"] and not runs[0]["resume"]
+    route = f"/api/runs/{item.run_id}"
+    data = json.loads(request(route)[1])
+    assert data["approval"] == {"stage": "spec", "tree": "a" * 40}
+    assert data["events"][0]["type"] == "subagent.started"
+    assert json.loads(request(f"{route}/artifacts/spec")[1])["text"] == "# Dark mode"
+    assert request(f"/api/runs/{other.run_id}/artifacts/spec")[0] == 404
+    assert request(f"{route}/artifacts/.env")[0] == 404
+    (directory / "candidate.patch").symlink_to(directory / "generated-spec.md")
+    assert request(f"{route}/artifacts/diff")[0] == 404
+
+    runner = Mock()
+
+    @contextmanager
+    def use_runner():
+        yield runner
+
+    monkeypatch.setattr(dashboard, "spec_runner", use_runner)
+    decision = {"run_id": item.run_id, "tree": "a" * 40, "decision": "approve", "stage": "spec"}
+    assert request("/api/spec/decide", {**decision, "csrf": "wrong"})[0] == 403
+    authorized = {**decision, "csrf": dashboard.token}
+    assert request("/api/spec/decide", authorized, Origin="http://other.example")[0] == 403
+    assert request("/api/spec/decide", authorized)[0] == 200
+    runner.approve_spec.assert_called_once_with(item.run_id, "a" * 40, approved=True)
+
+
+def test_given_failed_attempt_when_dashboard_reopens_then_keeps_reason_and_recovery(
+    operator, monkeypatch
+):
+    dashboard, request = operator
+    item = _queue_spec(dashboard)
+    later = _queue_spec(dashboard, "specs/later/prd.md")
+    started, release = Event(), Event()
+
+    def stop_run(run_id, budget):
+        started.set()
+        assert release.wait(5)
+        raise PilotError("Base branch advanced; enqueue the spec again")
+
+    monkeypatch.setattr(dashboard, "run_spec", stop_run)
+    fields = {
+        "csrf": dashboard.token,
+        "run_id": item.run_id,
+        "quota": "1",
+        "minutes": "13",
+        "premium": "9",
+    }
+    try:
+        assert request("/api/spec/enable", fields)[0] == 200
+        assert request("/api/spec/run", fields)[0] == 200
+        assert started.wait(2)
+        runs = json.loads(request("/api/overview")[1])["runs"]
+        assert [(run["id"], run["status"]) for run in runs] == [
+            (later.run_id, "queued"),
+            (item.run_id, "running"),
+        ]
+    finally:
+        release.set()
+    dashboard.worker.submit(lambda: None).result(timeout=2)
+
+    reopened = Dashboard(
+        dashboard.source, Backlog(dashboard.backlog.directory), dashboard.repo, dashboard.base
+    )
+    try:
+        run = MissionControl(reopened).run(item.run_id)
+        assert run["status"] == "blocked" and run["attention"]
+        assert "Base branch advanced" in run["reason"] and run["new_run"] and not run["resume"]
+        assert run["budget"]["limit"] == {"quota": 1, "minutes": 13, "premium": 9}
+    finally:
+        reopened.worker.shutdown()
+
+
+def test_given_prompt_and_limits_when_queued_via_api_then_preserves_operator_choices(
+    operator, monkeypatch
+):
+    dashboard, request = operator
+    item = dashboard.backlog.enqueue(
+        dashboard.repo,
+        '{"spec":"","prompt":"Build a widget","allowed_paths":["src/**"],'
+        '"test_command":["pytest"]}',
+        lane=SPEC_LANE,
+        path="specs/widget/prd.md",
+        base=dashboard.base,
+    )
+    runner = Mock()
+    runner.enqueue.return_value = item
+
+    @contextmanager
+    def use_runner(budget=None):
+        yield runner
+
+    monkeypatch.setattr(dashboard, "spec_runner", use_runner)
+    fields = {
+        "csrf": dashboard.token,
+        "prompt": "Build a widget",
+        "slug": "widget",
+        "allowed": "src/**",
+        "command": "pytest",
+        "mode": "human",
+        "approve_spec": "1",
+        "quota": "0",
+        "minutes": "12",
+        "premium": "8",
+        "agent": "/plugins/dah::dah-rpi",
+        "model": "chosen-model",
+    }
+    status, body, _ = request("/api/spec/enqueue", fields)
+    assert status == 200 and json.loads(body)["id"] == item.run_id
+    options = runner.enqueue.call_args.kwargs
+    assert options["approve_spec"] and options["model"] == "chosen-model"
+    run = json.loads(request(f"/api/runs/{item.run_id}")[1])
+    assert run["status"] == "queued" and run["budget"]["limit"] == {
+        "quota": 0,
+        "minutes": 12,
+        "premium": 8,
+    }
+
+
+def test_given_auto_merge_preflight_when_policy_blocks_then_reports_without_writes(
+    operator, monkeypatch
+):
+    dashboard, request = operator
+    subprocess.run(("git", "init", "-q"), cwd=dashboard.source, check=True)
+    subprocess.run(
+        (
+            "git",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-qm",
+            "base",
+            "--allow-empty",
+        ),
+        cwd=dashboard.source,
+        check=True,
+    )
+    head = subprocess.check_output(("git", "rev-parse", "HEAD"), cwd=dashboard.source, text=True)
+    plugin = SimpleNamespace(
+        name="DAH",
+        root=Path("/plugins/dah"),
+        agent_names=("dah-rpi", "dah-prd-builder", "dah-reviewer"),
+    )
+    monkeypatch.setattr(dashboard, "plugins", lambda: [plugin])
+    runner = Mock()
+    runner.repo.get_branch.return_value.commit.sha = head.strip()
+    runner.merge_policy_blocker.return_value = "An approving GitHub review is required."
+
+    @contextmanager
+    def use_runner():
+        yield runner
+
+    monkeypatch.setattr(dashboard, "spec_runner", use_runner)
+    status, body, _ = request(
+        "/api/preflight",
+        {
+            "csrf": dashboard.token,
+            "prompt": "Make a widget",
+            "allowed": "src/**",
+            "command": "does-not-exist",
+            "agent": "/plugins/dah::dah-rpi",
+            "mode": "autonomous",
+            "auto_review": "1",
+            "auto_merge": "1",
+            "quota": "1",
+            "minutes": "60",
+            "premium": "9",
+        },
+    )
+    checks = {check["name"]: check for check in json.loads(body)["checks"]}
+    assert status == 200 and checks["Base"]["state"] == "passed"
+    assert checks["Test command"]["state"] == "detected"
+    assert checks["Merge policy"]["detail"] == "An approving GitHub review is required."
+    assert checks["Merge policy"]["state"] == "failed"
+    assert checks["GitHub write access"]["state"] == "unverified"
+    runner.enqueue.assert_not_called()
+    runner.run.assert_not_called()
