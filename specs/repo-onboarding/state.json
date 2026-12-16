@@ -1,12 +1,12 @@
 {
   "slug": "repo-onboarding",
   "title": "Evidence-Driven Repository Onboarding and Autonomous Evolution",
-  "phase": "implement",
+  "phase": "review",
   "mode": "auto",
   "owner": "",
   "created": "2026-12-16",
-  "updated": "2026-12-16",
-  "next": "T-001",
+  "updated": "2026-12-17",
+  "next": "B-002 AC-028/SM-004 live DAH draft-PR run (needs owner approval); B-001 Python 3.10 suite",
   "decisions": [
     "DEC-001 scope everything",
     "DEC-002 targets 2027-03-31",
@@ -14,11 +14,16 @@
     "DEC-004 8 checks",
     "DEC-005 severity then evidence",
     "DEC-006 max 3 cycles",
-    "DEC-007..010 research"
+    "DEC-007..010 research",
+    "DEC-011 review verdict Blocked on AC-028"
   ],
-  "blockers": [],
+  "blockers": [
+    "B-001 Python 3.10 suite not run (package index unreachable)",
+    "B-002 AC-028 live DAH draft-PR run awaits owner approval"
+  ],
   "follow_ups": [
-    "Q-001 name third pilot repo (product owner)"
+    "Q-001 name third pilot repo (product owner)",
+    "RV-008..RV-011 optional nits"
   ],
   "dt": null,
   "guidance": "full"
