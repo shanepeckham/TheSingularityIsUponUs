@@ -61,7 +61,7 @@ exclusions listed in the BRD.
 
 - NFR-001 (BR-001, CON-005): Premium requests consumed per run <= the configured limit, default 100, measured by run ledger audit in tests.
 - NFR-002 (BR-003, BR-004, CON-005): Issues and pull requests raised in a run with a crash and restart <= the configured numbers, default 5 and 3, measured by a fault-injection test.
-- NFR-003 (BR-002, CON-005): Run wall-clock time <= the configured limit, default 120 minutes, measured by a controlled-clock test.
+- NFR-003 (BR-002, CON-005, DEC-011): Run active time <= the configured limit, default 120 minutes, measured by a controlled-clock test.
 
 ## Acceptance Criteria
 
@@ -103,4 +103,6 @@ None.
 ## Decisions
 
 Limits, runtime, permissions, and targets follow DEC-002 through DEC-005 in
-[research](research.md). This PRD is not approved.
+[research](research.md). DEC-011 in [plan](plan.md), decided by the owner, defines
+active time as recorded agent-call time from earlier attempts plus the current
+attempt; queueing, approval waits, and restarts do not count. This PRD is not approved.

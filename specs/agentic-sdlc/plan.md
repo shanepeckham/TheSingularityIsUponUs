@@ -53,7 +53,7 @@ publisher. Verify with the locked command used by the GitHub workflow.
 - DEC-008 (user): Bring F-004 forward, require locked CI and code-owner review, and pilot internal documentation drafts only. Keep merge human-owned, add an owner pause, and measure review wait, first-pass CI, rework, and premium requests per accepted PR before widening scope. Implementation: accept a DAH or human Markdown proposal as data; do not run a shell-capable agent in the unattended publisher.
 - DEC-009 (user): Build a local browser dashboard for the docs pilot only. Stop pauses new work and publication without cancelling an in-flight GitHub request.
 - DEC-010 (user): Add a spec-run lane: point at a spec document in a local target repository and run full DAH RPI through to a draft PR. Choose human or autonomous approval per run; set allowed paths and the test command per run in the dashboard or CLI; sending target code and spec context to the Copilot SDK model is accepted. Merge stays human-owned.
-- DEC-011 (user report, 2026-12-16; wording pending owner confirmation): The runtime cap (NFR-003) counts active time only. That means recorded agent-call time from earlier attempts plus the current attempt. Queueing, approval waits, and restarts do not count, because wall-clock time from the first ledger event exhausted a resumed run.
+- DEC-011 (decided by owner @shanepeckham, 2026-12-16; NFR-003 updated): The runtime cap (NFR-003) counts active time only. That means recorded agent-call time from earlier attempts plus the current attempt. Queueing, approval waits, and restarts do not count, because wall-clock time from the first ledger event exhausted a resumed run.
 
 ## Risks
 
