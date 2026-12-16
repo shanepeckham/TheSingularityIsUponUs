@@ -28,6 +28,23 @@ class BudgetLimitError(RuntimeError):
         self.limit_name = limit_name
 
 
+def unresolved_usage_error(snapshot: LedgerSnapshot) -> BudgetLimitError | None:
+    """Explain why a run with unsettled usage cannot start another agent call."""
+    if snapshot.pending_reservations:
+        return BudgetLimitError(
+            "incomplete_call",
+            "Budget admission stopped: an incomplete call reservation remains "
+            "in the ledger; usage cannot be safely determined.",
+        )
+    if snapshot.usage_unknown:
+        return BudgetLimitError(
+            "unknown_usage",
+            "Budget admission stopped: unknown usage for premium requests; "
+            "no further agent calls are allowed.",
+        )
+    return None
+
+
 class AgentSession(Protocol):
     """Minimum Copilot session surface needed for budget tracking."""
 
@@ -130,7 +147,8 @@ class BudgetManager:
     def begin_iteration(self) -> None:
         """Persist an iteration start after checking runtime and iteration caps."""
         snapshot = self.ledger.restore()
-        self._ensure_no_unresolved_usage(snapshot)
+        if error := unresolved_usage_error(snapshot):
+            raise error
         if snapshot.iteration_count + 1 > self.config.max_iterations:
             raise BudgetLimitError(
                 "max_iterations",
@@ -289,7 +307,8 @@ class BudgetManager:
         )
 
     def _ensure_admissible(self, snapshot: LedgerSnapshot, timeout: float) -> None:
-        self._ensure_no_unresolved_usage(snapshot)
+        if error := unresolved_usage_error(snapshot):
+            raise error
         if snapshot.premium_requests + self.PREMIUM_REQUEST_RESERVATION > (
             self.config.max_premium_requests
         ):
@@ -306,20 +325,6 @@ class BudgetManager:
                 f"(used {snapshot.agent_calls}, limit {self.config.max_agent_calls}).",
             )
         self._ensure_runtime(reservation_seconds=timeout)
-
-    def _ensure_no_unresolved_usage(self, snapshot: LedgerSnapshot) -> None:
-        if snapshot.pending_reservations:
-            raise BudgetLimitError(
-                "incomplete_call",
-                "Budget admission stopped: an incomplete call reservation remains "
-                "in the ledger; usage cannot be safely determined.",
-            )
-        if snapshot.usage_unknown:
-            raise BudgetLimitError(
-                "unknown_usage",
-                "Budget admission stopped: unknown usage for premium requests; "
-                "no further agent calls are allowed.",
-            )
 
     def _ensure_runtime(self, *, reservation_seconds: float) -> None:
         limit_seconds = self.config.max_runtime_minutes * 60

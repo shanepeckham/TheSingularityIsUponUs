@@ -241,7 +241,8 @@ def test_given_paused_spec_lane_when_started_then_requires_enable_and_shows_lane
 
     try:
         assert request("/spec/enable", csrf)[0] == 303
-        assert request("/spec/run", fields)[0] == 303
+        status, _, headers = request("/spec/run", fields)
+        assert status == 303 and headers["Location"] == "/#spec-runs"
         assert started.wait(2)
         spec_section, docs_section = request()[1].split('<section id="docs-pilot">', 1)
         assert "Spec runs · Enabled" in spec_section
@@ -262,9 +263,9 @@ def test_given_paused_spec_lane_when_publication_uncertain_then_reconciliation_i
 ):
     dashboard, request = operator
     item = _queue_spec(dashboard)
-    RunLedger(item.run_id, directory=dashboard.backlog.directory).record_checkpoint(
-        "pr_attempted", "pending"
-    )
+    ledger = RunLedger(item.run_id, directory=dashboard.backlog.directory)
+    _record_unsettled_call(ledger, settled_unknown=True)
+    ledger.record_checkpoint("pr_attempted", "pending")
     reconcile = Mock(return_value="Draft reconciled")
     monkeypatch.setattr(dashboard, "run_spec", reconcile)
 
@@ -275,6 +276,44 @@ def test_given_paused_spec_lane_when_publication_uncertain_then_reconciliation_i
     dashboard.worker.submit(lambda: None).result(timeout=2)
     assert "Draft reconciled" in request()[1]
     assert not dashboard.backlog.is_enabled(dashboard.spec_switch)
+
+
+def _record_unsettled_call(ledger: RunLedger, *, settled_unknown: bool) -> None:
+    ledger.record_reservation(
+        reservation_id="call-1", premium_requests=1, agent_calls=1, runtime_seconds=60
+    )
+    if settled_unknown:
+        ledger.record_unknown_usage(
+            reservation_id="call-1", agent_calls=1, runtime_seconds=30, reason="Missing SDK usage"
+        )
+
+
+@pytest.mark.parametrize(
+    ("settled_unknown", "reason"),
+    [(True, "unknown usage for premium requests"), (False, "incomplete call reservation")],
+)
+def test_given_unresolved_usage_when_dashboard_reopens_then_spec_retry_is_blocked(
+    operator, monkeypatch, settled_unknown, reason
+):
+    dashboard, request = operator
+    item = _queue_spec(dashboard)
+    ledger = RunLedger(item.run_id, directory=dashboard.backlog.directory)
+    _record_unsettled_call(ledger, settled_unknown=settled_unknown)
+    runner = Mock()
+    monkeypatch.setattr(dashboard, "run_spec", runner)
+    csrf = {"csrf": dashboard.token}
+    assert request("/spec/enable", csrf)[0] == 303
+
+    _, page, _ = request()
+    assert reason in page
+    assert "Increasing the budget" in page
+    assert f'id="spec-start-{item.run_id}" hidden' in page
+    fields = {**csrf, "run_id": item.run_id, "quota": "1", "minutes": "120", "premium": "1000"}
+    status, page, _ = request("/spec/run", fields)
+    assert status == 400
+    assert reason in page
+    assert SPEC_LANE not in dashboard.jobs
+    runner.assert_not_called()
 
 
 def test_given_worker_failure_when_polling_then_status_reports_the_run_error(operator, monkeypatch):
@@ -290,7 +329,8 @@ def test_given_worker_failure_when_polling_then_status_reports_the_run_error(ope
         ledger.record_spec_activity("agent", "Started: <reviewer>")
         started.set()
         assert finish.wait(5)
-        raise PilotError("Base branch advanced; enqueue the spec again.")
+        _record_unsettled_call(ledger, settled_unknown=True)
+        raise PilotError("The SDK did not report premium-request usage.")
 
     monkeypatch.setattr(dashboard, "run_spec", run_spec)
     csrf = {"csrf": dashboard.token}
@@ -309,16 +349,20 @@ def test_given_worker_failure_when_polling_then_status_reports_the_run_error(ope
         assert details["model"] == "reported-model"
         assert details["agent"] == "Started: <reviewer>"
         assert details["step"] == "Running DAH RPI in Copilot"
+        assert details["blocker"] == ""
         assert "Started: &lt;reviewer&gt;" in request()[1]
     finally:
         finish.set()
 
     dashboard.worker.submit(lambda: None).result(timeout=2)
     _, body, _ = request("/status")
-    assert json.loads(body)["spec"] == (
-        f"Run {item.run_id} stopped: Base branch advanced; enqueue the spec again."
+    status = json.loads(body)
+    assert (
+        status["spec"]
+        == f"Run {item.run_id} stopped: The SDK did not report premium-request usage."
     )
-    assert "stopped" not in json.loads(body)["docs"]
+    assert "unknown usage for premium requests" in status["spec_details"]["blocker"]
+    assert "stopped" not in status["docs"]
 
 
 def test_given_ledger_when_opening_fresh_dashboard_then_page_shows_recorded_attempts(operator):

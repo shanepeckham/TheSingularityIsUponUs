@@ -356,6 +356,10 @@ In the **Spec runs** section of the dashboard:
    unconfirmed until Copilot reports it, and work done by the main session
    does not necessarily produce subagent events. Saved activity remains
    visible after restarting the dashboard.
+   If the SDK does not report premium-request usage, the run card shows why
+   another attempt is blocked. Raising the budget does not resolve missing
+   usage. A blocked attempt can leave unvalidated edits in its isolated
+   checkout; those edits are not an approved candidate or draft PR.
 4. In human mode, inspect the candidate patch and the RPI summary, approve or
    deny, and resume to publish. Use **Refresh spec run status** to load new
    candidate details and PR links.

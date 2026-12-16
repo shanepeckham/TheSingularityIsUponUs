@@ -19,7 +19,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from github import Auth, Github, GithubException
 
 from .backlog import Backlog, WorkItem
-from .budget import BudgetLimitError
+from .budget import BudgetLimitError, unresolved_usage_error
 from .config import BudgetConfig
 from .harness import HarnessPluginError
 from .ledger import LedgerCorruptionError, LedgerSnapshot, RunLedger
@@ -54,6 +54,13 @@ async function updateStatus() {
         for (const [field, value] of Object.entries(status.spec_details ?? {})) {
             const id = `spec-${field}-${status.spec_run_id}`;
             if (document.getElementById(id)) setStatus(id, value);
+        }
+        if (status.spec_details) {
+            const blocked = Boolean(status.spec_details.blocker);
+            const blocker = document.getElementById(`spec-blocker-${status.spec_run_id}`);
+            const start = document.getElementById(`spec-start-${status.spec_run_id}`);
+            if (blocker) blocker.hidden = !blocked;
+            if (start) start.hidden = blocked;
         }
         setStatus("live-status",
             "Run status updates automatically. Refresh to load new candidate details or PR links.");
@@ -94,16 +101,33 @@ textarea { min-height: 10rem } pre { white-space: pre-wrap; overflow-wrap: anywh
 """
 
 
+def _spec_resume_error(state: LedgerSnapshot) -> BudgetLimitError | None:
+    if state.pull_request_ids or {"candidate", "pr_attempted"}.intersection(state.checkpoints):
+        return None  # Review, publication and reconciliation don't start an agent call.
+    return unresolved_usage_error(state)
+
+
 def _spec_details(state: LedgerSnapshot) -> dict[str, str]:
     activity = state.spec_activity
     model = activity.get("model")
     requested = activity.get("requested_model")
+    blocker = _spec_resume_error(state)
+    if blocker and blocker.limit_name == "incomplete_call":
+        explanation = (
+            "Another attempt is blocked by an incomplete call reservation. "
+            "If the call is still running, wait for it to finish."
+        )
+    else:
+        explanation = str(blocker) if blocker else ""
     return {
         "step": activity.get("step", "No step reported"),
         "model": model
         or (f"{requested} (requested; not yet reported)" if requested else "Not reported"),
         "agent": activity.get("agent", "No subagent event reported"),
         "recent": "\n".join(state.recent_spec_activity) or "No events recorded",
+        "blocker": (
+            f"{explanation} Increasing the budget will not clear this block." if explanation else ""
+        ),
     }
 
 
@@ -186,7 +210,7 @@ class Dashboard:
             else f"Spec run {run_id}: candidate prepared for human review."
         )
 
-    def schedule(self, run_id: str, lane: str, fields: dict[str, str]) -> str:
+    def schedule(self, run_id: str, lane: str, fields: dict[str, str]) -> None:
         item = self.backlog.get(run_id)
         if (item.repo, item.lane, item.base) != (self.repo.casefold(), lane, self.base):
             raise PilotError("Run does not belong to this dashboard.")
@@ -204,16 +228,22 @@ class Dashboard:
         with self.lock:
             if any(not future.done() for _, future in self.jobs.values()):
                 raise PilotError("A run is already active. Pause or wait for it to finish.")
-            if not self.backlog.is_enabled(switch):
+            enabled = self.backlog.is_enabled(switch)
+            if not is_docs or not enabled:
                 snapshot = RunLedger(run_id, directory=self.backlog.directory).restore()
-                if not snapshot.pull_request_ids and "pr_attempted" not in snapshot.checkpoints:
+                if (
+                    not enabled
+                    and not snapshot.pull_request_ids
+                    and "pr_attempted" not in snapshot.checkpoints
+                ):
                     if is_docs:
                         raise PilotError("Docs pilot is paused. Verify rules and enable it first.")
                     raise PilotError("Spec runs are paused. Choose Allow spec runs first.")
+                if not is_docs and (error := _spec_resume_error(snapshot)):
+                    raise error
             self.jobs[lane] = (run_id, self.worker.submit(task, run_id, budget))
-        return f"Run {run_id} scheduled. Watch its lane for progress."
 
-    def perform_spec(self, action: str, fields: dict[str, str]) -> str:
+    def perform_spec(self, action: str, fields: dict[str, str]) -> str | None:
         if action == "/spec/pause":
             with self.lock:
                 self.backlog.set_enabled(False, repo=self.spec_switch)
@@ -240,10 +270,11 @@ class Dashboard:
                 runner.approve(fields["run_id"], fields["tree"], approved=decision == "approve")
             return "Decision recorded. Resume the run to publish the approved candidate."
         if action == "/spec/run":
-            return self.schedule(fields["run_id"], SPEC_LANE, fields)
+            self.schedule(fields["run_id"], SPEC_LANE, fields)
+            return None
         raise PilotError("Unknown dashboard action.")
 
-    def perform(self, action: str, fields: dict[str, str]) -> str:
+    def perform(self, action: str, fields: dict[str, str]) -> str | None:
         if action.startswith("/spec/"):
             return self.perform_spec(action, fields)
         if action == "/pause":
@@ -280,7 +311,8 @@ class Dashboard:
                 pilot.approve(fields["run_id"], fields["tree"], approved=decision == "approve")
             return "Decision recorded. Approval does not publish; resume the run to proceed."
         if action == "/run":
-            return self.schedule(fields["run_id"], LANE, fields)
+            self.schedule(fields["run_id"], LANE, fields)
+            return None
         raise PilotError("Unknown dashboard action.")
 
     def activity(self, lane: str) -> str:
@@ -291,7 +323,11 @@ class Dashboard:
             return "No run started in this dashboard session."
         run_id, future = job
         if not future.done():
-            return f"Run {run_id} is in progress."
+            return (
+                f"Run {run_id} is in progress."
+                if future.running()
+                else f"Run {run_id} is waiting for the worker."
+            )
         error = future.exception()
         if error is None:
             return future.result()
@@ -391,15 +427,20 @@ class Dashboard:
         summary = state.checkpoints.get("agent_summary")
         if summary:
             details += f"<details><summary>RPI agent summary</summary><pre>{escape(summary)}</pre></details>"
-        if prefix == "/spec":
+        spec_card = prefix == "/spec"
+        hidden_start = ""
+        if spec_card:
             metadata = _spec_details(state)
             run_key = escape(item.run_id)
+            hidden_start = " hidden" if metadata["blocker"] else ""
+            hidden_blocker = "" if metadata["blocker"] else " hidden"
             details += f"""<div class="run-meta"><dl>
 <dt>Last reported step</dt><dd id="spec-step-{run_key}">{escape(metadata["step"])}</dd>
 <dt>Model</dt><dd id="spec-model-{run_key}">{escape(metadata["model"])}</dd>
 <dt>Latest subagent event</dt><dd id="spec-agent-{run_key}">{escape(metadata["agent"])}</dd>
 </dl><details><summary>Recent activity</summary>
-<pre id="spec-recent-{run_key}">{escape(metadata["recent"])}</pre></details></div>"""
+<pre id="spec-recent-{run_key}">{escape(metadata["recent"])}</pre></details>
+<p id="spec-blocker-{run_key}" class="notice" role="status"{hidden_blocker}>{escape(metadata["blocker"])}</p></div>"""
         evidence = (
             f"Iterations started: {state.iteration_count}. Agent calls recorded: {state.agent_calls}."
             if state.first_event_timestamp
@@ -426,6 +467,8 @@ class Dashboard:
                 "Reconcile" if attempted else "Start / resume",
                 hidden=identity,
             )
+            if spec_card:
+                run = f'<div id="spec-start-{escape(item.run_id)}"{hidden_start}>{run}</div>'
         return (
             f"<article><h3>{heading}</h3>"
             f"<p><code>{escape(item.path)}</code><br><small>Run {escape(item.run_id)}"
@@ -702,7 +745,11 @@ def create_server(dashboard: Dashboard, port: int) -> ThreadingHTTPServer:
                 self.send_page(escape(str(error)), 400)
                 return
             self.send_response(303)
-            self.send_header("Location", "/?" + urlencode({"notice": notice}))
+            if notice is None:
+                location = "/#spec-runs" if self.path == "/spec/run" else "/#docs-pilot"
+            else:
+                location = "/?" + urlencode({"notice": notice})
+            self.send_header("Location", location)
             self.end_headers()
 
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)

@@ -88,3 +88,9 @@
 
 - Change: Show the last controller step, SDK-reported model and latest subagent event in the spec-run card. Poll the current run and retain recent metadata in the ledger without copying message or tool payloads.
 - Checks: Targeted dashboard, ledger, spec-run and budget tests; SDK event fixtures only. No live job retry.
+
+## 2026-12-16 T-023
+
+- Change: Start redirects to live lane status instead of a static scheduling notice. Show persisted usage blockers before retrying and keep publication reconciliation available.
+- Evidence: The previous call recorded missing premium usage. The budget guard prevented a further iteration. No retry, usage override, or target-state change.
+- Checks: 40 targeted tests, Black, Ruff, mypy, and DAH strict. Headless Edge confirmed the blocker appeared and the retry form hid without a reload.

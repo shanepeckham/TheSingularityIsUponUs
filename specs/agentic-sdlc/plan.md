@@ -42,6 +42,7 @@ publisher. Verify with the locked command used by the GitHub workflow.
 - [x] T-020 (NFR-003, AC-021, DEC-011): Count only active runtime against the runtime cap, and show one state-aware spec-lane pause toggle. Verify: `pytest tests/test_budget.py tests/test_dashboard.py`. Depends: T-004, T-019.
 - [x] T-021 (AC-014, DEC-010): Start spec sessions with a compatible Copilot CLI. Verify: `pytest tests/test_spec_run.py` and a local handshake. Depends: T-017.
 - [x] T-022 (FR-014, DEC-010): Show saved spec-run steps, model and subagent events in live dashboard cards. Verify: spec-run and dashboard tests. Depends: T-019, T-021.
+- [x] T-023 (FR-004, AC-004): Show unresolved usage on spec cards and refuse retries before scheduling. Verify: dashboard, budget, and spec-run tests. Depends: T-022.
 
 ## Deferred
 
