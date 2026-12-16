@@ -7,6 +7,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -254,11 +255,25 @@ class TargetProfile:
     evidence: tuple[str, ...]
 
 
+def checkout_file(source: Path, path: str) -> Path | None:
+    """Return a checkout file only if it is regular, not a symlink, and inside the source."""
+    root = source.resolve()
+    file = root / path
+    try:
+        if not stat.S_ISREG(file.lstat().st_mode):
+            return None
+        file.resolve().relative_to(root)
+    except (OSError, ValueError):
+        return None
+    return file
+
+
 def _read_small(source: Path, path: str) -> str:
-    file = source / path
-    if not file.is_file() or file.stat().st_size > _MAX_SPEC_BYTES:
+    file = checkout_file(source, path)
+    if file is None or file.stat().st_size > _MAX_SPEC_BYTES:
         return ""
-    return file.read_text(encoding="utf-8", errors="replace")
+    with file.open("rb") as handle:
+        return handle.read(_MAX_SPEC_BYTES).decode("utf-8", errors="replace")
 
 
 def _detect_test_command(source: Path, files: list[str]) -> tuple[str, str]:

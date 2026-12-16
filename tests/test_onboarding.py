@@ -66,6 +66,23 @@ def agentaeology(tmp_path):
     )
 
 
+def test_onboarding_skips_symlinks_that_leave_the_checkout(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "ci.yml").write_text("steps:\n  - run: pytest --token=SUPERSECRET\n")
+    (outside / "workflows").mkdir()
+    (outside / "workflows/x.yml").write_text("steps:\n  - run: pytest --token=DIRSECRET\n")
+    repo = _repo(tmp_path / "repo", {"tests/test_a.py": "", "README.md": "hi\n"})
+    (repo / ".github/workflows").mkdir(parents=True)
+    (repo / ".github/workflows/ci.yml").symlink_to(outside / "ci.yml")
+    (repo / "ci").symlink_to(outside / "workflows", target_is_directory=True)
+    (repo / "zero").symlink_to("/dev/zero")
+    result = onboarding.assess(repo, tmp_path / "state", run_id="r")
+    assert "SECRET" not in repr(result.profile)
+    assert {".github/workflows/ci.yml", "zero"}.isdisjoint(result.profile.files)
+    assert all(not e.path.startswith(("ci/", "zero")) for e in result.store.evidence.values())
+
+
 def test_ci_parser_reads_single_line_and_block_steps_and_skips_installs():
     commands = onboarding.parse_ci_commands(AGENTAEOLOGY_CI, ".github/workflows/validate.yml")
     assert [command.command for command in commands] == [

@@ -176,11 +176,10 @@ class EvidenceStore:
         return tuple(self._findings.values())
 
     def add(self, path: str, content: bytes) -> Evidence:
-        item = Evidence(
-            "EV-" + hashlib.sha256(path.encode()).hexdigest()[:12],
-            path,
-            hashlib.sha256(content).hexdigest(),
-        )
+        return self.add_digest(path, hashlib.sha256(content).hexdigest())
+
+    def add_digest(self, path: str, sha256: str) -> Evidence:
+        item = Evidence("EV-" + hashlib.sha256(path.encode()).hexdigest()[:12], path, sha256)
         self.evidence[item.id] = item
         return item
 
@@ -355,10 +354,27 @@ def _runner(command: str) -> str:
 
 
 def target_files(source: Path) -> list[str]:
-    """List checkout files onboarding may read, excluding controller and vendored state."""
-    from .spec_run import _checkout_files
+    """List regular in-tree checkout files, excluding controller and vendored state."""
+    from .spec_run import _checkout_files, checkout_file
 
-    return [path for path in _checkout_files(source) if not _IGNORED.intersection(path.split("/"))]
+    return [
+        path
+        for path in _checkout_files(source)
+        if not _IGNORED.intersection(path.split("/")) and checkout_file(source, path) is not None
+    ]
+
+
+def file_digest(source: Path, path: str) -> str:
+    """Hash a checkout file in chunks; unsafe paths hash as empty content."""
+    from .spec_run import checkout_file
+
+    digest = hashlib.sha256()
+    file = checkout_file(source, path)
+    if file is not None:
+        with file.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1 << 16), b""):
+                digest.update(chunk)
+    return digest.hexdigest()
 
 
 def read_text(source: Path, path: str) -> str:
@@ -370,7 +386,7 @@ def read_text(source: Path, path: str) -> str:
 def _ci_commands(source: Path, path: str, memory: dict[str, list[str]] | None) -> list[CICommand]:
     if memory is None:
         return parse_ci_commands(read_text(source, path), path)
-    digest = hashlib.sha256((source / path).read_bytes()).hexdigest()
+    digest = file_digest(source, path)
     if digest not in memory:
         memory[digest] = [c.command for c in parse_ci_commands(read_text(source, path), path)]
     return [CICommand(command, path) for command in memory[digest]]
@@ -597,7 +613,7 @@ def assess(
     inventory = store.add(INVENTORY, "\n".join(profile.files).encode())
 
     def cite(paths: list[str]) -> tuple[str, ...]:
-        return tuple(store.add(path, (source / path).read_bytes()).id for path in paths)
+        return tuple(store.add_digest(path, file_digest(source, path)).id for path in paths)
 
     tests = [path for path in profile.files if _is_test_file(path)]
     results = []

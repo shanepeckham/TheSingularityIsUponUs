@@ -54,3 +54,8 @@
 
 - Change: Conflict findings no longer quote target CI text; spec_delivery fences finding text as untrusted data and neutralises embedded fences.
 - Checks: tests/test_onboarding.py + tests/test_spec_run.py 59 passed; failing first confirmed. Deviation: none.
+
+## 2026-12-17 T-011
+
+- Change: Checkout reads go through checkout_file, which skips symlinks, non-regular files, and paths that resolve outside the target; _read_small caps reads; evidence digests stream in chunks.
+- Checks: tests/test_onboarding.py + tests/test_spec_run.py 60 passed; failing first confirmed. Deviation: none.
