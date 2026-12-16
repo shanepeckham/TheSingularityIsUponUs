@@ -23,7 +23,7 @@ from .backlog import CANCELLED, Backlog, WorkItem
 from .budget import BudgetLimitError, unresolved_usage_error
 from .config import BudgetConfig
 from .dashboard_api import MissionControl, UnknownRun, explain_failure, operator_excerpt
-from .harness import HarnessPlugin, HarnessPluginError, discover_plugins
+from .harness import HARNESS_ADAPTERS, HarnessPlugin, HarnessPluginError, discover_plugins
 from .ledger import LedgerCorruptionError, LedgerSnapshot, RunLedger
 from .pilot import LANE, DocsPilot, PilotError
 from .pilot_metrics import collect_baseline
@@ -569,6 +569,7 @@ class Dashboard:
                 prompt=prompt,
                 spec_agent=fields.get("spec_agent") or DEFAULT_SPEC_AGENT,
                 approve_spec=fields.get("approve_spec") == "1",
+                harness=fields.get("harness") or None,
             )
         if start:
             budget = {
@@ -1096,6 +1097,13 @@ class Dashboard:
             '<label>Implementing agent <select name="agent">'
             + "".join(groups)
             + "</select></label>"
+            + '<label>Harness <select name="harness">'
+            '<option value="">From the selected plugin (DAH by default)</option>'
+            + "".join(
+                f'<option value="{escape(name)}">{escape(name)}</option>'
+                for name in sorted(HARNESS_ADAPTERS)
+            )
+            + "</select></label>"
             f'<label>Model (blank uses {default_model}) <input name="model" list="spec-models"'
             ' placeholder="e.g. claude-sonnet-4.5" autocomplete="off"></label>'
             + check.format(
@@ -1465,6 +1473,8 @@ def create_server(dashboard: Dashboard, port: int) -> ThreadingHTTPServer:
                     self.send_json(mission.overview())
                 elif url.path == "/api/setup":
                     self.send_json(mission.setup())
+                elif url.path == "/api/onboarding":
+                    self.send_json(mission.onboarding())
                 elif url.path == "/api/spec-preview":
                     path, text = resolve_spec(
                         dashboard.source, parse_qs(url.query).get("path", [""])[0]

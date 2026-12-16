@@ -330,3 +330,63 @@ def _validate_mcp_config(root: Path) -> None:
         raise HarnessPluginError(
             f"DAH MCP configuration is unsupported; expected the bundled local server in {path}"
         )
+
+
+@dataclass(frozen=True)
+class HarnessAdapter:
+    """How one harness asks its agents to deliver and to specify work."""
+
+    name: str
+
+    def delivery_workflow(self, agent: str, slug: str) -> str:
+        raise NotImplementedError
+
+    def spec_method(self, spec_agent: str, slug: str) -> str:
+        raise NotImplementedError
+
+
+class DahAdapter(HarnessAdapter):
+    """Disciplined AI Harness: RPI delivery and PRD-first specification."""
+
+    def delivery_workflow(self, agent: str, slug: str) -> str:
+        return f"""Use the Disciplined AI Harness RPI workflow in auto mode to deliver this specification:
+research, plan, implement with tests, and review. Keep DAH artifacts in `specs/{slug}/`
+(create it with `python3 -m dah new {slug}` if it does not exist) and cite `{slug}/T-###`
+task IDs in `log.md`."""
+
+    def spec_method(self, spec_agent: str, slug: str) -> str:
+        return f"""Use the Disciplined AI Harness PRD workflow. Scaffold the folder with
+`python3 -m dah new {slug} --with prd` if it does not exist, record the operator request
+verbatim in `specs/{slug}/inputs.md`, then draft `specs/{slug}/prd.md` with functional
+requirements, acceptance criteria and success measures. Run `python3 -m dah eval` and fix
+findings. When the PRD is ready, set `specs/{slug}/state.json` to `phase: research`,
+`next: RPI research` so implementation can start."""
+
+
+class GenericAdapter(HarnessAdapter):
+    """Any installed-plugin agent, instructed by role rather than by harness method."""
+
+    def delivery_workflow(self, agent: str, slug: str) -> str:
+        return f"""Act as the `{agent}` agent and deliver this specification end to end:
+understand it, plan the work, implement it with tests, and check your result. Keep any notes
+in `specs/{slug}/`."""
+
+    def spec_method(self, spec_agent: str, slug: str) -> str:
+        return f"""Act as the `{spec_agent}` agent. Write `specs/{slug}/prd.md`: the problem,
+scope, functional requirements, and testable acceptance criteria for this request."""
+
+
+DEFAULT_HARNESS = "dah"
+HARNESS_ADAPTERS: dict[str, HarnessAdapter] = {
+    "dah": DahAdapter("dah"),
+    "generic": GenericAdapter("generic"),
+}
+
+
+def harness_adapter(name: str) -> HarnessAdapter:
+    """Return the registered adapter or name the harnesses that exist."""
+    try:
+        return HARNESS_ADAPTERS[name]
+    except KeyError:
+        known = ", ".join(sorted(HARNESS_ADAPTERS))
+        raise HarnessPluginError(f"unknown harness {name!r}; choose one of: {known}") from None

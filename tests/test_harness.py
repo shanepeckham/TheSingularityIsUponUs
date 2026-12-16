@@ -170,3 +170,47 @@ def test_generic_plugin_discovery_and_selected_agent_prompt(tmp_path, monkeypatc
     assert "skill_directories" not in options and "dah" not in options.get("mcp_servers", {})
     with pytest.raises(HarnessPluginError, match="coder"):
         generic.agent("missing")
+
+
+def _prompts(request):
+    from release_flow.backlog import WorkItem
+    from release_flow.spec_run import build_prompt, build_spec_prompt
+
+    item = WorkItem(
+        "run", "o/r", "spec", "", "specs/feature/prd.md", "", "human", "", "", None, "queued", None
+    )
+    return build_prompt("o/r", item, request), build_spec_prompt("o/r", item, request)
+
+
+def test_registered_adapter_not_agent_prefix_chooses_prompt_method():
+    from release_flow.harness import HARNESS_ADAPTERS, harness_adapter
+    from release_flow.spec_run import SpecRequest
+
+    assert set(HARNESS_ADAPTERS) == {"dah", "generic"}
+    default = SpecRequest("x", ("src/**",), ("true",))
+    assert default.harness == "dah"
+    work, spec = _prompts(default)
+    assert "Disciplined AI Harness RPI workflow" in work and "dah new feature --with prd" in spec
+
+    renamed = SpecRequest("x", ("src/**",), ("true",), agent="rpi", spec_agent="prd", harness="dah")
+    work, spec = _prompts(renamed)
+    assert "Disciplined AI Harness RPI workflow" in work and "Disciplined AI Harness PRD" in spec
+
+    generic = SpecRequest(
+        "x", ("src/**",), ("true",), agent="dah-rpi", spec_agent="coder", harness="generic"
+    )
+    work, spec = _prompts(generic)
+    assert "Act as the `dah-rpi` agent" in work and "Disciplined AI Harness" not in work
+    assert "Act as the `coder` agent" in spec
+    with pytest.raises(HarnessPluginError, match="unknown harness"):
+        harness_adapter("other")
+
+
+def test_stored_requests_without_harness_keep_their_previous_prompts():
+    from release_flow.spec_run import SpecRequest
+
+    base = {"spec": "x", "allowed_paths": ["src/**"], "test_command": ["true"]}
+    assert SpecRequest.load(json.dumps(base)).harness == "dah"
+    legacy = SpecRequest.load(json.dumps({**base, "agent": "coder"}))
+    assert legacy.harness == "generic"
+    assert "Act as the `coder` agent" in _prompts(legacy)[0]

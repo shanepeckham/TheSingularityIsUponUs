@@ -7,6 +7,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -27,6 +28,7 @@ from .approval import _matches_path_pattern
 from .backlog import CANCELLED, Backlog, WorkItem
 from .budget import BudgetManager, unresolved_usage_error
 from .config import BudgetConfig
+from .harness import DEFAULT_HARNESS, HarnessPluginError, harness_adapter
 from .ledger import LedgerSnapshot, RunLedger
 from .pilot import PilotError, _isolated_environment, _run
 
@@ -79,11 +81,16 @@ class SpecRequest:
     prompt: str = ""
     spec_agent: str = DEFAULT_SPEC_AGENT
     approve_spec: bool = False
+    harness: str = DEFAULT_HARNESS
 
     @classmethod
     def load(cls, text: str) -> "SpecRequest":
         data = json.loads(text)
         options = {key: data[key] for key in _FLOW_OPTIONS if key in data}
+        if "harness" not in options:
+            # Requests stored before adapters existed chose the method by agent prefix.
+            agent = str(options.get("agent", DEFAULT_AGENT))
+            options["harness"] = "dah" if agent.startswith("dah-") else "generic"
         return cls(
             data["spec"], tuple(data["allowed_paths"]), tuple(data["test_command"]), **options
         )
@@ -114,6 +121,7 @@ _FLOW_OPTIONS = (
     "prompt",
     "spec_agent",
     "approve_spec",
+    "harness",
 )
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,99}\Z")
 _VERDICT = re.compile(r"^\W*VERDICT\W*:\W*(Complete|Iterate)\b", re.IGNORECASE | re.MULTILINE)
@@ -247,11 +255,25 @@ class TargetProfile:
     evidence: tuple[str, ...]
 
 
+def checkout_file(source: Path, path: str) -> Path | None:
+    """Return a checkout file only if it is regular, not a symlink, and inside the source."""
+    root = source.resolve()
+    file = root / path
+    try:
+        if not stat.S_ISREG(file.lstat().st_mode):
+            return None
+        file.resolve().relative_to(root)
+    except (OSError, ValueError):
+        return None
+    return file
+
+
 def _read_small(source: Path, path: str) -> str:
-    file = source / path
-    if not file.is_file() or file.stat().st_size > _MAX_SPEC_BYTES:
+    file = checkout_file(source, path)
+    if file is None or file.stat().st_size > _MAX_SPEC_BYTES:
         return ""
-    return file.read_text(encoding="utf-8", errors="replace")
+    with file.open("rb") as handle:
+        return handle.read(_MAX_SPEC_BYTES).decode("utf-8", errors="replace")
 
 
 def _detect_test_command(source: Path, files: list[str]) -> tuple[str, str]:
@@ -318,7 +340,11 @@ def inspect_target(source: Path) -> TargetProfile:
         if allowed
         else "No source folders detected; enter the globs the agent may change"
     )
-    return TargetProfile(command, allowed, (why, where))
+    from .onboarding import contract_evidence, profile_repository
+
+    return TargetProfile(
+        command, allowed, (why, where, *contract_evidence(profile_repository(source)))
+    )
 
 
 def parse_allowed_paths(value: str | list[str] | tuple[str, ...]) -> tuple[str, ...]:
@@ -350,15 +376,7 @@ def _test_environment() -> dict[str, str]:
 def build_prompt(repo: str, item: WorkItem, request: SpecRequest) -> str:
     """Ask the selected agent to deliver the spec within the owner's limits."""
     slug = spec_slug(item.path)
-    if request.agent.startswith("dah-"):
-        workflow = f"""Use the Disciplined AI Harness RPI workflow in auto mode to deliver this specification:
-research, plan, implement with tests, and review. Keep DAH artifacts in `specs/{slug}/`
-(create it with `python3 -m dah new {slug}` if it does not exist) and cite `{slug}/T-###`
-task IDs in `log.md`."""
-    else:
-        workflow = f"""Act as the `{request.agent}` agent and deliver this specification end to end:
-understand it, plan the work, implement it with tests, and check your result. Keep any notes
-in `specs/{slug}/`."""
+    workflow = harness_adapter(request.harness).delivery_workflow(request.agent, slug)
     code = (
         """
 Deliverable: working code. Implement the specification in the product source and tests
@@ -388,16 +406,7 @@ and stop instead of guessing. Finish with a short summary of changes and evidenc
 def build_spec_prompt(repo: str, item: WorkItem, request: SpecRequest) -> str:
     """Ask the spec author to turn the operator prompt into a testable spec, without code."""
     slug = spec_slug(item.path)
-    if request.spec_agent.startswith("dah-"):
-        method = f"""Use the Disciplined AI Harness PRD workflow. Scaffold the folder with
-`python3 -m dah new {slug} --with prd` if it does not exist, record the operator request
-verbatim in `specs/{slug}/inputs.md`, then draft `specs/{slug}/prd.md` with functional
-requirements, acceptance criteria and success measures. Run `python3 -m dah eval` and fix
-findings. When the PRD is ready, set `specs/{slug}/state.json` to `phase: research`,
-`next: RPI research` so implementation can start."""
-    else:
-        method = f"""Act as the `{request.spec_agent}` agent. Write `specs/{slug}/prd.md`: the problem,
-scope, functional requirements, and testable acceptance criteria for this request."""
+    method = harness_adapter(request.harness).spec_method(request.spec_agent, slug)
     return f"""You are working in an isolated clone of {repo}. Write a specification for the
 operator request below so that a separate agent can implement it in code next.
 
@@ -812,11 +821,15 @@ class SpecRun:
         prompt: str = "",
         spec_agent: str = DEFAULT_SPEC_AGENT,
         approve_spec: bool = False,
+        harness: str | None = None,
     ) -> WorkItem:
         """Snapshot the spec (or the prompt to write one from), run inputs and flow options.
 
         With ``prompt``, ``spec`` is the new spec slug (derived from the prompt when blank) and
         the run first asks ``spec_agent`` to write ``specs/<slug>/prd.md`` before implementing.
+
+        ``harness`` selects the prompt adapter; when omitted it is DAH unless the selected
+        plugin is a generic, non-DAH plugin.
         """
         if mode not in {"human", "autonomous"}:
             raise ValueError("Approval mode must be human or autonomous")
@@ -832,9 +845,9 @@ class SpecRun:
         for label, value in names:
             if (value or label != "model") and not _NAME.fullmatch(value):
                 raise PilotError(f"Invalid {label} name {value!r}")
-        plugin_root = ""
+        plugin_root, plugin_is_dah = "", True
         if plugin or self.plugin_path:
-            from .harness import HarnessPluginError, load_plugin
+            from .harness import load_plugin
 
             try:
                 loaded = load_plugin(plugin or self.plugin_path)  # type: ignore[arg-type]
@@ -845,7 +858,12 @@ class SpecRun:
                     loaded.agent(reviewer)
             except HarnessPluginError as error:
                 raise PilotError(str(error)) from error
-            plugin_root = str(loaded.root)
+            plugin_root, plugin_is_dah = str(loaded.root), loaded.dah
+        harness = harness or (DEFAULT_HARNESS if plugin_is_dah else "generic")
+        try:
+            harness_adapter(harness)
+        except HarnessPluginError as error:
+            raise PilotError(str(error)) from error
         if prompt:
             path, text = generated_spec_target(self.source, prompt, str(spec)), ""
         elif not str(spec).strip():
@@ -866,6 +884,7 @@ class SpecRun:
             prompt=prompt,
             spec_agent=spec_agent if prompt else DEFAULT_SPEC_AGENT,
             approve_spec=approve_spec and bool(prompt),
+            harness=harness,
         )
         base_sha = self.repo.get_branch(self.base).commit.sha
         if not _SHA.fullmatch(base_sha):

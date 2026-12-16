@@ -10,6 +10,7 @@ import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Mapping
 
 SCHEMA_VERSION = 1
 _RUN_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z")
@@ -31,12 +32,23 @@ _EVENT_TYPES = {
     "harness_loaded",
     "harness_load_failed",
     "spec_activity",
+    "onboarding",
 }
 SPEC_ACTIVITY_KINDS = frozenset({"step", "requested_model", "model", "agent", "phase", "actor"})
+ONBOARDING_STAGES = frozenset({"onboarding", "backlog", "delivery", "reassessment", "stop"})
 
 
 class LedgerCorruptionError(ValueError):
     """Raised when a ledger cannot be safely restored."""
+
+
+@dataclass(frozen=True)
+class OnboardingRecord:
+    """One onboarding loop stage: the cycle it ran in and the IDs it touched."""
+
+    stage: str
+    cycle: int
+    items: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -96,6 +108,7 @@ class LedgerSnapshot:
     checkpoints: dict[str, str] = field(default_factory=dict)
     spec_activity: dict[str, str] = field(default_factory=dict)
     recent_spec_activity: tuple[str, ...] = ()
+    onboarding: tuple[OnboardingRecord, ...] = ()
 
     @property
     def issue_count(self) -> int:
@@ -403,6 +416,17 @@ class RunLedger:
             if self.restore().spec_activity.get(kind) != label:
                 self._append_locked("spec_activity", {"kind": kind, "label": label})
 
+    def record_onboarding(self, event: Mapping[str, object]) -> None:
+        """Record one onboarding loop stage with its cycle and finding or run IDs."""
+        payload = {
+            "stage": event["stage"],
+            "cycle": event["cycle"],
+            "items": list(event["items"]),  # type: ignore[call-overload]
+        }
+        _validate_payload("onboarding", payload, self.path, 0)
+        with self._lock:
+            self._append_locked("onboarding", payload)
+
     def record_checkpoint(self, name: str, value: str) -> None:
         """Persist immutable recovery evidence before acting on it."""
         _validate_nonempty_text("checkpoint name", name)
@@ -461,12 +485,21 @@ class RunLedger:
         iteration_count = 0
         spec_activity: dict[str, str] = {}
         recent_spec_activity: list[str] = []
+        onboarding: list[OnboardingRecord] = []
 
         for event in self._events:
             if event.event_type == "iteration_started":
                 iteration_count += 1
                 spec_activity.clear()
                 recent_spec_activity.clear()
+            elif event.event_type == "onboarding":
+                onboarding.append(
+                    OnboardingRecord(
+                        str(event.payload["stage"]),
+                        int(event.payload["cycle"]),  # type: ignore[call-overload]
+                        tuple(event.payload["items"]),  # type: ignore[arg-type]
+                    )
+                )
             elif event.event_type == "spec_activity":
                 kind = _payload_text(event.payload, "kind")
                 label = _payload_text(event.payload, "label")
@@ -587,6 +620,7 @@ class RunLedger:
             checkpoints=checkpoints,
             spec_activity=spec_activity,
             recent_spec_activity=tuple(recent_spec_activity),
+            onboarding=tuple(onboarding),
         )
 
     def _ensure_pending_publication(self, action: str, reservation_id: str) -> None:
@@ -822,6 +856,7 @@ def _validate_payload(
         "harness_loaded": {"plugin_path", "agents", "skills"},
         "harness_load_failed": {"plugin_path", "reason"},
         "spec_activity": {"kind", "label"},
+        "onboarding": {"stage", "cycle", "items"},
     }[event_type]
     if set(payload) != expected_fields:
         raise LedgerCorruptionError(f"{path}:{sequence}: payload fields do not match event")
@@ -891,6 +926,14 @@ def _validate_payload(
         or not _is_nonempty_text(payload["label"])
     ):
         raise LedgerCorruptionError(f"{path}:{sequence}: invalid spec activity values")
+    elif event_type == "onboarding" and (
+        payload["stage"] not in ONBOARDING_STAGES
+        or type(payload["cycle"]) is not int
+        or payload["cycle"] < 0  # type: ignore[operator]
+        or not isinstance(payload["items"], list)
+        or not all(_is_nonempty_text(item) for item in payload["items"])
+    ):
+        raise LedgerCorruptionError(f"{path}:{sequence}: invalid onboarding values")
     elif event_type == "checkpoint" and (
         not _is_nonempty_text(payload["name"]) or not _is_nonempty_text(payload["value"])
     ):

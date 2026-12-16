@@ -1,0 +1,86 @@
+# Log: Repo Onboarding
+
+<!-- One entry per task, newest last:
+## YYYY-MM-DD T-001
+- Change: ... Checks: `<test>` failed first, then passed; `<command>` passed. Deviation: none or DEC-...
+-->
+
+## 2026-12-17 T-001
+
+- Change: Add read-only repository profiling from CI run steps, nested manifests, and conflicts with file-name discovery; inspect_target reports the contract.
+- Checks: `tests/test_onboarding.py` failed first (no module), then 5 passed; spec-run and dashboard suites pass; Black and Ruff clean. Deviation: none.
+
+## 2026-12-17 T-002
+
+- Change: Add an evidence store with SHA-256 digests and untrusted markers, citation and control-directive checks for findings, and specialist envelope validation that records rejection reasons (contracts adapted from Agentaeology, MIT).
+- Checks: `tests/test_onboarding.py` failed first, then 9 passed; Black and Ruff clean. Deviation: none.
+
+## 2026-12-17 T-003
+
+- Change: Add eight best-practice checks with severities, an assess entry point that stores digest-cited findings outside the target, self-onboarding, and pilot runs with the third pilot read from ONBOARDING_PILOT_REPO and skipped when empty.
+- Checks: `tests/test_onboarding.py` failed first, then 12 passed; Black and Ruff clean on changed files. Deviation: none.
+
+## 2026-12-17 T-004
+
+- Change: Rank validated findings by severity then evidence count and queue one onboarding-lane backlog item per finding; deterministic text keeps repeat runs from adding duplicates.
+- Checks: `tests/test_onboarding.py` failed first, then 14 passed with `tests/test_backlog.py`; Black and Ruff clean. Deviation: none.
+
+## 2026-12-17 T-005
+
+- Change: Keep repository memory keyed by evidence digest so unchanged CI files reuse parsed commands and only changed evidence is reassessed; record per-finding resolved outcomes after reassessment.
+- Checks: `tests/test_onboarding.py` failed first, then 16 passed; `tests/test_spec_run.py` 32 passed; Black and Ruff clean. Deviation: none.
+
+## 2026-12-17 T-006
+
+- Change: Move DAH and generic prompt methods into a registered HarnessAdapter set chosen by SpecRequest.harness (default DAH, generic for non-DAH plugins); legacy requests infer the harness from the stored agent; expose the choice in the dashboard, API, and CLI.
+- Checks: `tests/test_harness.py` failed first; harness, spec-run, dashboard, and pilot-CLI tests 77 passed; Black and Ruff clean. Deviation: none.
+
+## 2026-12-17 T-007
+
+- Change: Add a bounded loop (at most 3 cycles) that onboards, delivers the top queued finding through a SpecRun-backed deliverer with the selected harness, and reassesses; it stops on any budget or control refusal and refuses discovered commands that the owner has not confirmed.
+- Checks: `tests/test_onboarding.py` failed first, then 20 passed; Black, Ruff, and mypy clean for onboarding. Deviation: none.
+
+## 2026-12-17 T-008
+
+- Change: Add an `onboarding` ledger event (stage, cycle, items) with restore and validation, and `GET /api/onboarding`, which returns ranked findings with backlog state, the ranked backlog, the cycle count, and the stop reason.
+- Checks: 3 new tests failed first, then `tests/test_ledger.py`, `tests/test_onboarding.py`, and `tests/test_dashboard.py` passed (77); Black, Ruff, and mypy clean for the changed files. Deviation: the dashboard API test lives in `tests/test_onboarding.py`, not `tests/test_dashboard.py`, so it can reuse the onboarding fixture; it calls MissionControl directly.
+
+## 2026-12-17 T-009
+
+- Change: Add `release-flow onboard <path>`. It prints the profile, checks, and ranked findings without writing to the target, and refuses state directories inside the target. `--queue` queues findings, `--confirm-command` with `--owner` records confirmation, and `--loop --yes` delivers through SpecRun with the chosen harness while the spec lane is enabled. Document it in the README.
+- Checks: 3 CLI tests were added, and `tests/test_onboarding.py` passed (25). The full suite `pytest tests test_security.py` passed (334) on Python 3.12, and a real self-onboarding of Singularity left `git status` unchanged. Black and Ruff are clean for the changed lines. Deviation: NFR-004 is partly verified. Every changed module byte-compiles on Python 3.10.20, but the locked 3.10 suite could not install because files.pythonhosted.org was unreachable; blocker B-001.
+
+## 2026-12-17 T-010
+
+- Change: Conflict findings no longer quote target CI text; spec_delivery fences finding text as untrusted data and neutralises embedded fences.
+- Checks: tests/test_onboarding.py + tests/test_spec_run.py 59 passed; failing first confirmed. Deviation: none.
+
+## 2026-12-17 T-011
+
+- Change: Checkout reads go through checkout_file, which skips symlinks, non-regular files, and paths that resolve outside the target; _read_small caps reads; evidence digests stream in chunks.
+- Checks: tests/test_onboarding.py + tests/test_spec_run.py 60 passed; failing first confirmed. Deviation: none.
+
+## 2026-12-17 T-012
+
+- Change: spec_delivery raises AwaitingApproval when SpecRun.run opens no PR; the loop records the run ID, marks the item awaiting_approval, and stops; a failed backlog transition stops with backlog conflict.
+- Checks: tests/test_onboarding.py + tests/test_ledger.py 54 passed; failing first confirmed. Deviation: the backlog item moves to awaiting_approval (not left queued) so a rerun never starts a duplicate agent session.
+
+## 2026-12-17 T-013
+
+- Change: Budget and pilot refusals raised during delivery stop the loop with a stop event; the CLI adds a runtime budget control from BudgetConfig.max_runtime_minutes.
+- Checks: tests/test_onboarding.py 31 passed; failing first confirmed. Deviation: none.
+
+## 2026-12-17 T-014
+
+- Change: assess records rejected built-in findings via EvidenceStore.record_finding instead of aborting; loading saved state stays strict.
+- Checks: tests/test_onboarding.py 32 passed; failing first confirmed. Deviation: none.
+
+## 2026-12-17 T-015
+
+- Change: Loop ledger ID is onboarding-<target key> via loop_ledger_id(source); CLI and MissionControl.onboarding default use it.
+- Checks: test_onboarding, test_ledger, test_dashboard: 88 passed; failing first confirmed. Deviation: none.
+
+## 2026-12-17 T-016
+
+- Change: state_directory refuses a resolved state path equal to or inside the target, so assess, run_loop, and the dashboard all enforce it.
+- Checks: test_onboarding + test_dashboard 64 passed; failing first confirmed. Deviation: none.

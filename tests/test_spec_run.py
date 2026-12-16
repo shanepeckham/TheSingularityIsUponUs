@@ -803,3 +803,26 @@ def test_reviewer_that_edits_the_workspace_is_rejected(runner):
     with pytest.raises(PilotError, match="read-only"):
         runner.run(item.run_id)
     runner.repo.create_pull.assert_not_called()
+
+
+def test_enqueue_records_selected_harness_and_rejects_unknown_ones(runner):
+    with pytest.raises(PilotError, match="unknown harness"):
+        runner.enqueue(
+            "specs/feature/prd.md",
+            allowed_paths="src/**",
+            test_command=PASS,
+            mode="human",
+            harness="other",
+        )
+    item = runner.enqueue(
+        "specs/feature/prd.md",
+        allowed_paths="src/**",
+        test_command=PASS,
+        mode="human",
+        harness="generic",
+    )
+    assert spec_run.SpecRequest.load(item.text).harness == "generic"
+    default = runner.enqueue(
+        "specs/feature/prd.md", allowed_paths="docs/**", test_command=PASS, mode="human"
+    )
+    assert spec_run.SpecRequest.load(default.text).harness == "dah"

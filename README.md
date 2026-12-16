@@ -542,6 +542,51 @@ Safety notes:
   place of human approval is acceptable.
 - If the base branch advances or is missing locally, fetch it and queue again.
 
+## Repository onboarding
+
+`release-flow onboard` points Release Flow at a checkout. It reads the
+repository without writing to it, then reports:
+
+- the validation contract its CI declares (or `unknown` when CI declares none)
+- each nested project, with its own test count
+- conflicts between file-name discovery and CI
+- eight best-practice checks: CI workflow, reproducible install, automated
+  tests, contributor docs, license, security policy, dependency updates, and
+  code owners
+
+Each finding cites SHA-256-hashed evidence that is marked untrusted. Findings
+that cite no evidence, or that contain control directives, are rejected.
+
+```bash
+# Assess read-only; state lives in ./.release-flow, never in the target
+release-flow onboard ../other-repo
+
+# Queue the ranked findings (severity, then evidence count) as backlog items
+release-flow onboard ../other-repo --queue --repo owner/other-repo
+
+# The repository owner confirms the validation command before anything runs it
+release-flow onboard ../other-repo --owner alice \
+  --confirm-command "uv run --locked pytest -q"
+
+# Onboard, deliver the top finding through DAH, and reassess, at most 3 cycles
+release-flow onboard ../other-repo --loop --yes --repo owner/other-repo \
+  --test-command "uv run --locked pytest -q" --allowed-paths "docs/**,.github/**"
+```
+
+How the loop behaves:
+
+- It delivers each finding as a spec run from a prompt, using `--harness`
+  (`dah` by default, or `generic`).
+- It refuses to start without `--yes`, or when the test command has no
+  recorded owner confirmation.
+- It stops at the cycle limit, or when the spec lane is paused or any budget
+  control refuses.
+- It writes each stage to the `onboarding-loop` run ledger.
+  `GET /api/onboarding` on Mission Control returns the findings, ranked
+  backlog, and cycle count.
+- Repository memory skips CI files whose digest has not changed, and outcome
+  memory records whether each delivered finding was resolved.
+
 ---
 
 ## Operator Setup (Optional)

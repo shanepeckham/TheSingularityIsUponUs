@@ -15,7 +15,7 @@ from github import GithubException
 
 from .backlog import CANCELLED, WorkItem
 from .budget import BudgetLimitError
-from .harness import HarnessPluginError
+from .harness import DEFAULT_HARNESS, HARNESS_ADAPTERS, HarnessPluginError
 from .ledger import LedgerSnapshot, RunLedger
 from .pilot import PilotError
 from .spec_run import (
@@ -400,6 +400,40 @@ class MissionControl:
                 }
         raise UnknownRun("Saved artifact not found.")
 
+    def onboarding(self, loop_id: str | None = None) -> dict[str, object]:
+        """Summarize an onboarding loop: findings, ranked backlog, and cycle count."""
+        from .onboarding import LANE as ONBOARDING_LANE
+        from .onboarding import EvidenceStore, loop_ledger_id, rank_findings, state_directory
+
+        board = self.dashboard
+        loop_id = loop_id or loop_ledger_id(board.source)
+        try:
+            records = RunLedger(loop_id, directory=board.backlog.directory).restore().onboarding
+        except ValueError as error:
+            raise UnknownRun("Onboarding loop not found on this target.") from error
+        store = EvidenceStore.load(state_directory(board.backlog.directory, board.source))
+        states = {item.text: item.state for item in board.backlog.list(board.repo, ONBOARDING_LANE)}
+        ranked = next((r.items for r in reversed(records) if r.stage == "backlog"), ())
+        stop = next((r.items[0] for r in reversed(records) if r.stage == "stop" and r.items), "")
+        return {
+            "findings": [
+                {
+                    "id": finding.id,
+                    "severity": finding.severity,
+                    "text": finding.text,
+                    "evidence": list(finding.evidence_ids),
+                    "state": states.get(finding.text, ""),
+                }
+                for finding in rank_findings(store.findings)
+            ],
+            "backlog": list(ranked),
+            "cycles": max((r.cycle for r in records), default=0),
+            "stop_reason": stop,
+            "events": [
+                {"stage": r.stage, "cycle": r.cycle, "items": list(r.items)} for r in records
+            ],
+        }
+
     def setup(self) -> dict[str, object]:
         board = self.dashboard
         profile_error = ""
@@ -425,7 +459,9 @@ class MissionControl:
                 "agent": DEFAULT_AGENT,
                 "spec_agent": DEFAULT_SPEC_AGENT,
                 "reviewer": DEFAULT_REVIEWER,
+                "harness": DEFAULT_HARNESS,
             },
+            "harnesses": sorted(HARNESS_ADAPTERS),
             "plugins": [
                 {"name": plugin.name, "root": str(plugin.root), "agents": plugin.agent_names}
                 for plugin in board.plugins()

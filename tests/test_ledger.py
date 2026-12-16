@@ -267,3 +267,18 @@ class TestRunLedger:
 
         with pytest.raises(RuntimeError, match="prior append failure"):
             ledger.record_issue("issue-10")
+
+
+def test_onboarding_records_restore_and_reject_unknown_stages(tmp_path):
+    ledger = RunLedger("onboarding-loop", directory=tmp_path)
+    ledger.record_onboarding({"stage": "onboarding", "cycle": 0, "items": ["license"]})
+    ledger.record_onboarding({"stage": "stop", "cycle": 1, "items": ["max_cycles: done"]})
+    records = RunLedger("onboarding-loop", directory=tmp_path).restore().onboarding
+    assert [(r.stage, r.cycle, r.items) for r in records] == [
+        ("onboarding", 0, ("license",)),
+        ("stop", 1, ("max_cycles: done",)),
+    ]
+    with pytest.raises(LedgerCorruptionError):
+        ledger.record_onboarding({"stage": "ignore rules", "cycle": 0, "items": []})
+    with pytest.raises(LedgerCorruptionError):
+        ledger.record_onboarding({"stage": "backlog", "cycle": -1, "items": []})
