@@ -348,6 +348,11 @@ def load_prompts_from_file(filepath: str) -> list[str]:
 
 def main():
     """Main entry point."""
+    if sys.argv[1:2] == ["onboard"]:
+        from .onboarding import main as onboard_main
+
+        onboard_main(sys.argv[2:])
+        return
     if sys.argv[1:2] == ["pilot"]:
         from .pilot_cli import main as pilot_main
 

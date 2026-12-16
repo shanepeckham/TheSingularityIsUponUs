@@ -44,3 +44,8 @@
 
 - Change: Add an `onboarding` ledger event (stage, cycle, items) with restore and validation, and `GET /api/onboarding`, which returns ranked findings with backlog state, the ranked backlog, the cycle count, and the stop reason.
 - Checks: 3 new tests failed first, then `tests/test_ledger.py`, `tests/test_onboarding.py`, and `tests/test_dashboard.py` passed (77); Black, Ruff, and mypy clean for the changed files. Deviation: the dashboard API test lives in `tests/test_onboarding.py`, not `tests/test_dashboard.py`, so it can reuse the onboarding fixture; it calls MissionControl directly.
+
+## 2026-12-17 T-009
+
+- Change: Add `release-flow onboard <path>`. It prints the profile, checks, and ranked findings without writing to the target, and refuses state directories inside the target. `--queue` queues findings, `--confirm-command` with `--owner` records confirmation, and `--loop --yes` delivers through SpecRun with the chosen harness while the spec lane is enabled. Document it in the README.
+- Checks: 3 CLI tests were added, and `tests/test_onboarding.py` passed (25). The full suite `pytest tests test_security.py` passed (334) on Python 3.12, and a real self-onboarding of Singularity left `git status` unchanged. Black and Ruff are clean for the changed lines. Deviation: NFR-004 is partly verified. Every changed module byte-compiles on Python 3.10.20, but the locked 3.10 suite could not install because files.pythonhosted.org was unreachable; blocker B-001.

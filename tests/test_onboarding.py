@@ -441,3 +441,43 @@ def test_dashboard_api_summarizes_findings_ranked_backlog_and_cycles(agentaeolog
     assert summary["backlog"] == ranked
     assert [f["state"] for f in summary["findings"]][:2] == ["delivered", "delivered"]
     assert all(f["evidence"] for f in summary["findings"])
+
+
+def test_onboard_cli_prints_findings_queues_and_leaves_checkout_untouched(
+    agentaeology, tmp_path, capsys
+):
+    from release_flow.backlog import Backlog
+
+    before = _digests(agentaeology)
+    state = tmp_path / "state"
+    onboarding.main([str(agentaeology), "--state-dir", str(state), "--queue", "--repo", "o/a"])
+    out = capsys.readouterr().out
+    assert "Validation contract: declared" in out and "PYTHONPATH=src python -m unittest" in out
+    assert "[x] ci_workflow" in out and "[ ] dependency_updates" in out
+    queued = Backlog(state).list("o/a", "onboarding")
+    assert f"Findings ({len(queued)}):" in out and f"Queued {len(queued)} " in out
+    assert _digests(agentaeology) == before
+
+
+def test_onboard_cli_refuses_loop_without_explicit_confirmation(agentaeology, tmp_path, capsys):
+    state = tmp_path / "state"
+    command = "PYTHONPATH=src python -m unittest discover -s tests -v"
+    base = [str(agentaeology), "--state-dir", str(state), "--loop", "--repo", "o/a"]
+    loop = base + ["--test-command", command, "--allowed-paths", "docs/**"]
+    with pytest.raises(SystemExit):
+        onboarding.main(loop)
+    assert "--yes" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        onboarding.main([*loop, "--yes"])
+    assert onboarding.load_confirmations(state, agentaeology)["refusals"]
+    onboarding.main(
+        [str(agentaeology), "--state-dir", str(state), "--confirm-command", command, "--owner", "o"]
+    )
+    assert onboarding.load_confirmations(state, agentaeology)["confirmed"][0]["command"] == command
+
+
+def test_onboard_cli_refuses_state_inside_target(agentaeology, capsys):
+    with pytest.raises(SystemExit):
+        onboarding.main([str(agentaeology), "--state-dir", str(agentaeology / ".release-flow")])
+    assert "outside the target" in capsys.readouterr().err
+    assert not (agentaeology / ".release-flow").exists()

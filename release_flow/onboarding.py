@@ -875,3 +875,144 @@ def spec_delivery(
         return queued.run_id
 
     return deliver
+
+
+LOOP_LEDGER = "onboarding-loop"
+
+
+def format_result(result: OnboardingResult) -> str:
+    """Render a profile, its checks, and ranked findings as plain text."""
+    profile = result.profile
+    lines = [f"Repository: {profile.root}", f"Validation contract: {profile.contract}"]
+    lines += [f"  CI: {c.command} ({c.source})" for c in profile.ci_commands]
+    lines += [
+        f"  Project: {p.path or '.'} ({p.manifest}, {p.test_files} tests)" for p in profile.projects
+    ]
+    lines += [
+        f"  Conflict: discovery {c.suggested!r} ({c.suggested_source}) vs CI {c.declared!r}"
+        f" ({c.declared_source})"
+        for c in profile.conflicts
+    ]
+    lines.append("Checks:")
+    lines += [f"  [{'x' if c.passed else ' '}] {c.id} ({c.severity})" for c in result.checks]
+    findings = rank_findings(result.store.findings)
+    lines.append(f"Findings ({len(findings)}):")
+    lines += [f"  {f.severity:<6} {f.id}: {f.text}" for f in findings]
+    lines += [f"  Rejected {name}: {reason}" for name, reason in result.store.rejections]
+    return "\n".join(lines)
+
+
+def main(argv: list[str]) -> None:
+    """``release-flow onboard``: assess read-only, then optionally queue, confirm, or loop."""
+    import argparse
+    import sys
+
+    from .backlog import Backlog
+
+    parser = argparse.ArgumentParser(prog="release-flow onboard")
+    parser.add_argument("path", type=Path, help="Target checkout to onboard (read-only)")
+    parser.add_argument(
+        "--state-dir",
+        type=Path,
+        default=Path.cwd() / ".release-flow",
+        help="Controller state directory outside the target (default: ./.release-flow)",
+    )
+    parser.add_argument("--repo", help="Target GitHub repository in owner/name format")
+    parser.add_argument("--queue", action="store_true", help="Queue ranked findings as backlog")
+    parser.add_argument("--confirm-command", help="Record owner confirmation for this command")
+    parser.add_argument("--owner", help="Repository owner recording the confirmation")
+    parser.add_argument("--loop", action="store_true", help="Run onboard, deliver, reassess")
+    parser.add_argument("--yes", action="store_true", help="Explicitly confirm starting the loop")
+    parser.add_argument("--test-command", help="Owner-confirmed validation command for delivery")
+    parser.add_argument("--allowed-paths", help="Comma-separated globs delivery may change")
+    parser.add_argument("--approval-mode", choices=("human", "autonomous"), default="human")
+    parser.add_argument("--harness", default="dah", help="Delivery harness adapter (default: dah)")
+    parser.add_argument("--max-cycles", type=int, default=MAX_CYCLES)
+    parser.add_argument("--main-branch", default="main")
+    parser.add_argument("--plugin-path", type=Path, default=os.environ.get("DAH_PLUGIN_PATH"))
+    args = parser.parse_args(argv)
+
+    source = args.path.resolve()
+    state = args.state_dir.resolve()
+    try:
+        if not source.is_dir():
+            raise OnboardingError(f"Target checkout not found: {source}")
+        if state == source or source in state.parents:
+            raise OnboardingError("State directory must be outside the target checkout")
+        if args.confirm_command:
+            if not args.owner:
+                parser.error("--confirm-command needs --owner")
+            confirm_command(state, source, args.confirm_command, owner=args.owner)
+            print(f"Confirmed for {source}: {args.confirm_command}")
+            return
+        if args.loop:
+            _run_cli_loop(args, source, state)
+            return
+        result = assess(source, state, run_id="cli")
+        print(format_result(result))
+        if args.queue:
+            if not args.repo:
+                parser.error("--queue needs --repo OWNER/NAME")
+            items = enqueue_findings(Backlog(state), args.repo, result)
+            print(f"Queued {len(items)} onboarding backlog items for {args.repo}.")
+    except PilotError as error:
+        print(f"❌ {error}", file=sys.stderr)
+        raise SystemExit(1) from error
+
+
+def _run_cli_loop(args: Any, source: Path, state: Path) -> None:
+    from github import Auth, Github
+
+    from .backlog import Backlog
+    from .config import BudgetConfig
+    from .ledger import RunLedger
+    from .spec_run import LANE as SPEC_LANE
+    from .spec_run import SpecRun, copilot_factory
+
+    if not args.yes:
+        raise OnboardingError("Starting the loop needs explicit confirmation: add --yes")
+    if not (args.repo and args.test_command and args.allowed_paths):
+        raise OnboardingError("--loop needs --repo, --test-command, and --allowed-paths")
+    require_confirmation(state, source, args.test_command)
+    token = os.environ.get("GITHUB_TOKEN")
+    if not token:
+        raise OnboardingError("GITHUB_TOKEN must be set to deliver onboarding findings")
+    backlog = Backlog(state)
+    switch = f"{args.repo}#{SPEC_LANE}"
+
+    def spec_lane_enabled() -> None:
+        if not backlog.is_enabled(switch):
+            raise OnboardingError("Spec runs are paused; run 'release-flow pilot spec-enable'")
+
+    plugin = args.plugin_path.resolve() if args.plugin_path else None
+    with Github(auth=Auth.Token(token), retry=None, timeout=30) as client:
+        runner = SpecRun(
+            source,
+            backlog,
+            client.get_repo(args.repo),
+            args.main_branch,
+            BudgetConfig(max_issues=0, max_pull_requests=1),
+            agent_factory=copilot_factory(plugin, None),
+            plugin_path=plugin,
+        )
+        report = run_loop(
+            source,
+            state,
+            backlog,
+            args.repo,
+            test_command=args.test_command,
+            deliver=spec_delivery(
+                runner,
+                allowed_paths=args.allowed_paths,
+                test_command=args.test_command,
+                mode=args.approval_mode,
+                harness=args.harness,
+            ),
+            controls=[spec_lane_enabled],
+            max_cycles=args.max_cycles,
+            loop_id=LOOP_LEDGER,
+            record=RunLedger(LOOP_LEDGER, directory=state).record_onboarding,
+        )
+    for finding_id, run_id in report.deliveries:
+        print(f"Delivered {finding_id}: {run_id}")
+    print(f"Stopped after {report.cycles} cycles: {report.stop_reason}")
