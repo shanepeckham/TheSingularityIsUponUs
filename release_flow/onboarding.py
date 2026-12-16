@@ -196,6 +196,14 @@ class EvidenceStore:
         self._findings[finding.id] = validate_finding(finding, self.evidence)
         return finding
 
+    def record_finding(self, finding: Finding, *, source: str) -> Finding | None:
+        """Add a finding, or record why validation rejected it without aborting the run."""
+        try:
+            return self.add_finding(finding)
+        except OnboardingError as error:
+            self.rejections.append((source, str(error)))
+            return None
+
     def merge_specialist(
         self, output: object, *, run_id: str, specialist: str
     ) -> tuple[Finding, ...]:
@@ -632,22 +640,24 @@ def assess(
         refs = cite(matched[:5]) if passed else (inventory.id,)
         results.append(CheckResult(spec.id, spec.severity, passed, refs))
         if not passed:
-            store.add_finding(
-                Finding(spec.id, spec.severity, _finding_text(spec, [INVENTORY]), refs)
+            store.record_finding(
+                Finding(spec.id, spec.severity, _finding_text(spec, [INVENTORY]), refs),
+                source=spec.id,
             )
     if profile.ci_files and profile.contract == "unknown":
         refs = cite(list(profile.ci_files))
-        store.add_finding(
+        store.record_finding(
             Finding(
                 "validation_contract",
                 "high",
                 "Declare the validation command in CI so onboarding can confirm what proves a"
                 f" change. Evidence: {', '.join(profile.ci_files)}.",
                 refs,
-            )
+            ),
+            source="validation_contract",
         )
     for conflict in profile.conflicts[:1]:
-        store.add_finding(
+        store.record_finding(
             Finding(
                 "command_conflict",
                 "medium",
@@ -655,7 +665,8 @@ def assess(
                 " the command CI declares, so record the one that proves a change."
                 f" Evidence: {conflict.declared_source}.",
                 cite([conflict.declared_source]),
-            )
+            ),
+            source="command_conflict",
         )
     for name, output in (specialists or {}).items():
         store.merge_specialist(output, run_id=run_id, specialist=name)

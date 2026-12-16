@@ -69,3 +69,8 @@
 
 - Change: Budget and pilot refusals raised during delivery stop the loop with a stop event; the CLI adds a runtime budget control from BudgetConfig.max_runtime_minutes.
 - Checks: tests/test_onboarding.py 31 passed; failing first confirmed. Deviation: none.
+
+## 2026-12-17 T-014
+
+- Change: assess records rejected built-in findings via EvidenceStore.record_finding instead of aborting; loading saved state stays strict.
+- Checks: tests/test_onboarding.py 32 passed; failing first confirmed. Deviation: none.
