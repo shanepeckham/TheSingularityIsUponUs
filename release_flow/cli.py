@@ -58,6 +58,7 @@ Environment Variables:
   GITHUB_TOKEN       GitHub personal access token (or use 'gh auth login')
   GITHUB_REPO_OWNER  Repository owner (e.g., 'microsoft')
   GITHUB_REPO_NAME   Repository name (e.g., 'vscode')
+  DAH_PLUGIN_PATH    Optional Disciplined AI Harness plugin root
 """
     )
     
@@ -84,8 +85,16 @@ Environment Variables:
     parser.add_argument(
         "--auto-merge", "-m",
         action="store_true",
-        help="Automatically merge PRs after CI passes",
+        help="Request a merge after CI passes; autonomous approval mode always refuses",
     )
+
+    parser.add_argument(
+        "--approval-mode",
+        choices=["autonomous", "human"],
+        default="human",
+        help="General agent work is human-only. Use 'release-flow pilot' for unattended docs work.",
+    )
+    parser.add_argument("--task-ref", help="DAH reference (<spec-slug>/T-###) for a single prompt")
     
     parser.add_argument(
         "--iterations", "-i",
@@ -107,6 +116,13 @@ Environment Variables:
         default=".",
         help="Local path to the repository (default: current directory)",
     )
+
+    parser.add_argument(
+        "--harness-plugin-path",
+        type=str,
+        default=os.environ.get("DAH_PLUGIN_PATH"),
+        help="Disciplined AI Harness plugin root (default: DAH_PLUGIN_PATH)",
+    )
     
     parser.add_argument(
         "--prompts-file",
@@ -125,7 +141,7 @@ Environment Variables:
     parser.add_argument(
         "--no-wait-ci",
         action="store_true",
-        help="Don't wait for CI checks",
+        help="Do not poll; fail unless CI has already passed",
     )
     
     parser.add_argument(
@@ -154,6 +170,48 @@ Environment Variables:
         "--stop-on-failure",
         action="store_true",
         help="Stop continuous mode if an iteration fails",
+    )
+
+    budget_group = parser.add_argument_group(
+        "Per-run budget and quota configuration",
+        "Values populate configuration only; runtime enforcement is not "
+        "implemented yet. Set zero to disallow work once enforcement is available.",
+    )
+    budget_group.add_argument(
+        "--max-premium-requests",
+        type=_non_negative_int,
+        default=100,
+        help="Maximum Copilot premium requests per run (default: 100)",
+    )
+    budget_group.add_argument(
+        "--max-agent-calls",
+        type=_non_negative_int,
+        default=60,
+        help="Maximum agent calls per run (default: 60)",
+    )
+    budget_group.add_argument(
+        "--max-runtime-minutes",
+        type=_non_negative_int,
+        default=120,
+        help="Maximum run time in minutes (default: 120)",
+    )
+    budget_group.add_argument(
+        "--budget-iterations",
+        type=_non_negative_int,
+        default=5,
+        help="Maximum budgeted iterations per run (default: 5)",
+    )
+    budget_group.add_argument(
+        "--max-issues",
+        type=_non_negative_int,
+        default=5,
+        help="Maximum issues raised per run (default: 5)",
+    )
+    budget_group.add_argument(
+        "--max-pull-requests",
+        type=_non_negative_int,
+        default=3,
+        help="Maximum pull requests raised per run (default: 3)",
     )
     
     # --- Operator (LLM-as-judge / product owner) options ---
@@ -224,6 +282,19 @@ Environment Variables:
     return parser
 
 
+def _non_negative_int(value: str) -> int:
+    """Parse a non-negative integer for CLI limits."""
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a non-negative integer") from exc
+
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("must be a non-negative integer")
+
+    return parsed
+
+
 def load_prompts_from_file(filepath: str) -> list[str]:
     """
     Load prompts from a text file (one per line).
@@ -277,6 +348,11 @@ def load_prompts_from_file(filepath: str) -> list[str]:
 
 def main():
     """Main entry point."""
+    if sys.argv[1:2] == ["pilot"]:
+        from .pilot_cli import main as pilot_main
+
+        pilot_main(sys.argv[2:])
+        return
     parser = create_parser()
     args = parser.parse_args()
     
@@ -298,6 +374,7 @@ def main():
     
     # Import here to avoid circular imports
     from .config import (
+        BudgetConfig,
         ReleaseFlowConfig,
         GitConfig,
         CopilotConfig,
@@ -359,6 +436,10 @@ def main():
     
     # Enable operator if --assess or --with-operator
     operator_enabled = args.with_operator or args.assess
+    if args.approval_mode != "human":
+        parser.error("Unattended work must use 'release-flow pilot'.")
+    if args.task_ref and (args.continuous or args.assess):
+        parser.error("--task-ref requires a single --prompt.")
     
     # Resolve operator model:
     # - Explicit --operator-model wins
@@ -385,6 +466,7 @@ def main():
             timeout=args.timeout,
             model=None if args.assess else args.model,
         ),
+        harness_plugin_path=args.harness_plugin_path,
         pr=PRConfig(
             merge_method=args.merge_method,
             wait_for_ci=not args.no_wait_ci,
@@ -394,6 +476,16 @@ def main():
             delay_between_runs=args.delay,
             stop_on_failure=args.stop_on_failure,
         ),
+        budget=BudgetConfig(
+            max_premium_requests=args.max_premium_requests,
+            max_agent_calls=args.max_agent_calls,
+            max_runtime_minutes=args.max_runtime_minutes,
+            max_iterations=args.budget_iterations,
+            max_issues=args.max_issues,
+            max_pull_requests=args.max_pull_requests,
+        ),
+        approval_mode=args.approval_mode,
+        task_ref=args.task_ref,
         operator=OperatorConfig(
             enabled=operator_enabled,
             model=operator_model,

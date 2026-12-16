@@ -11,11 +11,15 @@ from pathlib import Path
 # Add parent directory to path
 sys.path.insert(0, str(Path(__file__).parent))
 
-from core import (
+from release_flow.core import (
     _sanitize_branch_name,
     _sanitize_input,
     _validate_repo_name,
     _validate_path,
+)
+from release_flow.config import (
+    CopilotConfig,
+    ReleaseFlowConfig,
 )
 
 
@@ -136,8 +140,6 @@ def test_config_validation():
     """Test configuration validation."""
     print("\nTesting ReleaseFlowConfig validation...")
     
-    from config import ReleaseFlowConfig, GitConfig, CopilotConfig, PRConfig, ContinuousConfig
-    
     # Test valid config
     try:
         config = ReleaseFlowConfig(
@@ -151,28 +153,26 @@ def test_config_validation():
     
     # Test invalid repo format
     try:
-        config = ReleaseFlowConfig(
+        ReleaseFlowConfig(
             repo="invalid-repo",
             local_path=Path.cwd(),
         )
-        print("❌ Should have raised ValueError for invalid repo")
-        return False
     except ValueError:
         print("✅ Invalid repo format rejected")
+    else:
+        raise AssertionError("Invalid repo format should raise ValueError")
     
     # Test negative timeout
     try:
-        config = ReleaseFlowConfig(
+        ReleaseFlowConfig(
             repo="owner/repo",
             local_path=Path.cwd(),
             copilot=CopilotConfig(timeout=-1),
         )
-        print("❌ Should have raised ValueError for negative timeout")
-        return False
     except ValueError:
         print("✅ Negative timeout rejected")
-    
-    return True
+    else:
+        raise AssertionError("Negative timeout should raise ValueError")
 
 
 def run_all_tests():

@@ -1,0 +1,805 @@
+"""Verify the spec-run lane's isolation, gates, approval, and publication evidence."""
+
+import asyncio
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+from copilot.generated.session_events import SessionEvent
+from github import GithubException
+
+from release_flow.backlog import Backlog
+from release_flow.budget import BudgetLimitError
+from release_flow.config import BudgetConfig
+from release_flow.ledger import RunLedger
+from release_flow.pilot import PilotError
+from release_flow import spec_run
+from release_flow.spec_run import (
+    CopilotAgent,
+    SpecRun,
+    Transcript,
+    _record_sdk_activity,
+    cancel_spec_run,
+    inspect_target,
+    list_specs,
+    parse_allowed_paths,
+    prompt_slug,
+    read_transcript,
+    resolve_spec,
+    spec_slug,
+)
+
+PASS = f"{sys.executable} -c pass"
+
+
+def _event(kind, data, index=1):
+    return SessionEvent.from_dict(
+        {
+            "id": f"00000000-0000-0000-0000-{index:012d}",
+            "timestamp": "2026-12-16T09:40:00Z",
+            "type": kind,
+            "data": data,
+        }
+    )
+
+
+def test_transcript_records_redacted_bounded_events_tagged_with_reported_phase(tmp_path):
+    workspace = tmp_path / "workspace"
+    (workspace / "specs/feat").mkdir(parents=True)
+    ledger = RunLedger("spec", directory=tmp_path)
+    transcript = Transcript(tmp_path / "transcript.jsonl", workspace, ledger)
+    transcript.record(_event("assistant.message", {"content": "token=ghp_" + "a" * 30}))
+    state = workspace / "specs/feat/state.json"
+    state.write_text(json.dumps({"phase": "plan"}), encoding="utf-8")
+    os.utime(state, (transcript.started + 5, transcript.started + 5))
+    transcript.checked = 0
+    for index, (kind, data) in enumerate(
+        (
+            ("tool.execution_start", {"toolName": "bash", "toolCallId": "c1", "arguments": {}}),
+            ("tool.execution_complete", {"toolCallId": "c1", "success": False}),
+            ("subagent.started", {"agentName": "dah-reviewer", "agentDisplayName": "Reviewer"}),
+            ("skill.invoked", {"name": "dah-rpi"}),
+            ("assistant.message", {"content": "x" * 5000}),
+            ("assistant.usage", {"model": "ignored"}),
+        ),
+        start=2,
+    ):
+        transcript.record(_event(kind, data, index))
+
+    entries = read_transcript(tmp_path / "transcript.jsonl")
+    assert [entry["title"] for entry in entries] == [
+        "Assistant",
+        "Tool call: bash",
+        "Tool failed: bash",
+        "Subagent Started: Reviewer",
+        "Skill invoked: dah-rpi",
+        "Assistant",
+    ]
+    assert "ghp_" not in entries[0]["text"] and "[redacted]" in entries[0]["text"]
+    assert entries[0]["phase"] == "" and {entry["phase"] for entry in entries[1:]} == {"plan"}
+    assert entries[-1]["text"].endswith("[truncated]") and len(entries[-1]["text"]) < 2100
+    assert ledger.restore().spec_activity["phase"] == "plan"
+
+
+def test_transcript_stops_at_entry_limit(tmp_path, monkeypatch):
+    monkeypatch.setattr(spec_run, "_TRANSCRIPT_ENTRIES", 2)
+    path = tmp_path / "transcript.jsonl"
+    transcript = Transcript(path, tmp_path, RunLedger("spec", directory=tmp_path))
+    for index in range(5):
+        transcript.record(_event("assistant.message", {"content": "hello"}, index))
+    titles = [entry["title"] for entry in read_transcript(path)]
+    assert titles == ["Assistant", "Assistant", "Transcript limit reached"]
+    assert [entry["title"] for entry in read_transcript(path, limit=2)] == titles[-2:]
+
+
+def test_list_specs_offers_markdown_in_checkout_but_not_controller_or_vendor_files(source):
+    for name in (".release-flow/runs/x.md", "node_modules/pkg/README.md", "notes.txt"):
+        (source / name).parent.mkdir(parents=True, exist_ok=True)
+        (source / name).write_text("ignored\n", encoding="utf-8")
+    assert list_specs(source) == ["specs/feature/prd.md"]
+    with pytest.raises(PilotError, match="Git checkout"):
+        list_specs(source / "missing")
+
+
+def test_inspect_target_suggests_repo_test_command_and_source_folders(source):
+    profile = inspect_target(source)
+    assert profile.test_command == "" and profile.allowed_paths == ("src/**",)
+    assert "No test command detected" in profile.evidence[0]
+
+    (source / "tests").mkdir()
+    (source / "tests/test_app.py").write_text("", encoding="utf-8")
+    (source / "pkg_a").mkdir()
+    (source / "pkg_a/__init__.py").write_text("", encoding="utf-8")
+    profile = inspect_target(source)
+    assert profile.test_command == "python3 -m pytest -q"
+    assert profile.allowed_paths == ("pkg_a/**", "src/**", "tests/**")
+
+    package = {"scripts": {"test": "node --test tests/*.test.js"}}
+    (source / "package.json").write_text(json.dumps(package), encoding="utf-8")
+    (source / "node_modules/x").mkdir(parents=True)
+    (source / "node_modules/x/test_x.py").write_text("", encoding="utf-8")
+    profile = inspect_target(source)
+    assert profile.test_command == "npm test"
+    assert profile.evidence[0] == "package.json scripts.test: node --test tests/*.test.js"
+    (source / "yarn.lock").write_text("", encoding="utf-8")
+    assert inspect_target(source).test_command == "yarn test"
+
+    package["scripts"]["test"] = 'echo "Error: no test specified" && exit 1'
+    (source / "package.json").write_text(json.dumps(package), encoding="utf-8")
+    assert inspect_target(source).test_command == "python3 -m pytest -q"
+
+
+def test_sdk_activity_records_model_and_subagent_but_not_message_content(tmp_path):
+    ledger = RunLedger("spec", directory=tmp_path)
+    for kind, data in (
+        ("assistant.usage", {"model": "reported-model"}),
+        ("assistant.usage", {"model": "reported-model"}),
+        ("subagent.started", {"agentName": "dah-reviewer"}),
+        ("assistant.message", {"content": "not dashboard metadata"}),
+        ("subagent.completed", {"agentName": "dah-reviewer"}),
+    ):
+        _record_sdk_activity(
+            ledger,
+            SessionEvent.from_dict(
+                {
+                    "id": "00000000-0000-0000-0000-000000000001",
+                    "timestamp": "2026-12-16T09:40:00Z",
+                    "type": kind,
+                    "data": data,
+                }
+            ),
+        )
+
+    snapshot = RunLedger("spec", directory=tmp_path).restore()
+    assert snapshot.spec_activity == {
+        "model": "reported-model",
+        "agent": "Completed: dah-reviewer",
+    }
+    assert snapshot.recent_spec_activity == (
+        "reported-model",
+        "Started: dah-reviewer",
+        "Completed: dah-reviewer",
+    )
+    ledger.record_iteration_start()
+    assert not ledger.restore().spec_activity
+
+
+def test_spec_client_pins_local_cli_and_cleans_up_failed_handshake(tmp_path, monkeypatch):
+    cli = tmp_path / "copilot-cli/node_modules/.bin/copilot"
+    cli.parent.mkdir(parents=True)
+    cli.touch()
+    monkeypatch.setattr(sys, "prefix", str(tmp_path))
+    monkeypatch.delenv("COPILOT_CLI_PATH", raising=False)
+    monkeypatch.setenv("COPILOT_AUTO_UPDATE", "true")
+    client = AsyncMock()
+    client.start.side_effect = ValueError(
+        "invalid literal for int() with base 10: '2026-12-16T09:29:17.25884Z'"
+    )
+    factory = Mock(return_value=client)
+    monkeypatch.setattr("copilot.client.CopilotClient", factory)
+    budget = AsyncMock()
+    budget.ledger = Mock()
+
+    with pytest.raises(PilotError, match="COPILOT_CLI_PATH"):
+        asyncio.run(CopilotAgent(None)(tmp_path, "test", budget))
+
+    options = factory.call_args.args[0]
+    assert options["cli_path"] == str(cli)
+    assert options["env"]["COPILOT_AUTO_UPDATE"] == "false"
+    assert os.environ["COPILOT_AUTO_UPDATE"] == "true"
+    client.stop.assert_awaited_once()
+    budget.send_and_wait.assert_not_awaited()
+
+
+def git(path: Path, *args: str) -> str:
+    return subprocess.check_output(["git", "-C", str(path), *args], text=True).strip()
+
+
+@pytest.fixture
+def source(tmp_path):
+    repo = tmp_path / "target"
+    (repo / "src").mkdir(parents=True)
+    git(repo, "init", "-q")
+    git(repo, "config", "user.email", "test@example.com")
+    git(repo, "config", "user.name", "Test")
+    (repo / "src/app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "base")
+    spec = repo / "specs/feature/prd.md"
+    spec.parent.mkdir(parents=True)
+    spec.write_text("# Feature\n\nSet VALUE to 2.\n", encoding="utf-8")
+    return repo
+
+
+def agent_writing(files: dict[str, str]):
+    calls = []
+
+    async def agent(workspace, prompt, budget):
+        calls.append((workspace, prompt))
+        for name, text in files.items():
+            (workspace / name).parent.mkdir(parents=True, exist_ok=True)
+            (workspace / name).write_text(text, encoding="utf-8")
+        return "Implemented."
+
+    agent.calls = calls
+    return agent
+
+
+@pytest.fixture
+def runner(source, tmp_path):
+    repo = Mock(full_name="owner/repo", url="https://api.github.com/repos/owner/repo")
+    repo.get_branch.return_value = SimpleNamespace(
+        commit=SimpleNamespace(sha=git(source, "rev-parse", "HEAD"))
+    )
+    repo.get_git_ref.side_effect = GithubException(404, {"message": "Not Found"})
+    repo.get_pulls.return_value = []
+    controller = SpecRun(
+        source,
+        Backlog(tmp_path / "state"),
+        repo,
+        "main",
+        BudgetConfig(max_issues=0, max_pull_requests=1),
+        agent=agent_writing(
+            {"src/app.py": "VALUE = 2\n", "specs/feature/plan.md": "- [x] T-001\n"}
+        ),
+    )
+    controller.backlog.set_enabled(True, repo=controller.switch)
+    return controller
+
+
+def queue(runner, mode="human", allowed="src/**", command=PASS):
+    return runner.enqueue(
+        "specs/feature/prd.md", allowed_paths=allowed, test_command=command, mode=mode
+    )
+
+
+def block_usage(runner, item):
+    ledger = runner.ledger(item)
+    ledger.record_reservation(
+        reservation_id="call", premium_requests=1, agent_calls=1, runtime_seconds=60
+    )
+    ledger.record_unknown_usage(
+        reservation_id="call", agent_calls=1, runtime_seconds=30, reason="SDK did not report usage"
+    )
+
+
+def test_verified_usage_unblocks_run_without_double_counting(runner):
+    item = queue(runner)
+    block_usage(runner, item)
+    with pytest.raises(ValueError, match="evidence"):
+        runner.verify_usage(item.run_id, "call", 2, "")
+    runner.verify_usage(item.run_id, "call", 2, "Verified billing record")
+    with pytest.raises(PilotError, match="Only usage-blocked"):
+        runner.verify_usage(item.run_id, "call", 2, "Verified billing record")
+
+    state = runner.ledger(item).restore()
+    assert not state.usage_unknown
+    assert (state.premium_requests, state.agent_calls, state.runtime_seconds) == (2, 1, 30)
+    assert runner.run(item.run_id) is None
+    assert "candidate" in runner.ledger(item).restore().checkpoints
+
+
+def test_resubmission_queues_one_replacement_and_preserves_original(runner):
+    original = queue(runner)
+    block_usage(runner, original)
+    runner.workspace(original.run_id).mkdir(parents=True)
+    replacement = runner.resubmit(original.run_id)
+    assert runner.resubmit(original.run_id) == replacement
+    assert replacement.run_id != original.run_id and replacement.retry_of == original.run_id
+    assert (replacement.text, replacement.mode) == (original.text, original.mode)
+    assert not runner.ledger(replacement).restore().first_event_timestamp
+    assert runner.workspace(original.run_id).is_dir()
+    with pytest.raises(PilotError, match="superseded"):
+        runner.run(original.run_id)
+    assert runner.ledger(original).restore().usage_unknown
+    assert not runner.agent.calls
+
+
+def test_given_blocked_run_when_cancelled_then_evidence_is_kept_and_intake_can_start_fresh(runner):
+    item = queue(runner)
+    block_usage(runner, item)
+    runner.workspace(item.run_id).mkdir(parents=True)
+
+    cancel_spec_run(runner.backlog, runner.repo.full_name, runner.base, item.run_id)
+    cancel_spec_run(runner.backlog, runner.repo.full_name, runner.base, item.run_id)
+
+    assert runner.backlog.get(item.run_id).state == "cancelled"
+    assert runner.ledger(item).restore().usage_unknown
+    assert runner.workspace(item.run_id).is_dir()
+    with pytest.raises(PilotError, match="cancelled"):
+        runner.run(item.run_id)
+    with pytest.raises(PilotError, match="cancelled"):
+        runner.verify_usage(item.run_id, "call", 2, "Verified billing record")
+    replacement = runner.resubmit(item.run_id)
+    assert replacement.retry_of == item.run_id and replacement.base_sha == item.base_sha
+    cancel_spec_run(runner.backlog, runner.repo.full_name, runner.base, replacement.run_id)
+    successor = runner.resubmit(replacement.run_id)
+    assert successor.retry_of == replacement.run_id and successor.state == "queued"
+    fresh = queue(runner)
+    assert fresh.run_id != item.run_id and fresh.state == "queued"
+    assert queue(runner).run_id == fresh.run_id
+    assert not runner.agent.calls
+
+
+def test_given_candidate_when_cancelled_then_approval_is_rejected_and_patch_remains(runner):
+    item = queue(runner)
+    assert runner.run(item.run_id) is None
+    tree = runner.ledger(item).restore().checkpoints["approval_pending"]
+    patch = runner.patch_path(item.run_id).read_bytes()
+
+    with runner._exclusive(), pytest.raises(PilotError, match="already active"):
+        cancel_spec_run(runner.backlog, runner.repo.full_name, runner.base, item.run_id)
+    assert runner.backlog.get(item.run_id).state == "queued"
+    cancel_spec_run(runner.backlog, runner.repo.full_name, runner.base, item.run_id)
+
+    with pytest.raises(PilotError, match="cancelled"):
+        runner.approve(item.run_id, tree, approved=True)
+    assert runner.patch_path(item.run_id).read_bytes() == patch
+    assert not runner.ledger(item).restore().approvals
+    runner.repo.create_pull.assert_not_called()
+
+
+def publishing(runner):
+    sha = "a" * 40
+
+    def candidate_tree():
+        item = runner.backlog.list(runner.repo.full_name, "spec-run")[-1]
+        return json.loads(runner.ledger(item).restore().checkpoints["candidate"])["tree"]
+
+    runner.repo.create_git_blob.return_value = SimpleNamespace(sha="b" * 40)
+    runner.repo.create_git_tree.side_effect = lambda elements, base_tree: SimpleNamespace(
+        sha=candidate_tree()
+    )
+    runner.repo.create_git_commit.side_effect = lambda message, tree, parents: SimpleNamespace(
+        sha=sha, tree=tree, message=message
+    )
+    runner.repo.create_git_ref.return_value = SimpleNamespace(object=SimpleNamespace(sha=sha))
+    runner.repo.create_pull.side_effect = lambda **kw: SimpleNamespace(
+        number=9,
+        draft=kw["draft"],
+        body=kw["body"],
+        head=SimpleNamespace(sha=sha, ref=kw["head"]),
+        base=SimpleNamespace(ref=kw["base"]),
+    )
+    return sha
+
+
+def prompt_run(runner, spec_files, *, approve_spec=False, mode="human", slug=""):
+    agents = {
+        "spec": agent_writing(spec_files),
+        "implement": agent_writing({"src/app.py": "VALUE = 2\n"}),
+    }
+    order = []
+
+    def factory(request, role):
+        order.append(role)
+        return agents[role]
+
+    runner.agent_factory = factory
+    item = runner.enqueue(
+        slug,
+        prompt="Set VALUE to 2 and keep it configurable.",
+        allowed_paths="src/**",
+        test_command=PASS,
+        mode=mode,
+        approve_spec=approve_spec,
+    )
+    return item, agents, order
+
+
+def test_prompt_run_writes_spec_then_implements_and_commits_both(runner, source):
+    spec = {"specs/set-value/prd.md": "# Set VALUE\n\nFR-001: VALUE is 2.\n"}
+    item, agents, order = prompt_run(runner, spec, slug="set-value")
+    assert item.path == "specs/set-value/prd.md"
+
+    assert runner.run(item.run_id) is None  # human mode stops at candidate approval
+    assert order == ["spec", "implement"]
+    spec_prompt = agents["spec"].calls[0][1]
+    assert "Set VALUE to 2 and keep it configurable." in spec_prompt
+    assert "dah new set-value --with prd" in spec_prompt
+    workspace, prompt = agents["implement"].calls[0]
+    assert workspace == agents["spec"].calls[0][0] and "specs/set-value/prd.md" in prompt
+    checkpoints = runner.ledger(item).restore().checkpoints
+    assert "generated_spec" in checkpoints and "spec_approval_pending" not in checkpoints
+    assert runner.generated_spec_path(item.run_id).read_text().startswith("# Set VALUE")
+    patch = runner.patch_path(item.run_id).read_text()
+    assert "FR-001" in patch and "VALUE = 2" in patch
+    assert not (source / "specs/set-value").exists()
+
+
+def test_prompt_run_spec_gate_waits_then_implements_only_after_approval(runner):
+    spec = {"specs/set-value-to-2-and-keep/prd.md": "# Spec\n"}
+    item, agents, order = prompt_run(runner, spec, approve_spec=True, mode="autonomous")
+    assert item.path == "specs/set-value-to-2-and-keep/prd.md"  # derived from the prompt
+
+    assert runner.run(item.run_id) is None
+    tree = runner.ledger(item).restore().checkpoints["spec_approval_pending"]
+    assert order == ["spec"]
+    with pytest.raises(PilotError, match="generated spec"):
+        runner.approve_spec(item.run_id, "0" * 40, approved=True)
+    runner.approve_spec(item.run_id, tree, approved=True)
+    runner.verify_review_rule = Mock()
+    publishing(runner)
+    assert runner.run(item.run_id) == 9
+    assert order == ["spec", "implement"] and len(agents["spec"].calls) == 1
+
+
+def test_prompt_run_denied_spec_stops_before_implementation(runner):
+    item, _, order = prompt_run(runner, {"specs/x/prd.md": "# Spec\n"}, approve_spec=True, slug="x")
+    runner.run(item.run_id)
+    tree = runner.ledger(item).restore().checkpoints["spec_approval_pending"]
+    runner.approve_spec(item.run_id, tree, approved=False)
+    with pytest.raises(PilotError, match="denied the generated spec"):
+        runner.run(item.run_id)
+    assert order == ["spec"]
+
+
+def test_prompt_run_rejects_missing_spec_and_code_written_by_spec_agent(runner):
+    item, _, order = prompt_run(runner, {"specs/x/notes.md": "x\n"}, slug="x")
+    with pytest.raises(PilotError, match="did not write specs/x/prd.md"):
+        runner.run(item.run_id)
+    item, _, order = prompt_run(
+        runner, {"specs/y/prd.md": "# Spec\n", "src/app.py": "VALUE = 3\n"}, slug="y"
+    )
+    with pytest.raises(PilotError, match="changed src/app.py"):
+        runner.run(item.run_id)
+    assert order == ["spec"]
+
+
+def test_prompt_enqueue_validates_slug_and_existing_spec(runner):
+    assert prompt_slug("Add a Dark-Mode toggle, please!") == "add-a-dark-mode-toggle-please"
+    for slug, match in (("Bad Slug", "Spec name"), ("feature", "already exists")):
+        with pytest.raises(PilotError, match=match):
+            runner.enqueue(
+                slug, prompt="Do it", allowed_paths="src/**", test_command=PASS, mode="human"
+            )
+    with pytest.raises(PilotError, match="prompt"):
+        runner.enqueue("", allowed_paths="src/**", test_command=PASS, mode="human")
+
+
+def test_spec_must_be_markdown_inside_the_target(source, tmp_path):
+    outside = tmp_path / "outside.md"
+    outside.write_text("# Outside\n", encoding="utf-8")
+    (source / "link.md").symlink_to(outside)
+    for spec in (outside, "link.md", "src/app.py", "../outside.md"):
+        with pytest.raises(PilotError):
+            resolve_spec(source, spec)
+    path, text = resolve_spec(source, source / "specs/feature/prd.md")
+    assert (path, spec_slug(path)) == ("specs/feature/prd.md", "feature")
+    assert spec_slug("docs/My Feature.md") == "my-feature"
+    with pytest.raises(PilotError):
+        parse_allowed_paths("../secrets/**")
+
+
+def test_human_run_isolates_source_and_waits_for_exact_approval(runner, source):
+    before = git(source, "status", "--porcelain")
+    item = queue(runner)
+    assert runner.run(item.run_id) is None
+
+    assert git(source, "status", "--porcelain") == before
+    assert (source / "src/app.py").read_text() == "VALUE = 1\n"
+    workspace, prompt = runner.agent.calls[0]
+    assert workspace != source and "specs/feature/prd.md" in prompt and "src/**" in prompt
+    with pytest.raises(subprocess.CalledProcessError):
+        git(workspace, "remote", "get-url", "origin")
+    checkpoints = runner.ledger(item).restore().checkpoints
+    assert "VALUE = 2" in runner.patch_path(item.run_id).read_text()
+    runner.repo.create_pull.assert_not_called()
+
+    with pytest.raises(PilotError, match="candidate"):
+        runner.approve(item.run_id, "0" * 40, approved=True)
+    runner.approve(item.run_id, checkpoints["approval_pending"], approved=True)
+    sha = publishing(runner)
+    assert runner.run(item.run_id) == 9
+    assert len(runner.agent.calls) == 1
+    evidence = runner.workspace(item.run_id)
+    assert not (evidence / "work").exists()
+    assert (evidence / "plan.md").read_text(encoding="utf-8") == "- [x] T-001\n"
+    assert (
+        (evidence / "validation.txt").read_text(encoding="utf-8").startswith("Validation passed.")
+    )
+    message = runner.repo.create_git_commit.call_args.args[0]
+    assert message.endswith(f"Refs: feature\nRun-ID: {item.run_id}")
+    pull = runner.repo.create_pull.call_args.kwargs
+    assert pull["draft"] is True and item.run_id in pull["body"] and sha in pull["body"]
+    runner.repo.merge.assert_not_called()
+
+
+def test_out_of_scope_or_protected_change_blocks_publication(runner):
+    runner.agent = agent_writing({"src/app.py": "VALUE = 2\n", "README.md": "x\n"})
+    with pytest.raises(PilotError, match="README.md is outside"):
+        runner.run(queue(runner, mode="autonomous").run_id)
+    runner.agent = agent_writing({".github/workflows/ci.yml": "on: push\n"})
+    with pytest.raises(PilotError, match="protected path"):
+        runner.run(queue(runner, mode="autonomous", allowed="**").run_id)
+    runner.repo.create_git_blob.assert_not_called()
+    runner.repo.create_pull.assert_not_called()
+
+
+def test_failing_test_command_blocks_approval_and_publication(runner):
+    item = queue(runner, mode="autonomous", command=f"{sys.executable} -c 'raise SystemExit(3)'")
+    with pytest.raises(PilotError, match="exit 3"):
+        runner.run(item.run_id)
+    snapshot = runner.ledger(item).restore()
+    assert "candidate" not in snapshot.checkpoints and not snapshot.approvals
+    runner.repo.create_pull.assert_not_called()
+
+
+def test_pause_and_quota_stop_before_agent_or_github_writes(runner):
+    item = queue(runner, mode="autonomous")
+    runner.backlog.set_enabled(False, repo=runner.switch)
+    with pytest.raises(PilotError, match="paused"):
+        runner.run(item.run_id)
+    assert runner.agent.calls == []
+
+    runner.backlog.set_enabled(True, repo=runner.switch)
+    runner.budget = BudgetConfig(max_issues=0, max_pull_requests=0)
+    runner.repo.requester.requestJsonAndCheck.return_value = (
+        {},
+        [{"type": "pull_request", "parameters": {"required_approving_review_count": 1}}],
+    )
+    with pytest.raises(BudgetLimitError, match="max_pull_requests"):
+        runner.run(item.run_id)
+    runner.repo.create_git_blob.assert_not_called()
+    runner.repo.create_pull.assert_not_called()
+
+
+def test_autonomous_run_requires_review_rule_and_reconciles_uncertain_draft(runner):
+    item = queue(runner, mode="autonomous")
+    runner.repo.requester.requestJsonAndCheck.return_value = ({}, [])
+    with pytest.raises(PilotError, match="approving review"):
+        runner.run(item.run_id)
+    runner.repo.create_pull.assert_not_called()
+
+    runner.repo.requester.requestJsonAndCheck.return_value = (
+        {},
+        [{"type": "pull_request", "parameters": {"required_approving_review_count": 1}}],
+    )
+    sha = publishing(runner)
+    runner.repo.create_pull.side_effect = TimeoutError
+    with pytest.raises(PilotError, match="uncertain"):
+        runner.run(item.run_id)
+    with pytest.raises(PilotError, match="Reconcile"):
+        cancel_spec_run(runner.backlog, runner.repo.full_name, runner.base, item.run_id)
+    body = runner.repo.create_pull.call_args.kwargs["body"]
+    runner.repo.get_pulls.return_value = [
+        SimpleNamespace(
+            number=12,
+            draft=True,
+            body=body,
+            head=SimpleNamespace(sha=sha, ref=f"release-flow/spec-{item.run_id}"),
+            base=SimpleNamespace(ref="main"),
+        )
+    ]
+    assert runner.run(item.run_id) == 12
+    with pytest.raises(PilotError, match="already published"):
+        cancel_spec_run(runner.backlog, runner.repo.full_name, runner.base, item.run_id)
+    runner.repo.create_pull.assert_called_once()
+    assert len(runner.agent.calls) == 1
+
+
+def test_spec_only_candidate_is_rejected_when_code_is_required(runner):
+    runner.agent = agent_writing({"specs/feature/state.json": "{}\n"})
+    with pytest.raises(PilotError, match="only specification files"):
+        runner.run(queue(runner).run_id)
+    relaxed = runner.enqueue(
+        "specs/feature/prd.md",
+        allowed_paths="src/**",
+        test_command=PASS,
+        mode="human",
+        require_code=False,
+    )
+    assert runner.run(relaxed.run_id) is None
+
+
+def test_flow_options_are_validated_and_old_requests_still_load(runner):
+    with pytest.raises(PilotError, match="requires auto-review"):
+        runner.enqueue(
+            "specs/feature/prd.md",
+            allowed_paths="src/**",
+            test_command=PASS,
+            mode="human",
+            auto_merge=True,
+        )
+    with pytest.raises(PilotError, match="Invalid model"):
+        runner.enqueue(
+            "specs/feature/prd.md",
+            allowed_paths="src/**",
+            test_command=PASS,
+            mode="human",
+            model="bad model; rm",
+        )
+    old = spec_run.SpecRequest.load(
+        json.dumps({"spec": "x", "allowed_paths": ["src/**"], "test_command": ["true"]})
+    )
+    assert (old.agent, old.require_code, old.auto_merge) == ("dah-rpi", True, False)
+
+
+def github_rules(runner, rules=(), rulesets=None, classic=None, enforce_admins=True):
+    """Answer the GitHub rules and protection endpoints the merge policy check reads."""
+    rulesets = rulesets or {}
+
+    def request(method, url):
+        path = url.removeprefix(runner.repo.url + "/")
+        if path.startswith("rules/branches/"):
+            return {}, list(rules)
+        if path.startswith("rulesets/") and int(path.split("/")[1]) in rulesets:
+            return {}, rulesets[int(path.split("/")[1])]
+        if path.endswith("required_pull_request_reviews") and classic is not None:
+            return {}, {"required_approving_review_count": classic}
+        if path.endswith("enforce_admins") and classic is not None:
+            return {}, {"enabled": enforce_admins}
+        raise GithubException(404, {"message": "Not Found"})
+
+    runner.repo.requester.requestJsonAndCheck.side_effect = request
+
+
+APPROVAL_RULE = {
+    "type": "pull_request",
+    "ruleset_id": 7,
+    "parameters": {"required_approving_review_count": 1},
+}
+
+
+def merging(runner, verdict="Complete", checks=(), statuses=()):
+    """Configure an auto-review, auto-merge flow whose reviewer returns the given verdict."""
+    implement = runner.agent
+    roles = []
+    github_rules(runner)
+
+    async def reviewer(workspace, prompt, budget):
+        return f"Looks fine.\nVERDICT: {verdict}"
+
+    def factory(request, role):
+        roles.append((role, request.reviewer if role == "review" else request.agent))
+        return reviewer if role == "review" else implement
+
+    runner.agent_factory = factory
+    runner.check_grace = 0
+    runner.sleep = lambda seconds: None
+    sha = publishing(runner)
+    pull = Mock(
+        merged=False, draft=True, head=SimpleNamespace(sha=sha), base=SimpleNamespace(ref="main")
+    )
+    pull.merge.return_value = SimpleNamespace(merged=True, sha="c" * 40, message="")
+    runner.repo.get_pull.return_value = pull
+    commit = Mock()
+    commit.get_check_runs.return_value = list(checks)
+    commit.get_combined_status.return_value = SimpleNamespace(
+        statuses=list(statuses), state="success"
+    )
+    runner.repo.get_commit.return_value = commit
+    item = runner.enqueue(
+        "specs/feature/prd.md",
+        allowed_paths="src/**",
+        test_command=PASS,
+        mode="autonomous",
+        model="gpt-5",
+        auto_review=True,
+        auto_merge=True,
+    )
+    return item, pull, roles
+
+
+def test_complete_review_and_no_checks_squash_merges_once(runner):
+    item, pull, roles = merging(runner)
+    assert runner.run(item.run_id) == 9
+    assert roles == [("implement", "dah-rpi"), ("review", "dah-reviewer")]
+    pull.mark_ready_for_review.assert_called_once()
+    assert pull.merge.call_args.kwargs["merge_method"] == "squash"
+    checkpoints = runner.ledger(item).restore().checkpoints
+    assert json.loads(checkpoints["review"])["verdict"] == "Complete"
+    assert checkpoints["merged"] == "c" * 40
+    body = runner.repo.create_pull.call_args.kwargs["body"]
+    assert "Auto-review by `dah-reviewer`: Complete" in body and "gpt-5" in body
+    assert runner.run(item.run_id) == 9
+    assert pull.merge.call_count == 1
+
+
+def test_iterate_review_opens_pr_but_does_not_merge(runner):
+    item, pull, _ = merging(runner, verdict="Iterate")
+    assert runner.run(item.run_id) == 9
+    pull.merge.assert_not_called()
+    assert "Iterate" in runner.ledger(item).restore().spec_activity["step"]
+
+
+def test_failing_check_blocks_merge(runner):
+    failed = SimpleNamespace(status="completed", conclusion="failure")
+    item, pull, _ = merging(runner, checks=[failed])
+    with pytest.raises(PilotError, match="check failed"):
+        runner.run(item.run_id)
+    pull.merge.assert_not_called()
+
+
+def test_daily_merge_cap_blocks_merge(runner):
+    runner.daily_merge_cap = 0
+    item, pull, _ = merging(runner)
+    with pytest.raises(PilotError, match="Daily auto-merge cap"):
+        runner.run(item.run_id)
+    pull.merge.assert_not_called()
+
+
+def test_required_approval_without_bypass_blocks_auto_merge_before_agent_spend(runner):
+    item, pull, _ = merging(runner)
+    github_rules(runner, [APPROVAL_RULE], {7: {"name": "main", "current_user_can_bypass": "never"}})
+    with pytest.raises(PilotError, match="bypass actor"):
+        runner.run(item.run_id)
+    assert runner.agent.calls == []
+    assert "Auto-merge blocked" in runner.ledger(item).restore().spec_activity["step"]
+    with pytest.raises(PilotError, match="requires an approving review"):
+        runner.enqueue(
+            "specs/feature/prd.md",
+            allowed_paths="src/**",
+            test_command=PASS,
+            mode="autonomous",
+            auto_review=True,
+            auto_merge=True,
+        )
+    runner.repo.create_pull.assert_not_called()
+    pull.merge.assert_not_called()
+
+
+def test_rule_added_after_queueing_leaves_pr_open_without_merging(runner):
+    item, pull, _ = merging(runner)
+    real = runner._require_merge_permitted
+    calls = []
+
+    def later(ledger=None):
+        calls.append(ledger)
+        if len(calls) == 2:  # run start, then just before the merge
+            github_rules(runner, [APPROVAL_RULE], {7: {"current_user_can_bypass": "never"}})
+        real(ledger)
+
+    runner._require_merge_permitted = later
+    with pytest.raises(PilotError, match="Auto-merge blocked"):
+        runner.run(item.run_id)
+    pull.mark_ready_for_review.assert_called_once()
+    pull.merge.assert_not_called()
+    assert "merged" not in runner.ledger(item).restore().checkpoints
+
+
+def test_ruleset_bypass_or_admin_exemption_allows_auto_merge(runner):
+    item, pull, _ = merging(runner)
+    github_rules(
+        runner,
+        [APPROVAL_RULE],
+        {7: {"current_user_can_bypass": "pull_requests_only"}},
+        classic=1,
+        enforce_admins=False,
+    )
+    runner.repo.permissions = SimpleNamespace(admin=True)
+    assert runner.run(item.run_id) == 9
+    pull.merge.assert_called_once()
+
+    runner.repo.permissions = SimpleNamespace(admin=False)
+    with pytest.raises(PilotError, match="Classic branch protection"):
+        runner._require_merge_permitted()
+
+
+def test_github_review_refusal_at_merge_is_reported_as_policy_blocker(runner):
+    item, pull, _ = merging(runner)
+    pull.merge.side_effect = GithubException(
+        405, {"message": "At least 1 approving review is required by reviewers with write access."}
+    )
+    with pytest.raises(PilotError, match="human approving review"):
+        runner.run(item.run_id)
+    assert "merged" not in runner.ledger(item).restore().checkpoints
+
+
+def test_reviewer_that_edits_the_workspace_is_rejected(runner):
+    item, pull, _ = merging(runner)
+    implement = runner.agent
+
+    async def editing(workspace, prompt, budget):
+        (workspace / "src/app.py").write_text("VALUE = 3\n", encoding="utf-8")
+        return "VERDICT: Complete"
+
+    runner.agent_factory = lambda request, role: editing if role == "review" else implement
+    with pytest.raises(PilotError, match="read-only"):
+        runner.run(item.run_id)
+    runner.repo.create_pull.assert_not_called()

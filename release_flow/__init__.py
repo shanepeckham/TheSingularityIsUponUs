@@ -29,6 +29,7 @@ __author__ = "Release Flow Contributors"
 
 from .config import (
     ReleaseFlowConfig,
+    BudgetConfig,
     GitConfig,
     CopilotConfig,
     PRConfig,
@@ -45,6 +46,7 @@ from .core import (
     CopilotError,
     PROperationError,
 )
+from .budget import BudgetLimitError
 
 # Operator imports are lazy — the module is only loaded when explicitly accessed.
 # This keeps the operator fully optional at runtime.
@@ -65,6 +67,7 @@ __all__ = [
     "__version__",
     # Config classes
     "ReleaseFlowConfig",
+    "BudgetConfig",
     "GitConfig",
     "CopilotConfig",
     "PRConfig",
@@ -78,6 +81,7 @@ __all__ = [
     "GitOperationError",
     "CopilotError",
     "PROperationError",
+    "BudgetLimitError",
     # Operator (lazy-loaded)
     "Operator",
     "OperatorError",

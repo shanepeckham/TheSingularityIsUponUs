@@ -1,0 +1,586 @@
+"""Operator read models and preflight for the local Mission Control UI."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import sqlite3
+import subprocess
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from github import GithubException
+
+from .backlog import CANCELLED, WorkItem
+from .budget import BudgetLimitError
+from .harness import HarnessPluginError
+from .ledger import LedgerSnapshot, RunLedger
+from .pilot import PilotError
+from .spec_run import (
+    DEFAULT_AGENT,
+    DEFAULT_REVIEWER,
+    DEFAULT_SPEC_AGENT,
+    GENERATED_SPEC_NAME,
+    LANE,
+    SPEC_APPROVAL,
+    SpecRequest,
+    _excerpt,
+    generated_spec_target,
+    inspect_target,
+    list_specs,
+    parse_allowed_paths,
+    parse_test_command,
+    read_transcript,
+    resolve_spec,
+    spec_cancellation_reason,
+    spec_slug,
+)
+
+if TYPE_CHECKING:
+    from .dashboard import Dashboard
+
+
+_RUN_FILES = {
+    "spec": ("Generated specification", GENERATED_SPEC_NAME),
+    "diff": ("Candidate diff", "candidate.patch"),
+    "research": ("Research", "research.md"),
+    "plan": ("Implementation plan", "plan.md"),
+    "implementation": ("Implementation log", "log.md"),
+    "agent-review": ("Harness review", "review.md"),
+    "validation": ("Validation output", "validation.txt"),
+}
+_LIMIT = 256 * 1024
+_ADVICE = {
+    "stale_base": "Open a new run with the saved input against the current base.",
+    "github_permissions": "Check the GitHub token's repository access, then resume.",
+    "merge_policy": "Review repository rules. If a draft exists, open it in GitHub for review.",
+    "paused": "Allow spec runs before resuming.",
+    "unknown_usage": "Record verified usage or queue a linked replacement. Raising the budget does not clear this block.",
+    "incomplete_call": "Wait if another controller is still running. Otherwise reconcile the call or queue a linked replacement.",
+}
+
+
+def operator_excerpt(text: str, limit: int = 2000) -> str:
+    """Redact known credentials before persisting diagnostics or returning them to the UI."""
+    for key in ("GITHUB_TOKEN", "GH_TOKEN", "COPILOT_GITHUB_TOKEN"):
+        if token := os.environ.get(key):
+            text = text.replace(token, "[redacted]")
+    return _excerpt(text, limit)
+
+
+def explain_failure(error: BaseException) -> tuple[str, str]:
+    """Return a stable failure code and an operator-readable, redacted explanation."""
+    if isinstance(error, GithubException):
+        message = error.data.get("message") if isinstance(error.data, dict) else None
+        reason = f"GitHub returned HTTP {error.status}"
+        if isinstance(message, str) and message:
+            reason += f" ({operator_excerpt(message, 200)})"
+            if error.status == 403 and message.startswith("Resource not accessible by"):
+                return "github_permissions", reason + (
+                    ". The GitHub token cannot write to this repository: grant it Contents and"
+                    " Pull requests read and write, then select Start / resume."
+                )
+        return "github", reason + "."
+    if isinstance(error, BudgetLimitError):
+        return error.limit_name, operator_excerpt(str(error))
+    if isinstance(error, (PilotError, HarnessPluginError, ValueError, OSError, sqlite3.Error)):
+        reason = operator_excerpt(str(error))
+        if reason.startswith("Base branch advanced"):
+            return "stale_base", reason
+        if reason.startswith("Auto-merge blocked"):
+            return "merge_policy", reason
+        if "runs are paused" in reason:
+            return "paused", reason
+        return "stopped", reason
+    return "unexpected", f"The worker stopped unexpectedly ({type(error).__name__})."
+
+
+class UnknownRun(ValueError):
+    """The ID does not identify a run owned by this dashboard."""
+
+
+class MissionControl:
+    """Project saved controller evidence into JSON without running GitHub mutations."""
+
+    def __init__(self, dashboard: Dashboard) -> None:
+        self.dashboard = dashboard
+
+    def item(self, run_id: str) -> WorkItem:
+        board = self.dashboard
+        try:
+            item = board.backlog.get(run_id)
+        except ValueError as error:
+            raise UnknownRun("Run not found on this target.") from error
+        if (item.repo, item.lane, item.base) != (board.repo.casefold(), LANE, board.base):
+            raise UnknownRun("Run not found on this target.")
+        return item
+
+    def overview(self) -> dict[str, object]:
+        board = self.dashboard
+        enabled = board.backlog.is_enabled(board.spec_switch)
+        runs = []
+        for item in reversed(board.backlog.list(board.repo, LANE)):
+            if item.base != board.base:
+                continue
+            try:
+                state = RunLedger(item.run_id, directory=board.backlog.directory).restore()
+                request = SpecRequest.load(item.text)
+            except (KeyError, TypeError, ValueError) as error:
+                runs.append(
+                    dict(
+                        id=item.run_id,
+                        title=self.title(item),
+                        path=item.path,
+                        status="failed",
+                        attention=True,
+                        reason=f"Cannot read saved run: {operator_excerpt(str(error))}",
+                        next_action="Review the saved state; do not retry an unreadable run.",
+                    )
+                )
+            else:
+                runs.append(self.summary(item, state, request, enabled=enabled))
+        return {
+            "repo": board.repo,
+            "base": board.base,
+            "source": str(board.source),
+            "csrf": board.token,
+            "enabled": enabled,
+            "busy": board.busy(),
+            "runs": runs,
+        }
+
+    @staticmethod
+    def title(item: WorkItem) -> str:
+        return spec_slug(item.path).replace("-", " ").capitalize()
+
+    def summary(
+        self, item: WorkItem, state: LedgerSnapshot, request: SpecRequest, *, enabled: bool
+    ) -> dict[str, object]:
+        board = self.dashboard
+        run_id = item.run_id
+        job = board.spec_job_state(run_id)
+        attempt = board.backlog.dashboard_attempt(run_id)
+        replacement = board.backlog.replacement(run_id)
+        checkpoints = state.checkpoints
+        spec_decision = next((a for a in state.approvals if a.action == SPEC_APPROVAL), None)
+        candidate_decision = next((a for a in state.approvals if a.action != SPEC_APPROVAL), None)
+        approval = None
+        code = reason = next_action = ""
+        status = "queued"
+        running = job in {"running", "scheduled"}
+        usage_error = None if running else board.spec_usage_block(state, request)
+        publication_uncertain = "pr_attempted" in checkpoints and not state.pull_request_ids
+        cancellation_reason = spec_cancellation_reason(state)
+        if item.state == CANCELLED:
+            status = "cancelled"
+            if not replacement and not cancellation_reason:
+                next_action = "Requeue the saved request for a new run against the current base."
+        elif replacement:
+            status, reason = "superseded", "A replacement run was queued."
+        elif "merged" in checkpoints:
+            status = "merged"
+        elif running:
+            status = job
+        elif any(a is not None and not a.approved for a in (spec_decision, candidate_decision)):
+            status, reason = "rejected", (
+                "Generated spec denied."
+                if spec_decision and not spec_decision.approved
+                else "Candidate publication denied."
+            )
+        elif publication_uncertain:
+            status, reason = "reconcile", "GitHub has not confirmed the draft PR outcome."
+            next_action = "Reconcile the existing attempt; do not create a second PR."
+        elif usage_error:
+            status, (code, reason) = "blocked", explain_failure(usage_error)
+            if state.unknown_usage_reasons:
+                reason += " Recorded reason: " + operator_excerpt(
+                    "; ".join(state.unknown_usage_reasons.values())
+                )
+        elif (
+            attempt
+            and attempt.state == "failed"
+            and attempt.code not in {"unknown_usage", "incomplete_call"}
+            and not (attempt.code == "paused" and enabled)
+        ):
+            status = "failed" if attempt.code == "unexpected" else "blocked"
+            code, reason = attempt.code, attempt.message
+        elif "spec_approval_pending" in checkpoints and not spec_decision:
+            status, reason = "awaiting_spec", "Review the generated specification."
+            approval = {"stage": "spec", "tree": checkpoints["spec_approval_pending"]}
+        elif "approval_pending" in checkpoints and not candidate_decision:
+            status, reason = "awaiting_candidate", "Review the tested candidate before publication."
+            approval = {"stage": "candidate", "tree": checkpoints["approval_pending"]}
+        elif state.pull_request_ids:
+            status = "published"
+            reason = state.spec_activity.get("step", "Draft PR created.")
+            if request.auto_merge and reason.startswith("Auto-merge skipped"):
+                status = "awaiting_merge"
+                next_action = "Open the draft in GitHub and review the candidate before merging."
+        elif attempt and attempt.state == "active":
+            status = "interrupted"
+            reason = "The last attempt did not finish and no worker for it is active here."
+            next_action = "Confirm no other controller is running before resuming."
+        elif checkpoints.keys() & {"generated_spec", "candidate"} or (
+            attempt and attempt.state != "queued"
+        ):
+            status, reason = "ready", "Saved work is ready to resume."
+        elif state.iteration_count or state.spec_activity:
+            status, reason = "interrupted", "Execution was recorded, but no worker is active here."
+            next_action = "Confirm no other controller is running before resuming."
+        if code:
+            next_action = _ADVICE.get(
+                code, "Inspect the saved evidence, then resolve the issue before resuming."
+            )
+            if code.startswith("max_"):
+                next_action = "Review consumption and configured limits before resuming."
+        stages, stage_note = board.spec_stages(
+            state,
+            generated=bool(request.prompt),
+            failed=status in {"blocked", "failed", "interrupted", "reconcile"},
+            cancelled=item.state == CANCELLED,
+        )
+        if not request.auto_review:
+            for stage in stages:
+                if stage["name"] == "Review":
+                    stage.update(name="Agent review", state="skipped", label="Not enabled")
+        pr = next((n for n in state.pull_request_ids if n.isascii() and n.isdecimal()), None)
+        busy = board.busy()
+        terminal = status in {"cancelled", "merged", "rejected", "superseded"}
+        return {
+            "id": run_id,
+            "title": self.title(item),
+            "path": item.path,
+            "status": status,
+            "reason": reason,
+            "next_action": next_action,
+            "attention": status
+            in {
+                "awaiting_spec",
+                "awaiting_candidate",
+                "awaiting_merge",
+                "blocked",
+                "failed",
+                "interrupted",
+                "reconcile",
+            },
+            "stage": next(
+                (stage["name"] for stage in stages if stage["state"] in {"current", "blocked"}), ""
+            ),
+            "stages": stages,
+            "stage_note": stage_note,
+            "step": state.spec_activity.get("step"),
+            "agent": request.agent,
+            "session_agent": state.spec_activity.get("actor"),
+            "configured_model": request.model or board.model,
+            "requested_model": state.spec_activity.get("requested_model"),
+            "confirmed_model": state.spec_activity.get("model"),
+            "subagent": state.spec_activity.get("agent"),
+            "pr_url": f"https://github.com/{item.repo}/pull/{pr}" if pr else None,
+            "replacement": replacement.run_id if replacement else None,
+            "retry_of": item.retry_of,
+            "approval": approval,
+            "resume": not busy
+            and not terminal
+            and not approval
+            and not usage_error
+            and code != "stale_base"
+            and (enabled or publication_uncertain)
+            and (not pr or (request.auto_merge and status not in {"published", "awaiting_merge"})),
+            "reconcile": publication_uncertain,
+            "resubmit": not busy
+            and not replacement
+            and (
+                (status == "cancelled" and cancellation_reason is None)
+                or (bool(usage_error) and not terminal)
+            ),
+            "new_run": code == "stale_base" or status == "rejected",
+            "cancel": not terminal and not busy and cancellation_reason is None,
+            "reservations": (
+                list(state.unknown_usage_reasons) if usage_error and not terminal else []
+            ),
+            "budget": {
+                "premium": state.premium_requests,
+                "runtime": state.runtime_seconds,
+                "calls": state.agent_calls,
+                "prs": state.pull_request_count,
+                "unknown": state.usage_unknown,
+                "in_flight": bool(state.pending_reservations),
+                "limit": (
+                    {"quota": attempt.quota, "minutes": attempt.minutes, "premium": attempt.premium}
+                    if attempt
+                    else None
+                ),
+            },
+        }
+
+    def run(self, run_id: str) -> dict[str, object]:
+        board = self.dashboard
+        item = self.item(run_id)
+        try:
+            request = SpecRequest.load(item.text)
+            state = RunLedger(run_id, directory=board.backlog.directory).restore()
+        except (KeyError, TypeError, ValueError) as error:
+            raise PilotError(f"Cannot read saved run: {operator_excerpt(str(error))}") from error
+        events = read_transcript(board.transcript(run_id), limit=301)
+        artifacts = [
+            {"id": key, "label": label}
+            for key, (label, name) in _RUN_FILES.items()
+            if self.saved_file(run_id, name) is not None
+        ]
+        if request.prompt:
+            artifacts.insert(0, {"id": "prompt", "label": "Operator prompt"})
+        else:
+            artifacts.insert(0, {"id": "input", "label": "Queued specification"})
+        for key, label in (
+            ("spec_summary", "Spec agent summary"),
+            ("agent_summary", "Implementation summary"),
+            ("review", "Controller review"),
+        ):
+            if key in state.checkpoints:
+                artifacts.append({"id": key, "label": label})
+        return {
+            **self.summary(
+                item, state, request, enabled=board.backlog.is_enabled(board.spec_switch)
+            ),
+            "base_sha": item.base_sha,
+            "mode": item.mode,
+            "flow": request.flow,
+            "plugin": request.plugin,
+            "spec_agent": request.spec_agent if request.prompt else None,
+            "reviewer": request.reviewer if request.auto_review else None,
+            "command": shlex.join(request.test_command),
+            "allowed": "\n".join(request.allowed_paths),
+            "events": events[-300:],
+            "events_truncated": len(events) > 300,
+            "activity": state.recent_spec_activity,
+            "artifacts": artifacts,
+            "decisions": [
+                {"action": a.action, "approved": a.approved, "actor": a.actor}
+                for a in state.approvals
+            ],
+        }
+
+    def saved_file(self, run_id: str, name: str) -> Path | None:
+        root = self.dashboard.backlog.directory.resolve()
+        path = root / "spec-runs" / run_id / name
+        return path if path.resolve() == path and path.is_file() else None
+
+    def artifact(self, run_id: str, key: str) -> dict[str, object]:
+        item = self.item(run_id)
+        if key in _RUN_FILES:
+            label, name = _RUN_FILES[key]
+            if path := self.saved_file(run_id, name):
+                with path.open("rb") as handle:
+                    data = handle.read(_LIMIT + 1)
+                return {
+                    "label": label,
+                    "text": data[:_LIMIT].decode("utf-8", errors="replace"),
+                    "truncated": len(data) > _LIMIT,
+                }
+        elif key in {"prompt", "input"}:
+            request = SpecRequest.load(item.text)
+            if text := (request.prompt if key == "prompt" else request.spec):
+                return {
+                    "label": "Operator prompt" if key == "prompt" else "Queued spec",
+                    "text": text,
+                    "truncated": False,
+                }
+        elif key in {"spec_summary", "agent_summary", "review"}:
+            state = RunLedger(run_id, directory=self.dashboard.backlog.directory).restore()
+            if recorded := state.checkpoints.get(key):
+                text = recorded
+                if key == "review":
+                    text = json.dumps(json.loads(text), indent=2)
+                return {
+                    "label": key.replace("_", " ").capitalize(),
+                    "text": operator_excerpt(text, 8000),
+                    "truncated": False,
+                }
+        raise UnknownRun("Saved artifact not found.")
+
+    def setup(self) -> dict[str, object]:
+        board = self.dashboard
+        profile_error = ""
+        try:
+            profile = inspect_target(board.source)
+            specs = list_specs(board.source)
+            command, allowed, evidence = (
+                profile.test_command,
+                "\n".join(profile.allowed_paths),
+                profile.evidence,
+            )
+        except PilotError as error:
+            profile_error, specs, command, allowed, evidence = str(error), [], "", "", ()
+        return {
+            "specs": specs,
+            "command": command,
+            "allowed": allowed,
+            "evidence": evidence,
+            "error": profile_error,
+            "models": board.models,
+            "model": board.model or "",
+            "defaults": {
+                "agent": DEFAULT_AGENT,
+                "spec_agent": DEFAULT_SPEC_AGENT,
+                "reviewer": DEFAULT_REVIEWER,
+            },
+            "plugins": [
+                {"name": plugin.name, "root": str(plugin.root), "agents": plugin.agent_names}
+                for plugin in board.plugins()
+            ],
+        }
+
+    def preflight(self, fields: dict[str, str]) -> dict[str, object]:
+        """Check configuration and read GitHub policy; never execute tests or an agent."""
+        board = self.dashboard
+        checks: list[dict[str, str]] = []
+
+        def check(name: str, state: str, detail: str) -> None:
+            checks.append({"name": name, "state": state, "detail": detail})
+
+        for name, field, validate, detail in (
+            (
+                "Test command",
+                "command",
+                parse_test_command,
+                "Command accepted; tests were not run.",
+            ),
+            (
+                "Allowed paths",
+                "allowed",
+                parse_allowed_paths,
+                "Patterns accepted; paths are checked after implementation.",
+            ),
+        ):
+            try:
+                validate(fields.get(field, ""))
+            except (ValueError, PilotError) as error:
+                check(name, "failed", str(error))
+            else:
+                check(name, "detected", detail)
+        try:
+            board.run_budget(fields)
+        except (ValueError, KeyError, PilotError) as error:
+            check("Budget", "failed", str(error))
+        else:
+            check(
+                "Budget", "passed", "Limits are valid; recorded usage is checked before each call."
+            )
+        root, _, agent = fields.get("agent", "").rpartition("::")
+        authoring, review = bool(fields.get("prompt", "").strip()), fields.get("auto_review") == "1"
+        merge = fields.get("auto_merge") == "1"
+        plugins = {str(plugin.root): plugin for plugin in board.plugins()}
+        selected = plugins.get(root)
+        names = [agent]
+        if authoring:
+            names.append(fields.get("spec_agent") or DEFAULT_SPEC_AGENT)
+        if review:
+            names.append(fields.get("reviewer") or DEFAULT_REVIEWER)
+        missing = [name for name in names if selected is None or name not in selected.agent_names]
+        check(
+            "Agents",
+            "failed" if missing else "passed",
+            (
+                f"Not found in the selected plugin: {', '.join(missing)}"
+                if missing
+                else ", ".join(names)
+            ),
+        )
+        model = fields.get("model") or board.model
+        check(
+            "Model",
+            "detected" if model in board.models else "unverified",
+            (
+                f"{model} appears in the SDK model list."
+                if model in board.models
+                else "Model access is confirmed only when Copilot starts the session."
+            ),
+        )
+        if authoring:
+            try:
+                path = generated_spec_target(
+                    board.source, fields["prompt"].strip(), fields.get("slug", "")
+                )
+            except PilotError as error:
+                check("Specification", "failed", str(error))
+            else:
+                check("Specification", "passed", f"The proposed spec path is {path}.")
+        else:
+            try:
+                path, _ = resolve_spec(board.source, fields.get("spec", ""))
+            except (PilotError, OSError, ValueError) as error:
+                check("Specification", "failed", str(error))
+            else:
+                check("Specification", "passed", path)
+        enabled = board.backlog.is_enabled(board.spec_switch)
+        check(
+            "Lane",
+            "passed" if enabled else "unverified",
+            "Spec runs allowed." if enabled else "Paused. Queueing is allowed; starting is not.",
+        )
+        try:
+            local = subprocess.run(
+                ("git", "rev-parse", "--verify", "HEAD"),
+                cwd=board.source,
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=True,
+            ).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            check("Checkout", "failed", "The configured checkout has no readable Git HEAD.")
+        else:
+            check("Checkout", "passed", "Local Git HEAD is readable.")
+            try:
+                with board.spec_runner() as runner:
+                    remote = runner.repo.get_branch(board.base).commit.sha
+                    if not re.fullmatch(r"[a-f0-9]{40}", remote):
+                        raise PilotError("GitHub did not return a valid base commit SHA.")
+                    if local == remote:
+                        check("Base", "passed", "Local HEAD matches GitHub.")
+                    else:
+                        available = subprocess.run(
+                            ("git", "cat-file", "-t", remote),
+                            cwd=board.source,
+                            capture_output=True,
+                            text=True,
+                            timeout=5,
+                            check=False,
+                        )
+                        if available.returncode == 0 and available.stdout.strip() == "commit":
+                            check("Base", "passed", "The pinned GitHub base commit exists locally.")
+                        else:
+                            check(
+                                "Base",
+                                "failed",
+                                f"Fetch {board.base} into the configured checkout.",
+                            )
+                    if merge and not review:
+                        check("Merge policy", "failed", "Auto-merge requires auto-review.")
+                    elif merge:
+                        blocker = runner.merge_policy_blocker()
+                        check(
+                            "Merge policy",
+                            "failed" if blocker else "unverified",
+                            blocker
+                            or "No blocking review rule identified; merge is not guaranteed.",
+                        )
+                    elif fields.get("mode") == "autonomous":
+                        runner.verify_review_rule()
+                        check("Draft policy", "passed", "The base meets the autonomous draft gate.")
+            except GithubException as error:
+                check(
+                    "GitHub / branch policy",
+                    "failed",
+                    f"GitHub rejected the read (HTTP {error.status}). Check repository access.",
+                )
+            except (PilotError, OSError, subprocess.SubprocessError) as error:
+                check("GitHub / branch policy", "failed", explain_failure(error)[1])
+        check(
+            "GitHub write access",
+            "unverified",
+            "No write was attempted. GitHub enforces permissions and checks at publication.",
+        )
+        return {"checks": checks}

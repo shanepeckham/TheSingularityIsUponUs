@@ -6,8 +6,22 @@ making it easy to customize for different projects.
 """
 
 from dataclasses import dataclass, field
-from pathlib import Path
-from typing import Optional, Callable
+from pathlib import Path, PurePosixPath
+from typing import Literal, Optional, Callable
+
+from .backlog import validate_task_ref
+
+DEFAULT_PROTECTED_PATHS = (
+    "release_flow/**",
+    "operator_prompts/**",
+    ".github/**",
+    "tests/**",
+    "test_security.py",
+    "dah.json",
+    "specs/**",
+    "pyproject.toml",
+    "uv.lock",
+)
 
 
 @dataclass
@@ -24,10 +38,10 @@ class GitConfig:
     """Prefix for commit messages."""
     
     auto_stash: bool = True
-    """Whether to automatically stash changes before operations."""
+    """Deprecated compatibility field; supervised work now refuses a dirty checkout."""
     
     force_reset: bool = True
-    """Whether to force reset to origin when ensuring clean state."""
+    """Deprecated compatibility field; the controller no longer resets the checkout."""
 
 
 @dataclass
@@ -85,6 +99,31 @@ class ContinuousConfig:
 
 
 @dataclass
+class BudgetConfig:
+    """Configurable spend, execution, and publication limits for one run."""
+
+    max_premium_requests: int = 100
+    max_agent_calls: int = 60
+    max_runtime_minutes: int = 120
+    max_iterations: int = 5
+    max_issues: int = 5
+    max_pull_requests: int = 3
+
+    def __post_init__(self) -> None:
+        for name in (
+            "max_premium_requests",
+            "max_agent_calls",
+            "max_runtime_minutes",
+            "max_iterations",
+            "max_issues",
+            "max_pull_requests",
+        ):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"{name} must be a non-negative integer")
+
+
+@dataclass
 class OperatorConfig:
     """Configuration for the Operator (LLM-as-judge / product owner).
 
@@ -102,7 +141,7 @@ class OperatorConfig:
     """Timeout in seconds for Operator LLM calls."""
 
     judge_after_iteration: bool = True
-    """When True, the Operator judges every iteration's changes."""
+    """When True, the Operator reviews each candidate before publication."""
 
     generate_prompts_before_run: bool = True
     """When True, the Operator runs a full assessment and writes prompts.txt
@@ -143,6 +182,7 @@ class OperatorConfig:
                 "prompts.txt",
                 "operator_prompts/",
                 "validation_report.txt",
+                ".release-flow/",
             ]
 
 
@@ -196,6 +236,9 @@ class ReleaseFlowConfig:
     
     copilot: CopilotConfig = field(default_factory=CopilotConfig)
     """Copilot SDK configuration."""
+
+    harness_plugin_path: Optional[Path] = None
+    """Optional path to the Disciplined AI Harness plugin root."""
     
     pr: PRConfig = field(default_factory=PRConfig)
     """Pull request configuration."""
@@ -203,6 +246,18 @@ class ReleaseFlowConfig:
     continuous: ContinuousConfig = field(default_factory=ContinuousConfig)
     """Continuous mode configuration."""
     
+    budget: BudgetConfig = field(default_factory=BudgetConfig)
+    """Per-run spend, execution, and publication limits."""
+
+    approval_mode: Literal["autonomous", "human"] = "human"
+    """Approval policy for issue, pull-request, and merge actions."""
+
+    task_ref: str | None = None
+    """Optional DAH task reference for a supervised single iteration."""
+
+    protected_paths: list[str] = field(default_factory=list)
+    """Additional repository-relative glob patterns requiring human approval."""
+
     operator: OperatorConfig = field(default_factory=OperatorConfig)
     """Operator (LLM-as-judge / product owner) configuration."""
     
@@ -223,7 +278,37 @@ class ReleaseFlowConfig:
         """Validate configuration after initialization."""
         if isinstance(self.local_path, str):
             self.local_path = Path(self.local_path)
+        if isinstance(self.harness_plugin_path, str):
+            self.harness_plugin_path = Path(self.harness_plugin_path)
+        elif self.harness_plugin_path is not None and not isinstance(
+            self.harness_plugin_path, Path
+        ):
+            raise ValueError("harness_plugin_path must be a filesystem path or None")
+
+        if self.approval_mode not in {"autonomous", "human"}:
+            raise ValueError("approval_mode must be 'autonomous' or 'human'")
+        if self.task_ref is not None:
+            validate_task_ref(self.task_ref)
         
+        if not isinstance(self.protected_paths, list):
+            raise ValueError("protected_paths must be a list of relative glob patterns")
+        for pattern in self.protected_paths:
+            if (
+                not isinstance(pattern, str)
+                or not pattern
+                or pattern != pattern.strip()
+                or "\\" in pattern
+                or any(part in {"", ".", ".."} for part in pattern.split("/"))
+                or PurePosixPath(pattern).is_absolute()
+            ):
+                raise ValueError(
+                    "protected_paths entries must be non-empty repository-relative POSIX "
+                    "glob patterns without '.' or '..' segments"
+                )
+        self.protected_paths = list(
+            dict.fromkeys((*DEFAULT_PROTECTED_PATHS, *self.protected_paths))
+        )
+
         # Validate repository format
         if self.repo:
             import re
@@ -252,15 +337,12 @@ class ReleaseFlowConfig:
         if hasattr(self.operator, 'timeout') and self.operator.timeout <= 0:
             raise ValueError("Operator timeout must be positive")
         
-        # Warn (but allow) when operator and agent share the same model
+        # Keep the Operator independent from the agent it evaluates.
         if self.operator.enabled and self.copilot.model and self.operator.model:
             if self.copilot.model == self.operator.model:
-                import warnings
-                warnings.warn(
-                    f"Operator and agent both use '{self.copilot.model}'. "
-                    f"For independent evaluation consider using a different "
-                    f"--operator-model.",
-                    stacklevel=2,
+                raise ValueError(
+                    f"Operator model must differ from agent model "
+                    f"('{self.copilot.model}')"
                 )
 
 

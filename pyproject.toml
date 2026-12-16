@@ -62,6 +62,9 @@ Issues = "https://github.com/shanepeckham/multi-capability-agent/issues"
 [tool.setuptools.packages.find]
 include = ["release_flow*"]
 
+[tool.setuptools.package-data]
+release_flow = ["web/*.html", "web/*.css", "web/*.js"]
+
 [tool.black]
 line-length = 100
 target-version = ["py310", "py311", "py312"]

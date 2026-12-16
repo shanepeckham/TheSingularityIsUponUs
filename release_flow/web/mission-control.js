@@ -1,0 +1,660 @@
+"use strict";
+
+const $ = (id) => document.getElementById(id);
+const screen = $("screen");
+const labels = {
+  queued: "Queued", scheduled: "Scheduled", running: "Running", ready: "Ready to resume",
+  awaiting_spec: "Spec approval", awaiting_candidate: "Candidate approval",
+  awaiting_merge: "Manual PR review",
+  blocked: "Blocked", failed: "Failed", interrupted: "Interrupted", reconcile: "Reconcile PR",
+  published: "PR published", merged: "Merged", rejected: "Rejected",
+  cancelled: "Cancelled", superseded: "Superseded",
+  passed: "Passed", detected: "Detected", unverified: "Not verified",
+};
+const history = new Set(["published", "merged", "rejected", "cancelled", "superseded"]);
+const active = new Set(["scheduled", "running"]);
+const revisions = new WeakMap();
+let overview;
+let workspace;
+let formReady = false;
+let selectedArtifact = "";
+let refreshId = 0;
+let actionPending = false;
+const filters = { search: "", status: "all" };
+
+function node(tag, attrs, ...children) {
+  const result = document.createElement(tag);
+  for (const [key, value] of Object.entries(attrs || {})) {
+    if (key.startsWith("on")) result.addEventListener(key.slice(2), value);
+    else if (value !== false && value != null) result.setAttribute(key, value === true ? "" : value);
+  }
+  result.append(...children.flat(Infinity).filter((child) => child != null && child !== false));
+  return result;
+}
+
+function update(target, data, render) {
+  if (!target) return;
+  const key = JSON.stringify(data);
+  if (revisions.get(target) === key) return;
+  const focus = target.contains(document.activeElement) ? document.activeElement.getAttribute("href") : null;
+  target.replaceChildren(...[render()].flat());
+  revisions.set(target, key);
+  if (focus) [...target.querySelectorAll("a[href]")].find((link) => link.getAttribute("href") === focus)?.focus();
+}
+
+function badge(status, label = labels[status] || status) {
+  return node("span", { class: "badge", "data-state": status }, label);
+}
+
+function button(text, action, attrs = {}) {
+  return node("button", { type: "button", ...attrs, onclick: action }, text);
+}
+
+function link(text, href, attrs = {}) {
+  return node("a", { href, ...attrs }, text);
+}
+
+function runLink(run, text = run.title, attrs = {}) {
+  return link(text, `#run/${encodeURIComponent(run.id)}`, attrs);
+}
+
+function heading(kicker, title, description) {
+  return node("div", { class: "heading" }, node("div", {},
+    node("p", { class: "eyebrow" }, kicker), node("h1", {}, title), node("p", {}, description)));
+}
+
+function notice(text, error = false) {
+  const element = $("notice");
+  element.textContent = text;
+  element.classList.toggle("error", error);
+  element.hidden = !text;
+}
+
+function output(text, wrap = true) {
+  return node("pre", { class: wrap ? "wrap" : null, tabindex: "0" }, text);
+}
+
+async function request(path, fields) {
+  const options = { cache: "no-store" };
+  if (fields) {
+    if (!overview) throw new Error("Wait for the local controller to connect.");
+    options.method = "POST";
+    options.body = new URLSearchParams({ ...fields, csrf: overview.csrf });
+  }
+  const response = await fetch(new URL(`/api${path}`, window.location.origin), options);
+  if (!response.headers.get("content-type")?.includes("application/json")) {
+    throw new Error(`Local controller returned HTTP ${response.status}.`);
+  }
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error || `Local controller returned HTTP ${response.status}.`);
+  return data;
+}
+
+function formValues(form) {
+  return Object.fromEntries(new FormData(form));
+}
+
+async function action(path, fields, control, destination = false) {
+  if (actionPending) return;
+  actionPending = true;
+  control.disabled = true;
+  notice("Sending request to the controller.");
+  try {
+    const result = await request(path, fields);
+    notice(result.notice);
+    const target = `#run/${encodeURIComponent(result.id)}`;
+    if (destination && result.id && location.hash !== target) location.hash = target;
+    else await refresh();
+  } catch (error) {
+    notice(error.message, true);
+  } finally {
+    actionPending = false;
+    control.disabled = false;
+    syncControls();
+  }
+}
+
+function route() {
+  const value = location.hash.slice(1);
+  if (value.startsWith("run/")) {
+    const [, id, artifact] = value.split("/");
+    return { screen: "run", id, artifact };
+  }
+  if (value.startsWith("new/")) return { screen: "new", reuse: value.slice(4) };
+  return { screen: ["runs", "inbox", "new"].includes(value) ? value : "overview" };
+}
+
+function syncControls() {
+  if (!overview) return;
+  const lane = $("lane");
+  lane.disabled = actionPending;
+  lane.textContent = overview.enabled ? "Pause spec runs" : "Allow spec runs";
+  lane.title = overview.enabled
+    ? "Pausing prevents new steps; work already in flight may finish." : "Allow queued spec runs to start.";
+  if ($("start-new")) {
+    $("start-new").disabled = actionPending || !formReady || !overview.enabled || overview.busy;
+    $("start-hint").textContent = !overview.enabled ? "Spec runs are paused. Queue now or allow spec runs to start."
+      : overview.busy ? "The worker is occupied. Queue this run and start it when the worker is free."
+      : "Preflight does not run tests, spend agent budget, or attempt GitHub writes.";
+  }
+}
+
+async function refresh() {
+  const id = ++refreshId;
+  const current = route();
+  try {
+    const data = await request("/overview");
+    if (id !== refreshId) return;
+    overview = data;
+    $("repo").textContent = data.repo;
+    $("base").textContent = data.base;
+    $("inbox-count").textContent = data.runs.filter((run) => run.attention).length;
+    $("connection").textContent = "Live";
+    $("connection").title = `Last synced ${new Date().toLocaleTimeString()}`;
+    syncControls();
+    if (current.screen === "run") {
+      try {
+        const run = await request(`/runs/${encodeURIComponent(current.id)}`);
+        if (id === refreshId) renderWorkspace(run);
+      } catch (error) {
+        if (id === refreshId) {
+          update($("run-header"), error.message, () => heading("Run workspace", "Cannot read run", error.message));
+        }
+      }
+    } else if (current.screen !== "new") {
+      renderOverview(current.screen);
+    }
+  } catch (error) {
+    if (id !== refreshId) return;
+    $("connection").textContent = overview ? "Updates disconnected" : "Controller unavailable";
+    $("connection").title = error.message;
+    if (!overview && $("results")) $("results").textContent = error.message;
+  }
+}
+
+function table(runs, empty) {
+  if (!runs.length) return node("p", { class: "muted" }, empty);
+  return node("div", { class: "table-wrap" }, node("table", {},
+    node("thead", {}, node("tr", {}, ["Run", "Status", "Stage", "Agent", "Premium"].map(
+      (key) => node("th", { scope: "col" }, key)))),
+    node("tbody", {}, runs.map((run) => node("tr", {},
+      node("td", {}, runLink(run), node("br"), node("small", {}, run.path)),
+      node("td", {}, badge(run.status)), node("td", {}, run.stage || "—"),
+      node("td", {}, run.session_agent || run.agent || "—"),
+      node("td", {}, run.budget ? `${run.budget.premium}${run.budget.unknown ? " + unknown" : ""}` : "—"))))));
+}
+
+function interventions(runs, inbox) {
+  if (!runs.length) return node("p", { class: "muted" }, "Nothing needs your attention.");
+  return node("div", { class: "card-list" }, runs.map((run) => {
+    const card = node("article", { class: "panel item" },
+      badge(run.status), node("h3", {}, runLink(run)), node("p", {}, run.reason),
+      run.next_action && node("p", { class: "muted" }, run.next_action));
+    if (inbox) card.append(runActions(run, false));
+    else card.append(node("div", {}, runLink(run, run.approval ? "Review evidence" : "Open run")));
+    return card;
+  }));
+}
+
+function renderOverview(view) {
+  if (!overview) return;
+  const runs = overview.runs;
+  const attention = runs.filter((run) => run.attention);
+  const current = runs.filter((run) => !history.has(run.status));
+  const completed = runs.filter((run) => history.has(run.status));
+  const results = $("results");
+  if (view === "overview") {
+    update(results, runs, () => {
+      const total = runs.reduce((sum, run) => sum + (run.budget?.premium || 0), 0);
+      const unresolved = runs.filter((run) => run.budget?.unknown).length;
+      const metrics = [
+        ["Running / scheduled", runs.filter((run) => active.has(run.status)).length],
+        ["Needs your attention", attention.length],
+        ["Published / merged", runs.filter((run) => ["published", "merged"].includes(run.status)).length],
+        ["Measured premium requests", new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 }).format(total)],
+      ];
+      return [
+        node("div", { class: "cards" }, metrics.map(([label, amount]) =>
+          node("section", { class: "panel metric" }, node("p", {}, label), node("strong", {}, amount),
+            label.startsWith("Measured") && node("small", {},
+              unresolved ? `${unresolved} run(s) also have unknown usage.` : "Across saved runs on this target.")))),
+        node("section", { class: "panel" }, node("div", { class: "heading" },
+          node("h2", {}, "Needs your attention"), link("Open inbox", "#inbox")),
+          interventions(attention.slice(0, 4), false)),
+        node("section", { class: "panel" }, node("h2", {}, "Open runs"),
+          table(current.slice(0, 8), "No open runs. Start with a prompt or an existing spec.")),
+        node("section", { class: "panel" }, node("h2", {}, "Recent history"),
+          table(completed.slice(0, 5), "No completed or retired runs yet.")),
+      ];
+    });
+  } else if (view === "inbox") {
+    update(results, attention, () => interventions(attention, true));
+  } else {
+    const filtered = runs.filter((run) => {
+      const matches = [run.title, run.path, run.id, run.agent || ""].join(" ").toLowerCase()
+        .includes(filters.search.toLowerCase().trim());
+      const status = filters.status;
+      return matches && (status === "all" || run.status === status || (status === "attention" && run.attention)
+        || (status === "history" && history.has(run.status)) || (status === "active" && active.has(run.status)));
+    });
+    update(results, filtered, () => node("section", { class: "panel" },
+      table(filtered, "No runs match these filters.")));
+  }
+}
+
+function budgetForm(run) {
+  const limits = run.budget?.limit;
+  const field = (title, name, value, max) => node("label", {}, title,
+    node("input", { name, type: "number", min: "0", max, value, required: true }));
+  const submit = node("button", { class: "primary" }, run.reconcile ? "Reconcile PR" : "Start / resume");
+  return node("form", { class: "form-stack", onsubmit: (event) => {
+    event.preventDefault();
+    action("/spec/run", { run_id: run.id, ...formValues(event.currentTarget) }, submit);
+  } }, node("div", { class: "fields" },
+    field("Draft PR quota", "quota", limits?.quota ?? 1, "1"),
+    field("Runtime limit (minutes)", "minutes", limits?.minutes ?? 120),
+    field("Premium requests", "premium", limits?.premium ?? (run.retry_of ? "" : 100))),
+  node("div", {}, submit));
+}
+
+function runActions(run, inWorkspace) {
+  const items = [];
+  const fields = { run_id: run.id };
+  if (run.approval) {
+    const spec = run.approval.stage === "spec";
+    const artifact = spec ? "spec" : "diff";
+    if (!inWorkspace) {
+      items.push(link(spec ? "Review spec" : "Review candidate", `#run/${run.id}/${artifact}`));
+    } else {
+      items.push(button(spec ? "View generated spec" : "View candidate diff", () => loadArtifact(run.id, artifact)));
+    }
+    for (const decision of ["approve", "deny"]) {
+      const title = `${decision === "approve" ? "Approve" : "Deny"} ${spec ? "spec" : "candidate"}`;
+      const control = button(title, () => {
+        if (decision === "deny" && !window.confirm(`${title}? This run cannot be resumed after denial.`)) return;
+        action("/spec/decide", { ...fields, ...run.approval, decision }, control);
+      }, { class: decision === "deny" ? "danger" : "" });
+      items.push(control);
+    }
+  }
+  if (run.pr_url) items.push(link("Open PR in GitHub", run.pr_url, { rel: "noreferrer" }));
+  if (run.replacement) items.push(runLink({ id: run.replacement }, "Open replacement"));
+  if (run.new_run) items.push(link("Prepare a new run", `#new/${run.id}`));
+  if (run.resubmit) {
+    const label = run.status === "cancelled" ? "Requeue saved request" : "Queue linked replacement";
+    const control = button(label, () => action("/spec/resubmit", fields, control, true));
+    items.push(control);
+  }
+  if (run.cancel && inWorkspace) {
+    const control = button("Cancel inactive run", () => {
+      if (window.confirm("Cancel this run? Saved evidence will be retained.")) action("/spec/cancel", fields, control);
+    }, { class: "danger" });
+    items.push(control);
+  }
+  const children = [node("div", { class: "actions" }, items)];
+  if (run.resume && (inWorkspace || run.attention)) {
+    children.push(node("details", { class: "section" },
+      node("summary", {}, run.reconcile ? "Reconcile the existing PR attempt" : "Resume with limits"), budgetForm(run)));
+  }
+  if (run.resubmit) for (const reservation of run.reservations) {
+    const submit = node("button", {}, "Record verified usage");
+    children.push(node("details", { class: "section" }, node("summary", {}, "Reconcile verified billing"),
+      node("form", { class: "form-stack", onsubmit: (event) => {
+        event.preventDefault();
+        action("/spec/verify-usage", { ...fields, reservation, ...formValues(event.currentTarget) }, submit);
+      } }, node("p", { class: "muted" }, "Enter only billing you verified for this call. Do not enter credentials."),
+      node("label", {}, "Verified premium requests", node("input", { name: "usage", type: "number", min: "0", step: "any", required: true })),
+      node("label", {}, "Billing evidence reference", node("input", { name: "evidence", maxlength: "500", required: true })),
+      node("div", {}, submit))));
+  }
+  return node("div", { class: "form-stack" }, children);
+}
+
+function definitions(values) {
+  return node("dl", {}, values.map(([term, value]) => [
+    node("dt", {}, term), node("dd", {}, String(value ?? "Not reported")),
+  ]));
+}
+
+function classify(kind) {
+  if (kind.startsWith("subagent.")) return "Subagents";
+  if (kind.startsWith("tool.") || kind === "skill.invoked") return "Tools";
+  if (kind === "session.error") return "Errors";
+  if (kind.endsWith(".message")) return "Messages";
+  return "Session";
+}
+
+function renderEvents(run) {
+  const events = $("events");
+  const filter = $("event-filter").value;
+  const phase = $("phase-filter");
+  const phases = [...new Set(run.events.map((event) => event.phase))];
+  if (JSON.stringify(phases) !== phase.dataset.values) {
+    const current = phase.value;
+    phase.replaceChildren(node("option", { value: "*" }, "All phases"),
+      ...phases.map((name) => node("option", { value: name }, name || "Phase not reported")));
+    phase.value = phases.includes(current) ? current : "*";
+    phase.dataset.values = JSON.stringify(phases);
+  }
+  const list = run.events.map((event, index) => ({ ...event, key: `${event.time}-${index}` }))
+    .filter((event) => (filter === "*" || classify(event.type) === filter) &&
+      (phase.value === "*" || event.phase === phase.value));
+  update(events, list, () => {
+    const opened = new Set([...events.querySelectorAll("details[open]")].map((item) => item.dataset.key));
+    if (!list.length) return node("p", { class: "muted" }, "No matching conversation events.");
+    return list.map((item) => node("details", { "data-key": item.key, "data-kind": classify(item.type), open: opened.has(item.key) },
+      node("summary", {}, item.title, " ", node("small", {}, item.phase || "Phase not reported", " · ", item.time)),
+      item.text ? output(item.text) : node("p", { class: "muted" }, "No additional detail reported.")));
+  });
+  $("events-note").textContent = run.events_truncated
+    ? "Showing the latest 300 events from the saved transcript."
+    : `${run.events.length} event(s) in the saved transcript.`;
+}
+
+async function loadArtifact(id, key) {
+  const panel = $("artifact-body");
+  if (!panel) return;
+  selectedArtifact = key;
+  for (const control of $("artifact-picker").querySelectorAll("button")) {
+    control.setAttribute("aria-pressed", control.dataset.key === key);
+  }
+  panel.textContent = "Loading saved evidence.";
+  try {
+    const data = await request(`/runs/${encodeURIComponent(id)}/artifacts/${encodeURIComponent(key)}`);
+    if (!panel.isConnected || selectedArtifact !== key) return;
+    const text = key === "diff" ? node("pre", { class: "diff", tabindex: "0" },
+      data.text.split("\n").map((line) => node("span", { class: line.startsWith("@@") ? "hunk"
+        : line.startsWith("+") ? "addition" : line.startsWith("-") ? "deletion" : "" }, line)))
+      : output(data.text);
+    panel.replaceChildren(node("h3", {}, data.label), text,
+      ...(data.truncated ? [node("p", { class: "muted" }, "Preview limited to 256 KiB. The full artifact is in the saved run directory.")] : []));
+  } catch (error) {
+    if (panel.isConnected && selectedArtifact === key) panel.textContent = error.message;
+  }
+}
+
+function renderWorkspace(run) {
+  workspace = run;
+  update($("run-header"), [run.title, run.status, run.path, run.flow], () => [
+    link("Back to runs", "#runs"),
+    heading("Run workspace", run.title, `${run.path} · ${run.flow}`),
+    badge(run.status),
+  ]);
+  update($("stage-body"), [run.stages, run.stage_note, run.status], () => [
+    node("ol", { class: "stages", "aria-label": "Run stages" }, run.stages.map((stage) => {
+      const waiting = stage.state === "current" && run.status.startsWith("awaiting");
+      return node("li", { "aria-current": ["current", "blocked"].includes(stage.state) ? "step" : null },
+        node("strong", {}, stage.name),
+        badge(waiting ? run.status : stage.state, waiting ? "Waiting for decision" :
+          stage.state === "current" && !active.has(run.status) ? "Last reported" : stage.label));
+    })),
+    node("p", { class: "muted" }, run.stage_note),
+  ]);
+  const actionKey = ["status", "reason", "next_action", "approval", "resume", "reconcile",
+    "cancel", "resubmit", "reservations", "replacement", "pr_url", "new_run", "retry_of"];
+  update($("action-body"), [...actionKey.map((key) => run[key]), run.budget.limit], () => [
+    node("p", { class: "break" }, run.reason || run.step || "No execution recorded."),
+    run.next_action ? node("p", { class: "muted" }, run.next_action) : node("span"),
+    runActions(run, true),
+  ]);
+  update($("agents"), [run.session_agent, run.step, run.configured_model, run.requested_model,
+    run.confirmed_model, run.subagent, run.activity], () => [
+    definitions([
+      ["Implementing agent", run.agent], ["Last session agent", run.session_agent],
+      ...(run.spec_agent ? [["Spec writer", run.spec_agent]] : []),
+      ...(run.reviewer ? [["Review agent", run.reviewer]] : []),
+      ["Configured model", run.configured_model || "Copilot default"], ["Requested model", run.requested_model],
+      ["Latest confirmed model", run.confirmed_model], ["Latest subagent event", run.subagent],
+    ]),
+    node("details", { class: "section" }, node("summary", {}, "Recent controller activity"),
+      node("ul", {}, (run.activity.length ? run.activity : ["No activity recorded."]).map((step) => node("li", {}, step)))),
+  ]);
+  update($("run-budget"), [run.budget, run.base_sha, run.decisions], () => [
+    definitions([
+      ["Measured premium requests", `${run.budget.premium}${run.budget.limit ? ` / ${run.budget.limit.premium}` : ""}${run.budget.unknown ? " + unknown" : ""}`],
+      ["Recorded runtime", `${(run.budget.runtime / 60).toFixed(1)} min${run.budget.limit ? ` / ${run.budget.limit.minutes} min` : ""}`],
+      ["Agent calls", run.budget.calls], ["PRs / reservations", `${run.budget.prs}${run.budget.limit ? ` / ${run.budget.limit.quota}` : ""}`],
+      ["Test command", run.command], ["Base commit", run.base_sha],
+    ]),
+    ...(run.decisions.length ? [node("details", { class: "section" }, node("summary", {}, "Recorded decisions"),
+      node("ul", {}, run.decisions.map((decision) => node("li", {},
+        `${decision.action}: ${decision.approved ? "approved" : "denied"} (${decision.actor})`))))] : []),
+  ]);
+  const picker = $("artifact-picker");
+  update(picker, run.artifacts, () => run.artifacts.map(({ id, label }) =>
+    button(label, () => loadArtifact(run.id, id), { "data-key": id, "aria-pressed": String(selectedArtifact === id) })));
+  if (!selectedArtifact) {
+    const deepLink = route().artifact;
+    const preferred = deepLink || (run.approval?.stage === "spec" ? "spec" : run.approval ? "diff" : "");
+    if (run.artifacts.some(({ id }) => id === preferred)) loadArtifact(run.id, preferred);
+  }
+  renderEvents(run);
+}
+
+function workspaceShell() {
+  const panel = (id, title) => node("section", { class: "panel" }, node("h2", {}, title), node("div", { id }));
+  const filters = node("div", { class: "fields" },
+    node("label", {}, "Event type", node("select", { id: "event-filter", onchange: () => renderEvents(workspace) },
+      ["*", "Messages", "Tools", "Subagents", "Errors", "Session"].map((kind) =>
+        node("option", { value: kind }, kind === "*" ? "All events" : kind)))),
+    node("label", {}, "Phase", node("select", { id: "phase-filter", onchange: () => renderEvents(workspace) },
+      node("option", { value: "*" }, "All phases"))));
+  screen.append(node("header", { id: "run-header" }, heading("Run workspace", "Loading run", "Reading saved evidence.")),
+    panel("stage-body", "Stage timeline"),
+    node("div", { class: "workspace-grid" },
+      node("div", {},
+        node("section", { class: "panel" }, node("h2", {}, "Artifacts and changes"),
+          node("div", { id: "artifact-picker", class: "artifact-picker" }),
+          node("div", { id: "artifact-body" }, "Select an artifact to inspect it.")),
+        node("section", { class: "panel" }, node("h2", {}, "Conversation"), filters,
+          node("p", { id: "events-note", class: "muted" }),
+          node("div", { id: "events", class: "events" }))),
+      node("div", {}, panel("action-body", "Status and actions"),
+        panel("agents", "Agents and models"), panel("run-budget", "Budget and execution"))));
+}
+
+function createFields(form) {
+  const { preset, template, ...fields } = formValues(form);
+  fields.mode = preset === "autonomous" ? "autonomous" : "human";
+  fields.agent = `${$("plugin").value}::${$("implementer").value}`;
+  if (template === "spec") delete fields.approve_spec;
+  return fields;
+}
+
+function policyText(form) {
+  const fields = createFields(form);
+  $("policy-summary").textContent = [
+    fields.approve_spec ? "Spec approval required." : "No spec approval gate.",
+    fields.mode === "human" ? "Candidate publication requires your approval." : "The controller may publish a draft under repository policy.",
+    fields.auto_merge ? "Auto-merge is requested, subject to review, CI and GitHub rules." : "Merge remains human-owned.",
+  ].join(" ");
+}
+
+async function setupCreation(reuse) {
+  const form = $("create-form");
+  const input = (name) => form.elements.namedItem(name);
+  const queue = form.querySelector('button[value="queue"]');
+  queue.disabled = true;
+  formReady = false;
+  const template = () => {
+    const prompt = input("template").value === "prompt";
+    $("prompt-fields").hidden = !prompt;
+    $("existing-fields").hidden = prompt;
+    $("author-field").hidden = $("spec-gate").hidden = !prompt;
+    input("preset").querySelector('[value="guided"]').disabled = !prompt;
+    input("prompt").required = prompt;
+    input("spec").required = !prompt;
+    for (const key of ["prompt", "slug", "spec", "approve_spec", "spec_agent"]) {
+      input(key).disabled = key === "spec" ? prompt : !prompt;
+    }
+    if (!prompt && input("preset").value === "guided") input("preset").value = "supervised";
+    policyText(form);
+  };
+  const configChanged = () => {
+    $("preflight").replaceChildren();
+    policyText(form);
+  };
+  form.addEventListener("input", configChanged);
+  input("template").addEventListener("change", template);
+  input("preset").addEventListener("change", () => {
+    input("approve_spec").checked = input("preset").value === "guided";
+    template();
+  });
+  input("auto_merge").addEventListener("change", () => {
+    if (input("auto_merge").checked) input("auto_review").checked = true;
+    policyText(form);
+  });
+  form.addEventListener("invalid", (event) => {
+    const details = event.target.closest("details");
+    if (details) details.open = true;
+  }, true);
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const control = event.submitter || queue;
+    action("/spec/enqueue", { ...createFields(form), start: control.value === "start" ? "1" : "0" }, control, true);
+  });
+  $("check-setup").addEventListener("click", async (event) => {
+    const control = event.currentTarget;
+    const preflight = $("preflight");
+    const fields = createFields(form);
+    control.disabled = true;
+    preflight.textContent = "Checking local configuration and GitHub policy.";
+    try {
+      const { checks } = await request("/preflight", fields);
+      if (!form.isConnected || JSON.stringify(fields) !== JSON.stringify(createFields(form))) return;
+      preflight.replaceChildren(node("ul", { class: "checks" }, checks.map((check) =>
+        node("li", {}, badge(check.state), " · ", node("strong", {}, check.name), ` — ${check.detail}`))));
+    } catch (error) {
+      preflight.textContent = error.message;
+    } finally {
+      control.disabled = false;
+    }
+  });
+  $("preview-spec").addEventListener("click", async () => {
+    const panel = $("spec-preview");
+    const path = input("spec").value;
+    if (!path) { panel.textContent = "Choose a specification first."; return; }
+    panel.textContent = "Loading checked-out spec.";
+    try {
+      const spec = await request(`/spec-preview?path=${encodeURIComponent(path)}`);
+      if (path === input("spec").value) panel.replaceChildren(node("h3", {}, spec.path), output(spec.text));
+    } catch (error) { panel.textContent = error.message; }
+  });
+  input("spec").addEventListener("input", () => $("spec-preview").replaceChildren());
+  template();
+  try {
+    const data = await request("/setup");
+    if (!form.isConnected) return;
+    const option = (value, label = value) => node("option", { value }, label);
+    $("available-specs").replaceChildren(...data.specs.map((path) => option(path)));
+    $("available-models").replaceChildren(...data.models.map((model) => option(model)));
+    input("model").value = data.model;
+    input("command").value = data.command;
+    input("allowed").value = data.allowed;
+    $("detection").textContent = data.error || data.evidence.join(" ");
+    const plugin = $("plugin");
+    plugin.replaceChildren(...data.plugins.map(({ root, name }) => option(root, name)));
+    if (!data.plugins.length) plugin.replaceChildren(option("", "No installed agent plugin found"));
+    const defaultPlugin = data.plugins.find(({ agents }) => agents.includes(data.defaults.agent));
+    if (defaultPlugin) plugin.value = defaultPlugin.root;
+    const updateAgents = () => {
+      const agents = data.plugins.find(({ root }) => root === plugin.value)?.agents || [];
+      for (const [control, key] of [[$("implementer"), "agent"], [input("spec_agent"), "spec_agent"],
+        [input("reviewer"), "reviewer"]]) {
+        control.replaceChildren(...agents.map((agent) => option(agent)));
+        if (agents.includes(data.defaults[key])) control.value = data.defaults[key];
+      }
+    };
+    plugin.addEventListener("change", updateAgents);
+    updateAgents();
+    if (reuse) {
+      const run = await request(`/runs/${encodeURIComponent(reuse)}`);
+      if (!form.isConnected) return;
+      input("template").value = run.spec_agent ? "prompt" : "spec";
+      input("preset").value = run.mode === "autonomous" ? "autonomous" : "supervised";
+      input("model").value = run.configured_model || "";
+      input("command").value = run.command;
+      input("allowed").value = run.allowed;
+      if (data.plugins.some(({ root }) => root === run.plugin)) {
+        plugin.value = run.plugin;
+        updateAgents();
+        $("implementer").value = run.agent;
+        if (run.spec_agent) input("spec_agent").value = run.spec_agent;
+      }
+      if (run.spec_agent) {
+        const prompt = await request(`/runs/${encodeURIComponent(reuse)}/artifacts/prompt`);
+        if (!form.isConnected) return;
+        input("prompt").value = prompt.text;
+        input("approve_spec").checked = true;
+      } else {
+        input("spec").value = run.path;
+        notice("The new run will use the current spec at this path. Preview it before queueing.");
+      }
+    }
+    template();
+    formReady = data.plugins.length > 0;
+    queue.disabled = !formReady;
+    if (!formReady) notice("Install or configure a Copilot agent plugin before queueing work.", true);
+  } catch (error) {
+    if (form.isConnected) notice(error.message, true);
+  }
+  syncControls();
+}
+
+function navigate() {
+  const current = route();
+  const destination = current.screen === "run" ? "runs" : current.screen;
+  for (const view of ["overview", "runs", "inbox"]) {
+    if (view === destination) $(`nav-${view}`).setAttribute("aria-current", "page");
+    else $(`nav-${view}`).removeAttribute("aria-current");
+  }
+  selectedArtifact = "";
+  workspace = undefined;
+  screen.replaceChildren();
+  if (current.screen === "run") {
+    workspaceShell();
+  } else if (current.screen === "new") {
+    screen.append($("create-template").content.cloneNode(true));
+    setupCreation(current.reuse);
+  } else {
+    const titles = {
+      overview: ["Operations", "Mission Control", "Supervise the specification-to-PR lifecycle on this target."],
+      runs: ["Run history", "Runs", "Filter open and historical work. Newest runs appear first."],
+      inbox: ["Operator decisions", "Inbox", "Review approval gates, blockers, and interrupted work in one place."],
+    };
+    screen.append(heading(...titles[current.screen]));
+    if (current.screen === "runs") {
+      screen.append(node("div", { class: "fields" },
+        node("label", {}, "Search runs", node("input", { type: "search", value: filters.search,
+          oninput: (event) => { filters.search = event.target.value; renderOverview("runs"); } })),
+        node("label", {}, "Status", node("select", { onchange: (event) => {
+          filters.status = event.target.value; renderOverview("runs");
+        } }, Object.entries({ all: "All runs", active: "Active", attention: "Needs attention",
+          history: "History", ...labels }).filter(([key]) => !["passed", "detected", "unverified"].includes(key))
+          .map(([value, name]) => node("option", { value, selected: value === filters.status }, name))))));
+    }
+    screen.append(node("div", { id: "results", class: "form-stack" }, node("p", {}, "Loading saved runs.")));
+    renderOverview(current.screen);
+  }
+  refresh();
+}
+
+$("lane").addEventListener("click", (event) => {
+  if (!overview) return;
+  action(overview.enabled ? "/spec/pause" : "/spec/enable", {}, event.currentTarget);
+});
+document.querySelector(".skip").addEventListener("click", (event) => {
+  event.preventDefault();
+  $("content").focus();
+});
+window.addEventListener("hashchange", () => {
+  navigate();
+  $("content").focus();
+});
+navigate();
+setInterval(() => {
+  if (document.visibilityState === "visible") refresh();
+}, 2500);
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") refresh();
+});

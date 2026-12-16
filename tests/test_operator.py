@@ -177,10 +177,14 @@ class TestOperatorPromptTemplates:
             agent_prompt="Fix bugs",
             changes_summary="Fixed 3 bugs",
             files_changed="core.py, utils.py",
+            candidate_diff="diff contents",
+            test_evidence="pytest exit code: 0",
         )
         assert "Fix bugs" in prompt
         assert "Fixed 3 bugs" in prompt
         assert "core.py, utils.py" in prompt
+        assert "diff contents" in prompt
+        assert "pytest exit code: 0" in prompt
         assert "PASS" in prompt
         assert "FAIL" in prompt
 
@@ -251,6 +255,60 @@ class TestOperatorPromptsFile:
 @pytest.mark.asyncio
 class TestOperatorJudge:
     """Tests for the Operator judge functionality."""
+
+    async def test_judge_prompt_includes_candidate_diff_and_test_evidence(self):
+        config = ReleaseFlowConfig(
+            repo="owner/repo",
+            local_path=Path.cwd(),
+            copilot=CopilotConfig(model="gpt-4o"),
+            operator=OperatorConfig(enabled=True, model="claude-3.5-sonnet"),
+        )
+        op = Operator(config)
+        op._send_prompt = AsyncMock(return_value="Verdict: PASS\nGood changes.")
+
+        await op.judge_changes(
+            agent_prompt="Fix error handling",
+            changes_summary="Added validation",
+            files_changed=["core.py"],
+            candidate_diff="diff --git a/core.py b/core.py",
+            test_evidence="pytest exit code: 0",
+        )
+
+        prompt = op._send_prompt.await_args.args[0]
+        assert "diff --git a/core.py b/core.py" in prompt
+        assert "pytest exit code: 0" in prompt
+
+    async def test_legacy_custom_judge_prompt_still_receives_review_evidence(self, tmp_path):
+        prompts_dir = tmp_path / "operator-prompts"
+        prompts_dir.mkdir()
+        (prompts_dir / "judge.md").write_text(
+            "Review {agent_prompt}: {changes_summary}; {files_changed}",
+            encoding="utf-8",
+        )
+        config = ReleaseFlowConfig(
+            repo="owner/repo",
+            local_path=tmp_path,
+            copilot=CopilotConfig(model="gpt-4o"),
+            operator=OperatorConfig(
+                enabled=True,
+                model="claude-3.5-sonnet",
+                operator_prompts_dir=str(prompts_dir),
+            ),
+        )
+        op = Operator(config)
+        op._send_prompt = AsyncMock(return_value="Verdict: PASS\nGood changes.")
+
+        await op.judge_changes(
+            agent_prompt="Fix error handling",
+            changes_summary="Added validation",
+            files_changed=["core.py"],
+            candidate_diff="candidate patch",
+            test_evidence="pytest exit code: 0",
+        )
+
+        prompt = op._send_prompt.await_args.args[0]
+        assert "candidate patch" in prompt
+        assert "pytest exit code: 0" in prompt
 
     async def test_judge_pass_verdict(self):
         """Test judge returns PASS verdict."""
