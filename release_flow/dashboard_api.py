@@ -15,7 +15,7 @@ from github import GithubException
 
 from .backlog import CANCELLED, WorkItem
 from .budget import BudgetLimitError
-from .harness import HarnessPluginError
+from .harness import DEFAULT_HARNESS, HARNESS_ADAPTERS, HarnessPluginError
 from .ledger import LedgerSnapshot, RunLedger
 from .pilot import PilotError
 from .spec_run import (
@@ -425,7 +425,9 @@ class MissionControl:
                 "agent": DEFAULT_AGENT,
                 "spec_agent": DEFAULT_SPEC_AGENT,
                 "reviewer": DEFAULT_REVIEWER,
+                "harness": DEFAULT_HARNESS,
             },
+            "harnesses": sorted(HARNESS_ADAPTERS),
             "plugins": [
                 {"name": plugin.name, "root": str(plugin.root), "agents": plugin.agent_names}
                 for plugin in board.plugins()

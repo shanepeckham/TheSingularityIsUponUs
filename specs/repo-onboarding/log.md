@@ -29,3 +29,8 @@
 
 - Change: Keep repository memory keyed by evidence digest so unchanged CI files reuse parsed commands and only changed evidence is reassessed; record per-finding resolved outcomes after reassessment.
 - Checks: `tests/test_onboarding.py` failed first, then 16 passed; `tests/test_spec_run.py` 32 passed; Black and Ruff clean. Deviation: none.
+
+## 2026-12-17 T-006
+
+- Change: Move DAH and generic prompt methods into a registered HarnessAdapter set chosen by SpecRequest.harness (default DAH, generic for non-DAH plugins); legacy requests infer the harness from the stored agent; expose the choice in the dashboard, API, and CLI.
+- Checks: `tests/test_harness.py` failed first; harness, spec-run, dashboard, and pilot-CLI tests 77 passed; Black and Ruff clean. Deviation: none.

@@ -11,6 +11,7 @@ from github import Auth, Github, GithubException
 from .backlog import Backlog
 from .budget import BudgetLimitError
 from .config import BudgetConfig, ReleaseFlowConfig
+from .harness import HARNESS_ADAPTERS
 from .pilot import LANE, DocsPilot, PilotError
 from .pilot_metrics import collect_baseline
 from .spec_run import LANE as SPEC_LANE
@@ -101,6 +102,11 @@ def main(argv: list[str]) -> None:
         "--auto-review", action="store_true", help="Review the candidate with a read-only agent"
     )
     spec_enqueue.add_argument("--reviewer", default=DEFAULT_REVIEWER, help="Plugin review agent")
+    spec_enqueue.add_argument(
+        "--harness",
+        choices=sorted(HARNESS_ADAPTERS),
+        help="Prompt adapter; defaults to DAH unless the plugin is a generic plugin",
+    )
     spec_enqueue.add_argument(
         "--auto-merge",
         action="store_true",
@@ -278,6 +284,7 @@ def main(argv: list[str]) -> None:
                         prompt=prompt,
                         spec_agent=args.spec_agent,
                         approve_spec=args.approve_spec,
+                        harness=args.harness,
                     )
                     print(f"Queued spec {item.path}: {item.run_id}")
                 elif args.action == "spec-run":
