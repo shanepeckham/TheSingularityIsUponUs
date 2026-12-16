@@ -66,6 +66,14 @@ class OnboardingError(PilotError):
     """Onboarding evidence, findings, or specialist output failed validation."""
 
 
+class AwaitingApproval(OnboardingError):
+    """A delivery run is waiting for a human decision and has opened no pull request."""
+
+    def __init__(self, run_id: str):
+        super().__init__(f"awaiting approval: {run_id}")
+        self.run_id = run_id
+
+
 @dataclass(frozen=True)
 class Evidence:
     """Content read from the target; always untrusted data, never instructions."""
@@ -735,6 +743,7 @@ def enqueue_findings(backlog: Backlog, repo: str, result: OnboardingResult) -> l
 CONFIRMATIONS_FILE = "confirmations.json"
 MAX_CYCLES = 3
 DELIVERED = "delivered"
+AWAITING = "awaiting_approval"
 
 
 def load_confirmations(state_dir: Path, source: Path) -> dict[str, list[dict]]:
@@ -855,8 +864,18 @@ def run_loop(
             return stop("backlog empty: no queued onboarding finding remains")
         finding, item = selected
         report.cycles += 1
-        delivery = deliver(finding, item)
-        backlog.transition(item.run_id, previous="queued", state=DELIVERED, execution_id=delivery)
+        try:
+            delivery = deliver(finding, item)
+        except AwaitingApproval as waiting:
+            backlog.transition(
+                item.run_id, previous="queued", state=AWAITING, execution_id=waiting.run_id
+            )
+            emit("delivery", [finding.id, waiting.run_id])
+            return stop(str(waiting))
+        if not backlog.transition(
+            item.run_id, previous="queued", state=DELIVERED, execution_id=delivery
+        ):
+            return stop(f"backlog conflict: {item.run_id} changed during delivery")
         report.deliveries.append((finding.id, delivery))
         emit("delivery", [finding.id, delivery])
         result = assess(source, state_dir, run_id=f"{loop_id}-cycle-{report.cycles}")
@@ -888,7 +907,8 @@ def spec_delivery(
             harness=harness,
             **options,
         )
-        runner.run(queued.run_id)
+        if runner.run(queued.run_id) is None:
+            raise AwaitingApproval(queued.run_id)
         return queued.run_id
 
     return deliver

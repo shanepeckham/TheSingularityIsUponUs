@@ -342,6 +342,7 @@ def _loop(agentaeology, tmp_path, **options):
         delivered.append(finding.id)
         return f"delivery-{len(delivered)}"
 
+    deliver = options.pop("deliver", deliver)
     command = "PYTHONPATH=src python -m unittest discover -s tests -v"
     if options.pop("confirm", True):
         onboarding.confirm_command(tmp_path / "state", agentaeology, command, owner="owner")
@@ -429,6 +430,44 @@ def test_target_ci_text_never_reaches_finding_text_or_escapes_the_prompt_fence(t
     deliver(hostile, Mock())
     prompt = runner.enqueue.call_args.kwargs["prompt"]
     assert prompt.count("```") == 2
+
+
+def test_loop_stops_awaiting_approval_when_delivery_opens_no_pr(agentaeology, tmp_path):
+    from unittest.mock import Mock
+
+    runner = Mock()
+    runner.enqueue.return_value = Mock(run_id="r9")
+    runner.run.return_value = None
+    deliver = onboarding.spec_delivery(runner, allowed_paths="**", test_command="t", mode="human")
+    with pytest.raises(onboarding.AwaitingApproval, match="r9"):
+        deliver(onboarding.Finding("x", "low", "Add it.", ("EV-1",)), Mock())
+    report, _, backlog = _loop(agentaeology, tmp_path, deliver=deliver)
+    assert report.cycles == 1 and report.stop_reason == "awaiting approval: r9"
+    assert not report.deliveries and runner.run.call_count == 2
+    states = [item.state for item in backlog.list("owner/agentaeology", onboarding.LANE)]
+    assert states.count(onboarding.AWAITING) == 1 and onboarding.DELIVERED not in states
+    assert "reassessment" not in [event["stage"] for event in report.events]
+
+
+def test_loop_stops_when_the_backlog_item_changed_during_delivery(agentaeology, tmp_path):
+    def deliver(finding, item):
+        backlog.cancel(item.run_id)
+        return "d1"
+
+    from release_flow.backlog import Backlog
+
+    backlog = Backlog(tmp_path / "backlog")
+    command = "PYTHONPATH=src python -m unittest discover -s tests -v"
+    onboarding.confirm_command(tmp_path / "state", agentaeology, command, owner="owner")
+    report = onboarding.run_loop(
+        agentaeology,
+        tmp_path / "state",
+        backlog,
+        "owner/agentaeology",
+        test_command=command,
+        deliver=deliver,
+    )
+    assert report.cycles == 1 and report.stop_reason.startswith("backlog conflict:")
 
 
 def test_loop_writes_each_stage_to_the_run_ledger(agentaeology, tmp_path):

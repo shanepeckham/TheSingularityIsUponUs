@@ -59,3 +59,8 @@
 
 - Change: Checkout reads go through checkout_file, which skips symlinks, non-regular files, and paths that resolve outside the target; _read_small caps reads; evidence digests stream in chunks.
 - Checks: tests/test_onboarding.py + tests/test_spec_run.py 60 passed; failing first confirmed. Deviation: none.
+
+## 2026-12-17 T-012
+
+- Change: spec_delivery raises AwaitingApproval when SpecRun.run opens no PR; the loop records the run ID, marks the item awaiting_approval, and stops; a failed backlog transition stops with backlog conflict.
+- Checks: tests/test_onboarding.py + tests/test_ledger.py 54 passed; failing first confirmed. Deviation: the backlog item moves to awaiting_approval (not left queued) so a rerun never starts a duplicate agent session.
