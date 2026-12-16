@@ -595,10 +595,18 @@ def _load_memory(directory: Path) -> dict[str, dict]:
     return memory
 
 
+def _target_key(source: Path) -> str:
+    return hashlib.sha256(str(Path(source).resolve()).encode()).hexdigest()[:16]
+
+
 def state_directory(state_dir: Path, source: Path) -> Path:
     """Keep onboarding state outside the target, keyed by the resolved checkout path."""
-    key = hashlib.sha256(str(Path(source).resolve()).encode()).hexdigest()[:16]
-    return Path(state_dir) / "onboarding" / key
+    return Path(state_dir) / "onboarding" / _target_key(source)
+
+
+def loop_ledger_id(source: Path) -> str:
+    """Return the run-ledger ID for one target's onboarding loop."""
+    return f"onboarding-{_target_key(source)}"
 
 
 def _matches(spec: CheckSpec, files: tuple[str, ...]) -> list[str]:
@@ -959,9 +967,6 @@ def delivery_prompt(finding: Finding) -> str:
     )
 
 
-LOOP_LEDGER = "onboarding-loop"
-
-
 def format_result(result: OnboardingResult) -> str:
     """Render a profile, its checks, and ranked findings as plain text."""
     profile = result.profile
@@ -1093,8 +1098,8 @@ def _run_cli_loop(args: Any, source: Path, state: Path) -> None:
             ),
             controls=[spec_lane_enabled, runtime_budget(budget.max_runtime_minutes)],
             max_cycles=args.max_cycles,
-            loop_id=LOOP_LEDGER,
-            record=RunLedger(LOOP_LEDGER, directory=state).record_onboarding,
+            loop_id=loop_ledger_id(source),
+            record=RunLedger(loop_ledger_id(source), directory=state).record_onboarding,
         )
     for finding_id, run_id in report.deliveries:
         print(f"Delivered {finding_id}: {run_id}")

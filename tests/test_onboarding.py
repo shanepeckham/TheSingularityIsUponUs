@@ -512,6 +512,13 @@ def test_runtime_budget_control_refuses_once_the_limit_passes():
     assert error.value.limit_name == "max_runtime_minutes"
 
 
+def test_loop_ledger_id_is_distinct_per_target(tmp_path):
+    first = onboarding.loop_ledger_id(tmp_path / "a")
+    assert first.startswith("onboarding-")
+    assert first != onboarding.loop_ledger_id(tmp_path / "b")
+    assert first == onboarding.loop_ledger_id(tmp_path / "x" / ".." / "a")
+
+
 def test_loop_writes_each_stage_to_the_run_ledger(agentaeology, tmp_path):
     from release_flow.ledger import RunLedger
 
@@ -538,7 +545,7 @@ def test_dashboard_api_summarizes_findings_ranked_backlog_and_cycles(agentaeolog
     backlog = Backlog(state)
     command = "PYTHONPATH=src python -m unittest discover -s tests -v"
     onboarding.confirm_command(state, agentaeology, command, owner="owner")
-    ledger = RunLedger("onboarding-loop", directory=state)
+    ledger = RunLedger(onboarding.loop_ledger_id(agentaeology), directory=state)
     report = onboarding.run_loop(
         agentaeology,
         state,

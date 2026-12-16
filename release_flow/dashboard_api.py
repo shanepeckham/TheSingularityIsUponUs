@@ -400,12 +400,13 @@ class MissionControl:
                 }
         raise UnknownRun("Saved artifact not found.")
 
-    def onboarding(self, loop_id: str = "onboarding-loop") -> dict[str, object]:
+    def onboarding(self, loop_id: str | None = None) -> dict[str, object]:
         """Summarize an onboarding loop: findings, ranked backlog, and cycle count."""
         from .onboarding import LANE as ONBOARDING_LANE
-        from .onboarding import EvidenceStore, rank_findings, state_directory
+        from .onboarding import EvidenceStore, loop_ledger_id, rank_findings, state_directory
 
         board = self.dashboard
+        loop_id = loop_id or loop_ledger_id(board.source)
         try:
             records = RunLedger(loop_id, directory=board.backlog.directory).restore().onboarding
         except ValueError as error:

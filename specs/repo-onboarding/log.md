@@ -74,3 +74,8 @@
 
 - Change: assess records rejected built-in findings via EvidenceStore.record_finding instead of aborting; loading saved state stays strict.
 - Checks: tests/test_onboarding.py 32 passed; failing first confirmed. Deviation: none.
+
+## 2026-12-17 T-015
+
+- Change: Loop ledger ID is onboarding-<target key> via loop_ledger_id(source); CLI and MissionControl.onboarding default use it.
+- Checks: test_onboarding, test_ledger, test_dashboard: 88 passed; failing first confirmed. Deviation: none.
