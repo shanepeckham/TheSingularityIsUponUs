@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import re
+import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -809,6 +810,23 @@ def _next_item(
     return None
 
 
+def runtime_budget(
+    minutes: int, *, clock: Callable[[], float] = time.monotonic
+) -> Callable[[], None]:
+    """Return a loop control that refuses new cycles once ``minutes`` have elapsed."""
+    from .budget import BudgetLimitError
+
+    started = clock()
+
+    def control() -> None:
+        if clock() - started > minutes * 60:
+            raise BudgetLimitError(
+                "max_runtime_minutes", f"Onboarding loop exceeded {minutes} minutes."
+            )
+
+    return control
+
+
 def run_loop(
     source: Path,
     state_dir: Path,
@@ -872,6 +890,10 @@ def run_loop(
             )
             emit("delivery", [finding.id, waiting.run_id])
             return stop(str(waiting))
+        except BudgetLimitError as error:
+            return stop(f"budget {error.limit_name}: {error}")
+        except PilotError as error:
+            return stop(f"delivery refused: {error}")
         if not backlog.transition(
             item.run_id, previous="queued", state=DELIVERED, execution_id=delivery
         ):
@@ -1034,13 +1056,14 @@ def _run_cli_loop(args: Any, source: Path, state: Path) -> None:
             raise OnboardingError("Spec runs are paused; run 'release-flow pilot spec-enable'")
 
     plugin = args.plugin_path.resolve() if args.plugin_path else None
+    budget = BudgetConfig(max_issues=0, max_pull_requests=1)
     with Github(auth=Auth.Token(token), retry=None, timeout=30) as client:
         runner = SpecRun(
             source,
             backlog,
             client.get_repo(args.repo),
             args.main_branch,
-            BudgetConfig(max_issues=0, max_pull_requests=1),
+            budget,
             agent_factory=copilot_factory(plugin, None),
             plugin_path=plugin,
         )
@@ -1057,7 +1080,7 @@ def _run_cli_loop(args: Any, source: Path, state: Path) -> None:
                 mode=args.approval_mode,
                 harness=args.harness,
             ),
-            controls=[spec_lane_enabled],
+            controls=[spec_lane_enabled, runtime_budget(budget.max_runtime_minutes)],
             max_cycles=args.max_cycles,
             loop_id=LOOP_LEDGER,
             record=RunLedger(LOOP_LEDGER, directory=state).record_onboarding,

@@ -470,6 +470,36 @@ def test_loop_stops_when_the_backlog_item_changed_during_delivery(agentaeology, 
     assert report.cycles == 1 and report.stop_reason.startswith("backlog conflict:")
 
 
+def test_refusals_raised_during_delivery_become_ledgered_stops(agentaeology, tmp_path):
+    from release_flow.budget import BudgetLimitError
+    from release_flow.pilot import PilotError
+
+    def over_budget(finding, item):
+        raise BudgetLimitError("max_pull_requests", "Budget limit max_pull_requests reached.")
+
+    report, _, _ = _loop(agentaeology, tmp_path / "a", deliver=over_budget)
+    assert report.stop_reason.startswith("budget max_pull_requests:")
+    assert report.events[-1]["stage"] == "stop"
+
+    def refused(finding, item):
+        raise PilotError("protected path touched")
+
+    report, _, _ = _loop(agentaeology, tmp_path / "b", deliver=refused)
+    assert report.stop_reason == "delivery refused: protected path touched"
+
+
+def test_runtime_budget_control_refuses_once_the_limit_passes():
+    from release_flow.budget import BudgetLimitError
+
+    now = [0.0]
+    control = onboarding.runtime_budget(2, clock=lambda: now[0])
+    control()
+    now[0] = 121.0
+    with pytest.raises(BudgetLimitError) as error:
+        control()
+    assert error.value.limit_name == "max_runtime_minutes"
+
+
 def test_loop_writes_each_stage_to_the_run_ledger(agentaeology, tmp_path):
     from release_flow.ledger import RunLedger
 

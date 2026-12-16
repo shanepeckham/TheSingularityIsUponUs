@@ -64,3 +64,8 @@
 
 - Change: spec_delivery raises AwaitingApproval when SpecRun.run opens no PR; the loop records the run ID, marks the item awaiting_approval, and stops; a failed backlog transition stops with backlog conflict.
 - Checks: tests/test_onboarding.py + tests/test_ledger.py 54 passed; failing first confirmed. Deviation: the backlog item moves to awaiting_approval (not left queued) so a rerun never starts a duplicate agent session.
+
+## 2026-12-17 T-013
+
+- Change: Budget and pilot refusals raised during delivery stop the loop with a stop event; the CLI adds a runtime budget control from BudgetConfig.max_runtime_minutes.
+- Checks: tests/test_onboarding.py 31 passed; failing first confirmed. Deviation: none.
