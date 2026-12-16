@@ -94,3 +94,8 @@
 - Change: Start redirects to live lane status instead of a static scheduling notice. Show persisted usage blockers before retrying and keep publication reconciliation available.
 - Evidence: The previous call recorded missing premium usage. The budget guard prevented a further iteration. No retry, usage override, or target-state change.
 - Checks: 40 targeted tests, Black, Ruff, mypy, and DAH strict. Headless Edge confirmed the blocker appeared and the retry form hid without a reload.
+
+## 2026-12-16 T-024
+
+- Change (DEC-012): Show the recorded reason; append operator-verified usage or queue one linked replacement with a separately entered budget. No model call on queueing.
+- Checks: 68 targeted tests, Black, Ruff, mypy, and DAH strict. The live run was not changed or submitted.

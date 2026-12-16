@@ -35,6 +35,7 @@ class WorkItem:
     premium_requests: float | None
     state: str
     execution_id: str | None
+    retry_of: str | None = None
 
 
 class Backlog:
@@ -45,6 +46,7 @@ class Backlog:
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.path = directory / "backlog.sqlite3"
         with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
             db.execute(
                 """
                 CREATE TABLE IF NOT EXISTS work (
@@ -59,6 +61,9 @@ class Backlog:
             """
             )
             db.execute("CREATE TABLE IF NOT EXISTS enabled (repo TEXT PRIMARY KEY)")
+            if not any(row["name"] == "retry_of" for row in db.execute("PRAGMA table_info(work)")):
+                db.execute("ALTER TABLE work ADD COLUMN retry_of TEXT")
+            db.execute("CREATE UNIQUE INDEX IF NOT EXISTS work_retry_of ON work(retry_of)")
 
     def _connect(self) -> sqlite3.Connection:
         db = sqlite3.connect(self.path, timeout=5)
@@ -77,6 +82,7 @@ class Backlog:
         base: str = "",
         base_sha: str = "",
         premium_requests: float | None = None,
+        retry_of: str | None = None,
     ) -> WorkItem:
         """Return the existing entry for repeated intake, or queue new work."""
         normalized = " ".join(text.split()).casefold() if lane == "prompt" else text
@@ -85,15 +91,18 @@ class Backlog:
         if task_ref:
             validate_task_ref(task_ref)
         repo = repo.casefold()
-        identity = json.dumps([task_ref, path, base, base_sha, normalized], ensure_ascii=True)
+        parts = [task_ref, path, base, base_sha, normalized]
+        if retry_of is not None:
+            parts.append(retry_of)
+        identity = json.dumps(parts, ensure_ascii=True)
         fingerprint = hashlib.sha256(identity.encode()).hexdigest()
         with closing(self._connect()) as db, db:
             db.execute(
                 """INSERT INTO work
                    (run_id, repo, lane, task_ref, path, text, mode, base, base_sha,
-                    premium_requests, fingerprint)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                   ON CONFLICT (repo, lane, fingerprint) DO NOTHING""",
+                    premium_requests, fingerprint, retry_of)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT DO NOTHING""",
                 (
                     uuid.uuid4().hex,
                     repo,
@@ -106,13 +115,21 @@ class Backlog:
                     base_sha,
                     premium_requests,
                     fingerprint,
+                    retry_of,
                 ),
             )
             row = db.execute(
-                "SELECT * FROM work WHERE repo=? AND lane=? AND fingerprint=?",
-                (repo, lane, fingerprint),
+                """SELECT * FROM work WHERE repo=? AND lane=?
+                   AND (fingerprint=? OR retry_of=?)""",
+                (repo, lane, fingerprint, retry_of),
             ).fetchone()
             return self._item(row)
+
+    def replacement(self, run_id: str) -> WorkItem | None:
+        """Look up the sole replacement for a superseded run."""
+        with closing(self._connect()) as db, db:
+            row = db.execute("SELECT * FROM work WHERE retry_of=?", (run_id,)).fetchone()
+        return self._item(row) if row is not None else None
 
     def get(self, run_id: str) -> WorkItem:
         """Return one durable run by its identifier."""

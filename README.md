@@ -360,6 +360,12 @@ In the **Spec runs** section of the dashboard:
    another attempt is blocked. Raising the budget does not resolve missing
    usage. A blocked attempt can leave unvalidated edits in its isolated
    checkout; those edits are not an approved candidate or draft PR.
+   Refresh to load the recovery controls. **Record verified usage** accepts
+   the actual usage and a non-secret billing evidence reference from the
+   operator. It does not retrieve billing records. **Re-submit blocked run**
+   queues a linked replacement using the saved spec and current base. It
+   keeps the original checkout and supersedes the original run. Set a new
+   premium-request budget and select **Start / resume** to start the replacement.
 4. In human mode, inspect the candidate patch and the RPI summary, approve or
    deny, and resume to publish. Use **Refresh spec run status** to load new
    candidate details and PR links.

@@ -19,6 +19,7 @@ _EVENT_TYPES = {
     "reservation",
     "call_usage",
     "usage_unknown",
+    "usage_verified",
     "issue_created",
     "pull_request_created",
     "publication_reserved",
@@ -89,6 +90,7 @@ class LedgerSnapshot:
     harness_loads: tuple[HarnessLoadRecord, ...] = ()
     pending_reservations: tuple[CallReservation, ...] = ()
     usage_unknown: bool = False
+    unknown_usage_reasons: dict[str, str] = field(default_factory=dict)
     first_event_timestamp: str | None = None
     iteration_count: int = 0
     checkpoints: dict[str, str] = field(default_factory=dict)
@@ -267,6 +269,22 @@ class RunLedger:
         """Persist a created issue identifier before taking another action."""
         self._record_identifier("issue_created", issue_id)
 
+    def verify_usage(self, reservation_id: str, premium_requests: float, evidence: str) -> None:
+        """Append operator-verified spend without counting the call or runtime twice."""
+        _validate_nonnegative_number_value("premium_requests", premium_requests)
+        _validate_nonempty_text("evidence", evidence)
+        with self._lock:
+            if reservation_id not in self.restore().unknown_usage_reasons:
+                raise ValueError("This call has no unresolved usage to verify.")
+            self._append_locked(
+                "usage_verified",
+                {
+                    "reservation_id": reservation_id,
+                    "premium_requests": premium_requests,
+                    "evidence": evidence.strip(),
+                },
+            )
+
     def record_pull_request(self, pull_request_id: str) -> None:
         """Persist a created pull request identifier before taking another action."""
         self._record_identifier("pull_request_created", pull_request_id)
@@ -439,7 +457,7 @@ class RunLedger:
         harness_loads: list[HarnessLoadRecord] = []
         pending_reservations: dict[str, CallReservation] = {}
         reservation_ids: set[str] = set()
-        usage_unknown = False
+        unknown_usage_reasons: dict[str, str] = {}
         iteration_count = 0
         spec_activity: dict[str, str] = {}
         recent_spec_activity: list[str] = []
@@ -490,7 +508,13 @@ class RunLedger:
                 del pending_reservations[reservation_id]
                 agent_calls += _payload_int(event.payload, "agent_calls")
                 runtime_seconds += _payload_number(event.payload, "runtime_seconds")
-                usage_unknown = True
+                unknown_usage_reasons[reservation_id] = _payload_text(event.payload, "reason")
+            elif event.event_type == "usage_verified":
+                reservation_id = _payload_text(event.payload, "reservation_id")
+                if reservation_id not in unknown_usage_reasons:
+                    raise LedgerCorruptionError(f"{self.path}: verified usage has no unknown call")
+                del unknown_usage_reasons[reservation_id]
+                premium_requests += _payload_number(event.payload, "premium_requests")
             elif event.event_type == "issue_created":
                 issue_ids.append(_payload_text(event.payload, "identifier"))
             elif event.event_type == "pull_request_created":
@@ -556,7 +580,8 @@ class RunLedger:
             approvals=tuple(approvals),
             harness_loads=tuple(harness_loads),
             pending_reservations=tuple(pending_reservations.values()),
-            usage_unknown=usage_unknown,
+            usage_unknown=bool(unknown_usage_reasons),
+            unknown_usage_reasons=unknown_usage_reasons,
             first_event_timestamp=self._events[0].timestamp if self._events else None,
             iteration_count=iteration_count,
             checkpoints=checkpoints,
@@ -785,6 +810,7 @@ def _validate_payload(
             "runtime_seconds",
         },
         "usage_unknown": {"reservation_id", "agent_calls", "runtime_seconds", "reason"},
+        "usage_verified": {"reservation_id", "premium_requests", "evidence"},
         "issue_created": {"identifier"},
         "pull_request_created": {"identifier"},
         "publication_reserved": {"action", "reservation_id"},
@@ -815,6 +841,12 @@ def _validate_payload(
             or not _is_nonnegative_number(payload["runtime_seconds"])
         ):
             raise LedgerCorruptionError(f"{path}:{sequence}: invalid reservation values")
+    elif event_type == "usage_verified" and (
+        not _is_nonempty_text(payload["reservation_id"])
+        or not _is_nonnegative_number(payload["premium_requests"])
+        or not _is_nonempty_text(payload["evidence"])
+    ):
+        raise LedgerCorruptionError(f"{path}:{sequence}: invalid verified usage values")
     elif event_type == "usage_unknown":
         if (
             not _is_nonempty_text(payload["reservation_id"])

@@ -63,7 +63,7 @@ async function updateStatus() {
             if (start) start.hidden = blocked;
         }
         setStatus("live-status",
-            "Run status updates automatically. Refresh to load new candidate details or PR links.");
+            "Run status updates automatically. Refresh for recovery actions, candidates or PR links.");
     } catch (error) {
         setStatus("live-status", `Live status unavailable. ${error.message}`);
     } finally {
@@ -102,7 +102,11 @@ textarea { min-height: 10rem } pre { white-space: pre-wrap; overflow-wrap: anywh
 
 
 def _spec_resume_error(state: LedgerSnapshot) -> BudgetLimitError | None:
-    if state.pull_request_ids or {"candidate", "pr_attempted"}.intersection(state.checkpoints):
+    if (
+        state.pull_request_ids
+        or state.pending_publications
+        or {"candidate", "pr_attempted"}.intersection(state.checkpoints)
+    ):
         return None  # Review, publication and reconciliation don't start an agent call.
     return unresolved_usage_error(state)
 
@@ -119,6 +123,8 @@ def _spec_details(state: LedgerSnapshot) -> dict[str, str]:
         )
     else:
         explanation = str(blocker) if blocker else ""
+    if blocker and state.unknown_usage_reasons:
+        explanation += " Recorded reason: " + "; ".join(state.unknown_usage_reasons.values())
     return {
         "step": activity.get("step", "No step reported"),
         "model": model
@@ -214,6 +220,10 @@ class Dashboard:
         item = self.backlog.get(run_id)
         if (item.repo, item.lane, item.base) != (self.repo.casefold(), lane, self.base):
             raise PilotError("Run does not belong to this dashboard.")
+        if lane == SPEC_LANE and self.backlog.replacement(run_id):
+            raise PilotError("This run has been superseded; use its replacement.")
+        if item.retry_of and not fields.get("premium", "").strip():
+            raise PilotError("Enter a new premium request budget for the replacement run.")
         budget = BudgetConfig(
             max_issues=0,
             max_pull_requests=int(fields["quota"]),
@@ -269,6 +279,21 @@ class Dashboard:
             with self.spec_runner() as runner:
                 runner.approve(fields["run_id"], fields["tree"], approved=decision == "approve")
             return "Decision recorded. Resume the run to publish the approved candidate."
+        if action == "/spec/verify-usage":
+            evidence = fields["evidence"].strip()
+            if not evidence or len(evidence) > 500:
+                raise PilotError(
+                    "Enter a short reference to verified billing evidence (1–500 characters)."
+                )
+            with self.spec_runner() as runner:
+                runner.verify_usage(
+                    fields["run_id"], fields["reservation"], float(fields["usage"]), evidence
+                )
+            return "Verified usage recorded. Check the run card before starting again."
+        if action == "/spec/resubmit":
+            with self.spec_runner() as runner:
+                item = runner.resubmit(fields["run_id"])
+            return f"Queued replacement {item.run_id}. Enter a new budget to start it."
         if action == "/spec/run":
             self.schedule(fields["run_id"], SPEC_LANE, fields)
             return None
@@ -428,6 +453,7 @@ class Dashboard:
         if summary:
             details += f"<details><summary>RPI agent summary</summary><pre>{escape(summary)}</pre></details>"
         spec_card = prefix == "/spec"
+        replacement = self.backlog.replacement(item.run_id) if spec_card else None
         hidden_start = ""
         if spec_card:
             metadata = _spec_details(state)
@@ -441,6 +467,30 @@ class Dashboard:
 </dl><details><summary>Recent activity</summary>
 <pre id="spec-recent-{run_key}">{escape(metadata["recent"])}</pre></details>
 <p id="spec-blocker-{run_key}" class="notice" role="status"{hidden_blocker}>{escape(metadata["blocker"])}</p></div>"""
+            if item.retry_of:
+                details += f'<p>Replacement for <a href="#run-{escape(item.retry_of)}">{escape(item.retry_of)}</a>.</p>'
+            if replacement:
+                details += f'<p>Superseded by <a href="#run-{escape(replacement.run_id)}">{escape(replacement.run_id)}</a>.</p>'
+            elif metadata["blocker"]:
+                details += self.form(
+                    "/spec/resubmit",
+                    "<p>Queue a linked replacement from the saved spec and current base. "
+                    "The original run and its workspace are kept. Enter a new budget on the replacement.</p>",
+                    "Re-submit blocked run",
+                    hidden=identity,
+                )
+                for reservation in state.unknown_usage_reasons:
+                    details += self.form(
+                        "/spec/verify-usage",
+                        '<label>Verified premium requests <input name="usage" type="number"'
+                        ' min="0" step="any" required></label>'
+                        "<label>Billing evidence reference (no secrets) "
+                        '<input name="evidence" maxlength="500" required></label>'
+                        "<p>Only enter usage you verified for this call. Starting the same run again "
+                        "rebuilds its isolated checkout.</p>",
+                        "Record verified usage",
+                        hidden={**identity, "reservation": reservation},
+                    )
         evidence = (
             f"Iterations started: {state.iteration_count}. Agent calls recorded: {state.agent_calls}."
             if state.first_event_timestamp
@@ -450,11 +500,13 @@ class Dashboard:
         if (
             (enabled or attempted)
             and not prs
+            and replacement is None
             and (not state.approvals or state.approvals[-1].approved)
         ):
+            premium_value = "" if item.retry_of else "100"
             premium = (
                 '<label>Premium request budget <input name="premium" type="number"'
-                ' min="0" value="100" required></label>'
+                f' min="0" value="{premium_value}" required></label>'
                 if prefix
                 else ""
             )
@@ -470,7 +522,7 @@ class Dashboard:
             if spec_card:
                 run = f'<div id="spec-start-{escape(item.run_id)}"{hidden_start}>{run}</div>'
         return (
-            f"<article><h3>{heading}</h3>"
+            f'<article id="run-{escape(item.run_id)}"><h3>{heading}</h3>'
             f"<p><code>{escape(item.path)}</code><br><small>Run {escape(item.run_id)}"
             f"<br>Base {escape(item.base_sha)}</small></p>"
             f"<p>{evidence}</p>{details}{review}{prs}{run}</article>"

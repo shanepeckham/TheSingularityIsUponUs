@@ -43,6 +43,7 @@ publisher. Verify with the locked command used by the GitHub workflow.
 - [x] T-021 (AC-014, DEC-010): Start spec sessions with a compatible Copilot CLI. Verify: `pytest tests/test_spec_run.py` and a local handshake. Depends: T-017.
 - [x] T-022 (FR-014, DEC-010): Show saved spec-run steps, model and subagent events in live dashboard cards. Verify: spec-run and dashboard tests. Depends: T-019, T-021.
 - [x] T-023 (FR-004, AC-004): Show unresolved usage on spec cards and refuse retries before scheduling. Verify: dashboard, budget, and spec-run tests. Depends: T-022.
+- [x] T-024 (FR-004, FR-009, DEC-012): Record verified spend or queue a linked replacement from a usage-blocked spec run. Verify: spec-run, dashboard, ledger and budget tests. Depends: T-023.
 
 ## Deferred
 
@@ -57,6 +58,7 @@ publisher. Verify with the locked command used by the GitHub workflow.
 - DEC-009 (user): Build a local browser dashboard for the docs pilot only. Stop pauses new work and publication without cancelling an in-flight GitHub request.
 - DEC-010 (user): Add a spec-run lane: point at a spec document in a local target repository and run full DAH RPI through to a draft PR. Choose human or autonomous approval per run; set allowed paths and the test command per run in the dashboard or CLI; sending target code and spec context to the Copilot SDK model is accepted. Merge stays human-owned.
 - DEC-011 (decided by owner @shanepeckham, 2026-12-16; NFR-003 updated): The runtime cap (NFR-003) counts active time only. That means recorded agent-call time from earlier attempts plus the current attempt. Queueing, approval waits, and restarts do not count, because wall-clock time from the first ledger event exhausted a resumed run.
+- DEC-012 (owner, 2026-12-16): Unblock the same run only with verified usage. If usage cannot be verified, explicitly re-submit as a linked new run with a new budget.
 
 ## Risks
 

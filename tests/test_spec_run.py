@@ -154,6 +154,48 @@ def queue(runner, mode="human", allowed="src/**", command=PASS):
     )
 
 
+def block_usage(runner, item):
+    ledger = runner.ledger(item)
+    ledger.record_reservation(
+        reservation_id="call", premium_requests=1, agent_calls=1, runtime_seconds=60
+    )
+    ledger.record_unknown_usage(
+        reservation_id="call", agent_calls=1, runtime_seconds=30, reason="SDK did not report usage"
+    )
+
+
+def test_verified_usage_unblocks_run_without_double_counting(runner):
+    item = queue(runner)
+    block_usage(runner, item)
+    with pytest.raises(ValueError, match="evidence"):
+        runner.verify_usage(item.run_id, "call", 2, "")
+    runner.verify_usage(item.run_id, "call", 2, "Verified billing record")
+    with pytest.raises(PilotError, match="Only usage-blocked"):
+        runner.verify_usage(item.run_id, "call", 2, "Verified billing record")
+
+    state = runner.ledger(item).restore()
+    assert not state.usage_unknown
+    assert (state.premium_requests, state.agent_calls, state.runtime_seconds) == (2, 1, 30)
+    assert runner.run(item.run_id) is None
+    assert "candidate" in runner.ledger(item).restore().checkpoints
+
+
+def test_resubmission_queues_one_replacement_and_preserves_original(runner):
+    original = queue(runner)
+    block_usage(runner, original)
+    runner.workspace(original.run_id).mkdir(parents=True)
+    replacement = runner.resubmit(original.run_id)
+    assert runner.resubmit(original.run_id) == replacement
+    assert replacement.run_id != original.run_id and replacement.retry_of == original.run_id
+    assert (replacement.text, replacement.mode) == (original.text, original.mode)
+    assert not runner.ledger(replacement).restore().first_event_timestamp
+    assert runner.workspace(original.run_id).is_dir()
+    with pytest.raises(PilotError, match="superseded"):
+        runner.run(original.run_id)
+    assert runner.ledger(original).restore().usage_unknown
+    assert not runner.agent.calls
+
+
 def publishing(runner):
     sha = "a" * 40
 

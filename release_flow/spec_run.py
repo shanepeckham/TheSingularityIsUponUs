@@ -21,7 +21,7 @@ from github.Repository import Repository
 
 from .approval import _matches_path_pattern
 from .backlog import Backlog, WorkItem
-from .budget import BudgetManager
+from .budget import BudgetManager, unresolved_usage_error
 from .config import BudgetConfig
 from .ledger import RunLedger
 from .pilot import PilotError, _isolated_environment, _run
@@ -290,6 +290,51 @@ class SpecRun:
     def ledger(self, item: WorkItem) -> RunLedger:
         return RunLedger(item.run_id, directory=self.backlog.directory)
 
+    def _blocked_run(self, item: WorkItem) -> RunLedger:
+        ledger = self.ledger(item)
+        state = ledger.restore()
+        if (
+            state.pull_request_ids
+            or state.pending_publications
+            or {"candidate", "pr_attempted"}.intersection(state.checkpoints)
+            or not unresolved_usage_error(state)
+        ):
+            raise PilotError(
+                "Only usage-blocked runs without a candidate or publication can be recovered here."
+            )
+        return ledger
+
+    def verify_usage(
+        self, run_id: str, reservation_id: str, premium_requests: float, evidence: str
+    ) -> None:
+        """Record spend attested by the local operator against a specific call."""
+        item = self._item(run_id)
+        with self._exclusive():
+            if self.backlog.replacement(run_id):
+                raise PilotError("This run has been superseded; use its replacement.")
+            self._blocked_run(item).verify_usage(reservation_id, premium_requests, evidence)
+
+    def resubmit(self, run_id: str) -> WorkItem:
+        """Queue one linked replacement with the saved spec and the current base."""
+        item = self._item(run_id)
+        with self._exclusive():
+            if replacement := self.backlog.replacement(run_id):
+                return replacement
+            self._blocked_run(item)
+            base_sha = self.repo.get_branch(self.base).commit.sha
+            if not _SHA.fullmatch(base_sha):
+                raise PilotError("GitHub did not return a valid base commit SHA")
+            return self.backlog.enqueue(
+                item.repo,
+                item.text,
+                lane=LANE,
+                path=item.path,
+                mode=item.mode,
+                base=item.base,
+                base_sha=base_sha,
+                retry_of=item.run_id,
+            )
+
     def workspace(self, run_id: str) -> Path:
         return self.backlog.directory / "spec-runs" / run_id
 
@@ -354,6 +399,8 @@ class SpecRun:
         """Prepare, wait for a decision, publish, or reconcile without duplicate creation."""
         item = self._item(run_id)
         with self._exclusive():
+            if self.backlog.replacement(run_id):
+                raise PilotError("This run has been superseded; use its replacement.")
             ledger = self.ledger(item)
             snapshot = ledger.restore()
             if snapshot.pull_request_ids:
@@ -611,10 +658,11 @@ class SpecRun:
     def _body(self, item: WorkItem, candidate: SpecCandidate, sha: str) -> str:
         request = SpecRequest.load(item.text)
         files = "".join(f"- `{path}`\n" for path in candidate.files)
+        lineage = f"- Replaces run: `{item.retry_of}`\n" if item.retry_of else ""
         return (
             f"{self._marker(item, sha)}\n\n## Spec run (DAH RPI)\n\n"
             f"- Spec: `{item.path}`\n- Refs: `{spec_slug(item.path)}`\n- Run ID: `{item.run_id}`\n"
-            f"- Base tested: `{candidate.base}`\n- Candidate: `{sha}` (tree `{candidate.tree}`)\n"
+            f"{lineage}- Base tested: `{candidate.base}`\n- Candidate: `{sha}` (tree `{candidate.tree}`)\n"
             f"- Test command passed: `{shlex.join(request.test_command)}`\n"
             f"- Allowed paths: `{', '.join(request.allowed_paths)}`\n"
             f"- Approval: `{item.mode}`; draft only, human-owned merge.\n\n"

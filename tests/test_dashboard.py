@@ -4,16 +4,19 @@ import json
 from contextlib import contextmanager
 from http.client import HTTPConnection
 from threading import Event, Thread
+from types import SimpleNamespace
 from unittest.mock import Mock
 from urllib.parse import urlencode
 
 import pytest
 
 from release_flow.backlog import Backlog, WorkItem
+from release_flow.config import BudgetConfig
 from release_flow.dashboard import Dashboard, create_server
 from release_flow.ledger import RunLedger
 from release_flow.pilot import LANE, PilotError
 from release_flow.spec_run import LANE as SPEC_LANE
+from release_flow.spec_run import SpecRun
 
 
 @pytest.fixture
@@ -307,6 +310,10 @@ def test_given_unresolved_usage_when_dashboard_reopens_then_spec_retry_is_blocke
     _, page, _ = request()
     assert reason in page
     assert "Increasing the budget" in page
+    assert "Re-submit blocked run" in page
+    assert ("Record verified usage" in page) is settled_unknown
+    if settled_unknown:
+        assert "Missing SDK usage" in page
     assert f'id="spec-start-{item.run_id}" hidden' in page
     fields = {**csrf, "run_id": item.run_id, "quota": "1", "minutes": "120", "premium": "1000"}
     status, page, _ = request("/spec/run", fields)
@@ -314,6 +321,39 @@ def test_given_unresolved_usage_when_dashboard_reopens_then_spec_retry_is_blocke
     assert reason in page
     assert SPEC_LANE not in dashboard.jobs
     runner.assert_not_called()
+
+
+def test_given_blocked_run_when_resubmitted_then_dashboard_requires_new_budget(
+    operator, monkeypatch
+):
+    dashboard, request = operator
+    item = _queue_spec(dashboard)
+    _record_unsettled_call(
+        RunLedger(item.run_id, directory=dashboard.backlog.directory), settled_unknown=True
+    )
+    repo = Mock(full_name=dashboard.repo)
+    repo.get_branch.return_value = SimpleNamespace(commit=SimpleNamespace(sha="a" * 40))
+
+    @contextmanager
+    def spec_runner():
+        yield SpecRun(dashboard.source, dashboard.backlog, repo, dashboard.base, BudgetConfig())
+
+    monkeypatch.setattr(dashboard, "spec_runner", spec_runner)
+    worker = Mock(return_value="started")
+    monkeypatch.setattr(dashboard, "run_spec", worker)
+    csrf = {"csrf": dashboard.token}
+    assert request("/spec/resubmit", {**csrf, "run_id": item.run_id})[0] == 303
+    replacement = dashboard.backlog.replacement(item.run_id)
+    assert replacement is not None
+    assert "Superseded by" in request()[1]
+    assert request("/spec/enable", csrf)[0] == 303
+    fields = {**csrf, "run_id": replacement.run_id, "quota": "1", "minutes": "120"}
+    status, page, _ = request("/spec/run", fields)
+    assert status == 400 and "Enter a new premium request budget" in page
+    worker.assert_not_called()
+    assert request("/spec/run", {**fields, "premium": "3"})[0] == 303
+    dashboard.worker.submit(lambda: None).result(timeout=2)
+    assert worker.call_args.args[1].max_premium_requests == 3
 
 
 def test_given_worker_failure_when_polling_then_status_reports_the_run_error(operator, monkeypatch):
