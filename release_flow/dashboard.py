@@ -1473,6 +1473,8 @@ def create_server(dashboard: Dashboard, port: int) -> ThreadingHTTPServer:
                     self.send_json(mission.overview())
                 elif url.path == "/api/setup":
                     self.send_json(mission.setup())
+                elif url.path == "/api/onboarding":
+                    self.send_json(mission.onboarding())
                 elif url.path == "/api/spec-preview":
                     path, text = resolve_spec(
                         dashboard.source, parse_qs(url.query).get("path", [""])[0]

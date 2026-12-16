@@ -391,3 +391,53 @@ def test_spec_delivery_uses_the_selected_harness_and_finding_text():
     assert runner.enqueue.call_args.args == ("onboarding-security-policy",)
     assert kwargs["prompt"] == "Add a SECURITY.md." and kwargs["harness"] == "dah"
     runner.run.assert_called_once_with("r1")
+
+
+def test_loop_writes_each_stage_to_the_run_ledger(agentaeology, tmp_path):
+    from release_flow.ledger import RunLedger
+
+    ledger = RunLedger("onboarding-loop", directory=tmp_path / "state")
+    report, delivered, _ = _loop(
+        agentaeology, tmp_path, max_cycles=1, record=ledger.record_onboarding
+    )
+    records = RunLedger("onboarding-loop", directory=tmp_path / "state").restore().onboarding
+    stages = [r.stage for r in records]
+    assert stages[:4] == ["onboarding", "backlog", "delivery", "reassessment"]
+    assert stages[-1] == "stop" and records[2].items == (delivered[0], "delivery-1")
+    assert [(r.stage, r.cycle, list(r.items)) for r in records] == [
+        (e["stage"], e["cycle"], e["items"]) for e in report.events
+    ]
+
+
+def test_dashboard_api_summarizes_findings_ranked_backlog_and_cycles(agentaeology, tmp_path):
+    from release_flow.backlog import Backlog
+    from release_flow.dashboard import Dashboard
+    from release_flow.dashboard_api import MissionControl
+    from release_flow.ledger import RunLedger
+
+    state = tmp_path / "state"
+    backlog = Backlog(state)
+    command = "PYTHONPATH=src python -m unittest discover -s tests -v"
+    onboarding.confirm_command(state, agentaeology, command, owner="owner")
+    ledger = RunLedger("onboarding-loop", directory=state)
+    report = onboarding.run_loop(
+        agentaeology,
+        state,
+        backlog,
+        "owner/agentaeology",
+        test_command=command,
+        deliver=lambda finding, item: f"run-{finding.id}",
+        max_cycles=2,
+        record=ledger.record_onboarding,
+    )
+    dashboard = Dashboard(agentaeology, backlog, "owner/agentaeology", "main")
+    try:
+        summary = MissionControl(dashboard).onboarding()
+    finally:
+        dashboard.worker.shutdown()
+    ranked = [f.id for f in onboarding.rank_findings(report.results[-1].store.findings)]
+    assert summary["cycles"] == 2 and summary["stop_reason"].startswith("max_cycles")
+    assert [f["id"] for f in summary["findings"]] == ranked
+    assert summary["backlog"] == ranked
+    assert [f["state"] for f in summary["findings"]][:2] == ["delivered", "delivered"]
+    assert all(f["evidence"] for f in summary["findings"])

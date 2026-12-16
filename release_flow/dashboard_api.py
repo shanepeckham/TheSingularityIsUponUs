@@ -400,6 +400,39 @@ class MissionControl:
                 }
         raise UnknownRun("Saved artifact not found.")
 
+    def onboarding(self, loop_id: str = "onboarding-loop") -> dict[str, object]:
+        """Summarize an onboarding loop: findings, ranked backlog, and cycle count."""
+        from .onboarding import LANE as ONBOARDING_LANE
+        from .onboarding import EvidenceStore, rank_findings, state_directory
+
+        board = self.dashboard
+        try:
+            records = RunLedger(loop_id, directory=board.backlog.directory).restore().onboarding
+        except ValueError as error:
+            raise UnknownRun("Onboarding loop not found on this target.") from error
+        store = EvidenceStore.load(state_directory(board.backlog.directory, board.source))
+        states = {item.text: item.state for item in board.backlog.list(board.repo, ONBOARDING_LANE)}
+        ranked = next((r.items for r in reversed(records) if r.stage == "backlog"), ())
+        stop = next((r.items[0] for r in reversed(records) if r.stage == "stop" and r.items), "")
+        return {
+            "findings": [
+                {
+                    "id": finding.id,
+                    "severity": finding.severity,
+                    "text": finding.text,
+                    "evidence": list(finding.evidence_ids),
+                    "state": states.get(finding.text, ""),
+                }
+                for finding in rank_findings(store.findings)
+            ],
+            "backlog": list(ranked),
+            "cycles": max((r.cycle for r in records), default=0),
+            "stop_reason": stop,
+            "events": [
+                {"stage": r.stage, "cycle": r.cycle, "items": list(r.items)} for r in records
+            ],
+        }
+
     def setup(self) -> dict[str, object]:
         board = self.dashboard
         profile_error = ""

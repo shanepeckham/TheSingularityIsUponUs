@@ -39,3 +39,8 @@
 
 - Change: Add a bounded loop (at most 3 cycles) that onboards, delivers the top queued finding through a SpecRun-backed deliverer with the selected harness, and reassesses; it stops on any budget or control refusal and refuses discovered commands that the owner has not confirmed.
 - Checks: `tests/test_onboarding.py` failed first, then 20 passed; Black, Ruff, and mypy clean for onboarding. Deviation: none.
+
+## 2026-12-17 T-008
+
+- Change: Add an `onboarding` ledger event (stage, cycle, items) with restore and validation, and `GET /api/onboarding`, which returns ranked findings with backlog state, the ranked backlog, the cycle count, and the stop reason.
+- Checks: 3 new tests failed first, then `tests/test_ledger.py`, `tests/test_onboarding.py`, and `tests/test_dashboard.py` passed (77); Black, Ruff, and mypy clean for the changed files. Deviation: the dashboard API test lives in `tests/test_onboarding.py`, not `tests/test_dashboard.py`, so it can reuse the onboarding fixture; it calls MissionControl directly.
