@@ -284,6 +284,10 @@ def test_given_worker_failure_when_polling_then_status_reports_the_run_error(ope
     finish = Event()
 
     def run_spec(run_id, budget):
+        ledger = RunLedger(run_id, directory=dashboard.backlog.directory)
+        ledger.record_spec_activity("step", "Running DAH RPI in Copilot")
+        ledger.record_spec_activity("model", "reported-model")
+        ledger.record_spec_activity("agent", "Started: <reviewer>")
         started.set()
         assert finish.wait(5)
         raise PilotError("Base branch advanced; enqueue the spec again.")
@@ -300,6 +304,12 @@ def test_given_worker_failure_when_polling_then_status_reports_the_run_error(ope
         assert status == 200 and headers["Cache-Control"] == "no-store"
         assert headers["Content-Type"] == "application/json; charset=utf-8"
         assert json.loads(body)["spec"] == f"Run {item.run_id} is in progress."
+        assert json.loads(body)["spec_run_id"] == item.run_id
+        details = json.loads(body)["spec_details"]
+        assert details["model"] == "reported-model"
+        assert details["agent"] == "Started: <reviewer>"
+        assert details["step"] == "Running DAH RPI in Copilot"
+        assert "Started: &lt;reviewer&gt;" in request()[1]
     finally:
         finish.set()
 

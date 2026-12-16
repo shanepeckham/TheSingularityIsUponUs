@@ -83,3 +83,8 @@
 
 - Change: Prefer a virtual-environment CLI unless explicitly overridden. Disable CLI auto-update for spec sessions and clean up failed starts with actionable errors.
 - Checks: SDK 0.1.22 failed on the protocol 4 ISO timestamp. CLI 0.0.403 passed protocol 2 ping and controller session creation with DAH configured and prompt sending mocked. Regression failed before the fix; 22 tests, Black, Ruff and mypy passed. No live job retry.
+
+## 2026-12-16 T-022
+
+- Change: Show the last controller step, SDK-reported model and latest subagent event in the spec-run card. Poll the current run and retain recent metadata in the ledger without copying message or tool payloads.
+- Checks: Targeted dashboard, ledger, spec-run and budget tests; SDK event fixtures only. No live job retry.

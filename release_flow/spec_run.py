@@ -12,7 +12,7 @@ from collections.abc import Callable, Coroutine, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
 from github import GithubException, InputGitTreeElement
@@ -25,6 +25,9 @@ from .budget import BudgetManager
 from .config import BudgetConfig
 from .ledger import RunLedger
 from .pilot import PilotError, _isolated_environment, _run
+
+if TYPE_CHECKING:
+    from copilot.generated.session_events import SessionEvent
 
 LANE = "spec-run"
 _APPROVAL = "publish_spec_draft"
@@ -147,6 +150,24 @@ and stop instead of guessing. Finish with a short summary of changes and evidenc
 """
 
 
+def _record_sdk_activity(ledger: RunLedger, event: "SessionEvent") -> None:
+    kind, data = event.type.value, event.data
+    model = {
+        "session.start": data.selected_model,
+        "session.model_change": data.new_model,
+        "assistant.usage": data.model,
+    }.get(kind)
+    if model and model.strip():
+        ledger.record_spec_activity("model", model)
+    action = {
+        "subagent.started": "Started",
+        "subagent.completed": "Completed",
+        "subagent.failed": "Failed",
+    }.get(kind)
+    if action and data.agent_name:
+        ledger.record_spec_activity("agent", f"{action}: {data.agent_name}")
+
+
 class CopilotAgent:
     """Run one budgeted Copilot SDK session with the DAH plugin loaded."""
 
@@ -163,8 +184,10 @@ class CopilotAgent:
         from .harness import load_harness_plugin
 
         options: dict[str, object] = {"working_directory": str(workspace)}
+        budget.ledger.record_spec_activity("step", "Starting Copilot session")
         if self.model:
             options["model"] = self.model
+            budget.ledger.record_spec_activity("requested_model", self.model)
         if self.plugin_path is not None:
             plugin = load_harness_plugin(self.plugin_path)
             options.update(plugin.session_options())
@@ -192,7 +215,12 @@ class CopilotAgent:
                 ) from error
             session: Any = await client.create_session(options)
             try:
-                response = await budget.send_and_wait(session, prompt, timeout=self.timeout)
+                unsubscribe = session.on(lambda event: _record_sdk_activity(budget.ledger, event))
+                try:
+                    budget.ledger.record_spec_activity("step", "Running DAH RPI in Copilot")
+                    response = await budget.send_and_wait(session, prompt, timeout=self.timeout)
+                finally:
+                    unsubscribe()
             finally:
                 await session.destroy()
         finally:
@@ -353,7 +381,9 @@ class SpecRun:
                 ledger.record_checkpoint("candidate", json.dumps(asdict(candidate), sort_keys=True))
 
             if not self._authorized(item, ledger, candidate):
+                ledger.record_spec_activity("step", "Waiting for candidate approval")
                 return None
+            ledger.record_spec_activity("step", "Preparing draft publication")
             if item.mode == "autonomous":
                 self.verify_review_rule()
             pending = ledger.restore().pending_publications
@@ -385,6 +415,7 @@ class SpecRun:
             ledger.record_publication_created(
                 action="pull_request", reservation_id=reservation, identifier=str(pr.number)
             )
+            ledger.record_spec_activity("step", "Draft PR created")
             shutil.rmtree(self.workspace(run_id) / "work", ignore_errors=True)
             return pr.number
 
@@ -411,6 +442,7 @@ class SpecRun:
         if self.agent is None:
             raise PilotError("No agent is configured for spec runs")
         request = SpecRequest.load(item.text)
+        budget.ledger.record_spec_activity("step", "Preparing isolated checkout")
         root = self.workspace(item.run_id)
         shutil.rmtree(root, ignore_errors=True)
         (root / "home").mkdir(parents=True)
@@ -456,7 +488,9 @@ class SpecRun:
         summary = asyncio.run(self.agent(workspace, prompt, budget))
         budget.ledger.record_checkpoint("agent_summary", summary[-4000:])
 
+        budget.ledger.record_spec_activity("step", "Checking candidate paths")
         candidate = self._candidate(item, request, workspace)
+        budget.ledger.record_spec_activity("step", "Running validation command")
         _run(workspace, request.test_command, env=_test_environment(), timeout=self.test_timeout)
         if self._snapshot_tree(workspace) != candidate.tree:
             raise PilotError("The test command changed tracked files; fix it to be read-only")

@@ -22,7 +22,7 @@ from .backlog import Backlog, WorkItem
 from .budget import BudgetLimitError
 from .config import BudgetConfig
 from .harness import HarnessPluginError
-from .ledger import LedgerCorruptionError, RunLedger
+from .ledger import LedgerCorruptionError, LedgerSnapshot, RunLedger
 from .pilot import LANE, DocsPilot, PilotError
 from .pilot_metrics import collect_baseline
 from .spec_run import LANE as SPEC_LANE
@@ -51,6 +51,10 @@ async function updateStatus() {
         if (!response.ok) throw new Error(status.error);
         setStatus("spec-activity", status.spec);
         setStatus("docs-activity", status.docs);
+        for (const [field, value] of Object.entries(status.spec_details ?? {})) {
+            const id = `spec-${field}-${status.spec_run_id}`;
+            if (document.getElementById(id)) setStatus(id, value);
+        }
         setStatus("live-status",
             "Run status updates automatically. Refresh to load new candidate details or PR links.");
     } catch (error) {
@@ -84,7 +88,23 @@ textarea { min-height: 10rem } pre { white-space: pre-wrap; overflow-wrap: anywh
         gap: 1rem }
 .actions { display: flex; flex-wrap: wrap; align-items: end; gap: .6rem }
 .notice { border-left: .3rem solid #b0dbff; padding: .5rem 1rem }
+.run-meta { background: #101927; border-radius: .35rem; padding: .75rem }
+.run-meta dt { color: #b0dbff; font-weight: 600 }
+.run-meta dd { margin: 0 0 .45rem; overflow-wrap: anywhere }
 """
+
+
+def _spec_details(state: LedgerSnapshot) -> dict[str, str]:
+    activity = state.spec_activity
+    model = activity.get("model")
+    requested = activity.get("requested_model")
+    return {
+        "step": activity.get("step", "No step reported"),
+        "model": model
+        or (f"{requested} (requested; not yet reported)" if requested else "Not reported"),
+        "agent": activity.get("agent", "No subagent event reported"),
+        "recent": "\n".join(state.recent_spec_activity) or "No events recorded",
+    }
 
 
 class Dashboard:
@@ -291,6 +311,17 @@ class Dashboard:
             )
         return {"spec": self.activity(SPEC_LANE), "docs": self.activity(LANE)}
 
+    def live_status(self) -> dict[str, object]:
+        """Include recent metadata for the spec run started by this dashboard."""
+        with self.lock:
+            job = self.jobs.get(SPEC_LANE)
+        status: dict[str, object] = {**self.activities()}
+        if job is not None:
+            run_id, _ = job
+            state = RunLedger(run_id, directory=self.backlog.directory).restore()
+            status.update(spec_run_id=run_id, spec_details=_spec_details(state))
+        return status
+
     def form(
         self,
         action: str,
@@ -360,6 +391,15 @@ class Dashboard:
         summary = state.checkpoints.get("agent_summary")
         if summary:
             details += f"<details><summary>RPI agent summary</summary><pre>{escape(summary)}</pre></details>"
+        if prefix == "/spec":
+            metadata = _spec_details(state)
+            run_key = escape(item.run_id)
+            details += f"""<div class="run-meta"><dl>
+<dt>Last reported step</dt><dd id="spec-step-{run_key}">{escape(metadata["step"])}</dd>
+<dt>Model</dt><dd id="spec-model-{run_key}">{escape(metadata["model"])}</dd>
+<dt>Latest subagent event</dt><dd id="spec-agent-{run_key}">{escape(metadata["agent"])}</dd>
+</dl><details><summary>Recent activity</summary>
+<pre id="spec-recent-{run_key}">{escape(metadata["recent"])}</pre></details></div>"""
         evidence = (
             f"Iterations started: {state.iteration_count}. Agent calls recorded: {state.agent_calls}."
             if state.first_event_timestamp
@@ -579,7 +619,7 @@ def create_server(dashboard: Dashboard, port: int) -> ThreadingHTTPServer:
         def send_page(self, markup: str, status: int = 200) -> None:
             self.send_body(markup, "text/html; charset=utf-8", status)
 
-        def send_json(self, data: dict[str, str], status: int = 200) -> None:
+        def send_json(self, data: dict[str, object], status: int = 200) -> None:
             self.send_body(json.dumps(data), "application/json; charset=utf-8", status)
 
         def send_body(self, body: str, content_type: str, status: int) -> None:
@@ -611,7 +651,7 @@ def create_server(dashboard: Dashboard, port: int) -> ThreadingHTTPServer:
                     notice = parse_qs(url.query).get("notice", [""])[0]
                     self.send_page(dashboard.page(notice))
                 elif url.path == "/status":
-                    self.send_json(dashboard.activities())
+                    self.send_json(dashboard.live_status())
                 elif url.path == "/baseline":
                     with dashboard.pilot() as pilot:
                         baseline = collect_baseline(pilot)

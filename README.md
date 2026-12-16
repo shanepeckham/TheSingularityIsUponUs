@@ -350,8 +350,12 @@ In the **Spec runs** section of the dashboard:
    time only: recorded agent-call time from earlier attempts plus the current
    attempt. Time spent queued, waiting for approval, or between restarts does
    not count. Watch progress or errors in
-   the **Spec runs** section. Each queued run shows execution evidence saved
-   in its ledger.
+   the **Spec runs** section. The run card updates the last step, reported
+   model, and latest subagent event without reloading. Expand **Recent
+   activity** for recent changes from the current attempt. The model stays
+   unconfirmed until Copilot reports it, and work done by the main session
+   does not necessarily produce subagent events. Saved activity remains
+   visible after restarting the dashboard.
 4. In human mode, inspect the candidate patch and the RPI summary, approve or
    deny, and resume to publish. Use **Refresh spec run status** to load new
    candidate details and PR links.

@@ -29,7 +29,9 @@ _EVENT_TYPES = {
     "checkpoint",
     "harness_loaded",
     "harness_load_failed",
+    "spec_activity",
 }
+SPEC_ACTIVITY_KINDS = frozenset({"step", "requested_model", "model", "agent"})
 
 
 class LedgerCorruptionError(ValueError):
@@ -90,6 +92,8 @@ class LedgerSnapshot:
     first_event_timestamp: str | None = None
     iteration_count: int = 0
     checkpoints: dict[str, str] = field(default_factory=dict)
+    spec_activity: dict[str, str] = field(default_factory=dict)
+    recent_spec_activity: tuple[str, ...] = ()
 
     @property
     def issue_count(self) -> int:
@@ -374,6 +378,13 @@ class RunLedger:
             {"action": action.strip(), "approved": approved, "actor": actor.strip()},
         )
 
+    def record_spec_activity(self, kind: str, label: str) -> None:
+        """Record a change in display metadata, not SDK message or tool content."""
+        label = " ".join(label.split())[:160]
+        with self._lock:
+            if self.restore().spec_activity.get(kind) != label:
+                self._append_locked("spec_activity", {"kind": kind, "label": label})
+
     def record_checkpoint(self, name: str, value: str) -> None:
         """Persist immutable recovery evidence before acting on it."""
         _validate_nonempty_text("checkpoint name", name)
@@ -430,10 +441,19 @@ class RunLedger:
         reservation_ids: set[str] = set()
         usage_unknown = False
         iteration_count = 0
+        spec_activity: dict[str, str] = {}
+        recent_spec_activity: list[str] = []
 
         for event in self._events:
             if event.event_type == "iteration_started":
                 iteration_count += 1
+                spec_activity.clear()
+                recent_spec_activity.clear()
+            elif event.event_type == "spec_activity":
+                kind = _payload_text(event.payload, "kind")
+                label = _payload_text(event.payload, "label")
+                spec_activity[kind] = label
+                recent_spec_activity = [*recent_spec_activity[-5:], label]
             elif event.event_type == "usage":
                 premium_requests += _payload_number(event.payload, "premium_requests")
                 agent_calls += _payload_int(event.payload, "agent_calls")
@@ -521,10 +541,10 @@ class RunLedger:
                     )
                 )
             elif event.event_type == "checkpoint":
-                    name = _payload_text(event.payload, "name")
-                    if name in checkpoints:
-                        raise LedgerCorruptionError(f"{self.path}: checkpoint {name!r} is duplicated")
-                    checkpoints[name] = _payload_text(event.payload, "value")
+                name = _payload_text(event.payload, "name")
+                if name in checkpoints:
+                    raise LedgerCorruptionError(f"{self.path}: checkpoint {name!r} is duplicated")
+                checkpoints[name] = _payload_text(event.payload, "value")
 
         return LedgerSnapshot(
             premium_requests=premium_requests,
@@ -540,6 +560,8 @@ class RunLedger:
             first_event_timestamp=self._events[0].timestamp if self._events else None,
             iteration_count=iteration_count,
             checkpoints=checkpoints,
+            spec_activity=spec_activity,
+            recent_spec_activity=tuple(recent_spec_activity),
         )
 
     def _ensure_pending_publication(self, action: str, reservation_id: str) -> None:
@@ -773,6 +795,7 @@ def _validate_payload(
         "checkpoint": {"name", "value"},
         "harness_loaded": {"plugin_path", "agents", "skills"},
         "harness_load_failed": {"plugin_path", "reason"},
+        "spec_activity": {"kind", "label"},
     }[event_type]
     if set(payload) != expected_fields:
         raise LedgerCorruptionError(f"{path}:{sequence}: payload fields do not match event")
@@ -830,6 +853,12 @@ def _validate_payload(
         or not _is_nonempty_text(payload["actor"])
     ):
         raise LedgerCorruptionError(f"{path}:{sequence}: invalid approval values")
+    elif event_type == "spec_activity" and (
+        not isinstance(payload["kind"], str)
+        or payload["kind"] not in SPEC_ACTIVITY_KINDS
+        or not _is_nonempty_text(payload["label"])
+    ):
+        raise LedgerCorruptionError(f"{path}:{sequence}: invalid spec activity values")
     elif event_type == "checkpoint" and (
         not _is_nonempty_text(payload["name"]) or not _is_nonempty_text(payload["value"])
     ):

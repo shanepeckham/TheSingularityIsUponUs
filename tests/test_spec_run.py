@@ -10,21 +10,59 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from copilot.generated.session_events import SessionEvent
 from github import GithubException
 
 from release_flow.backlog import Backlog
 from release_flow.budget import BudgetLimitError
 from release_flow.config import BudgetConfig
+from release_flow.ledger import RunLedger
 from release_flow.pilot import PilotError
 from release_flow.spec_run import (
     CopilotAgent,
     SpecRun,
+    _record_sdk_activity,
     parse_allowed_paths,
     resolve_spec,
     spec_slug,
 )
 
 PASS = f"{sys.executable} -c pass"
+
+
+def test_sdk_activity_records_model_and_subagent_but_not_message_content(tmp_path):
+    ledger = RunLedger("spec", directory=tmp_path)
+    for kind, data in (
+        ("assistant.usage", {"model": "reported-model"}),
+        ("assistant.usage", {"model": "reported-model"}),
+        ("subagent.started", {"agentName": "dah-reviewer"}),
+        ("assistant.message", {"content": "not dashboard metadata"}),
+        ("subagent.completed", {"agentName": "dah-reviewer"}),
+    ):
+        _record_sdk_activity(
+            ledger,
+            SessionEvent.from_dict(
+                {
+                    "id": "00000000-0000-0000-0000-000000000001",
+                    "timestamp": "2026-12-16T09:40:00Z",
+                    "type": kind,
+                    "data": data,
+                }
+            ),
+        )
+
+    snapshot = RunLedger("spec", directory=tmp_path).restore()
+    assert snapshot.spec_activity == {
+        "model": "reported-model",
+        "agent": "Completed: dah-reviewer",
+    }
+    assert snapshot.recent_spec_activity == (
+        "reported-model",
+        "Started: dah-reviewer",
+        "Completed: dah-reviewer",
+    )
+    ledger.record_iteration_start()
+    assert not ledger.restore().spec_activity
 
 
 def test_spec_client_pins_local_cli_and_cleans_up_failed_handshake(tmp_path, monkeypatch):
@@ -41,6 +79,7 @@ def test_spec_client_pins_local_cli_and_cleans_up_failed_handshake(tmp_path, mon
     factory = Mock(return_value=client)
     monkeypatch.setattr("copilot.client.CopilotClient", factory)
     budget = AsyncMock()
+    budget.ledger = Mock()
 
     with pytest.raises(PilotError, match="COPILOT_CLI_PATH"):
         asyncio.run(CopilotAgent(None)(tmp_path, "test", budget))
