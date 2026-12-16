@@ -408,3 +408,203 @@ def contract_evidence(profile: RepositoryProfile) -> tuple[str, ...]:
         if p.path != "."
     ]
     return tuple(lines)
+
+
+INVENTORY = "<inventory>"
+PILOT_SETTING = "ONBOARDING_PILOT_REPO"
+
+
+@dataclass(frozen=True)
+class CheckSpec:
+    id: str
+    severity: str
+    patterns: tuple[str, ...]
+    advice: str
+
+
+def _paths(*names: str, roots: tuple[str, ...] = ("",)) -> tuple[str, ...]:
+    return tuple(re.escape(f"{root}{name}") for root in roots for name in names)
+
+
+_DOC_ROOTS = ("", ".github/", "docs/")
+CHECKS = (
+    CheckSpec(
+        "ci_workflow",
+        "high",
+        (
+            r"\.github/workflows/[^/]+\.ya?ml",
+            r"\.gitlab-ci\.yml",
+            r"azure-pipelines\.yml",
+            r"\.circleci/config\.yml",
+            r"Jenkinsfile",
+        ),
+        "Add a CI workflow that runs the repository validation command on every change.",
+    ),
+    CheckSpec(
+        "automated_tests",
+        "high",
+        (),
+        "Add automated tests that CI runs so delivered changes can be verified.",
+    ),
+    CheckSpec(
+        "reproducible_install",
+        "medium",
+        _paths(
+            "uv.lock",
+            "poetry.lock",
+            "Pipfile.lock",
+            "pdm.lock",
+            "package-lock.json",
+            "pnpm-lock.yaml",
+            "yarn.lock",
+            "bun.lock",
+            "Cargo.lock",
+            "go.sum",
+            "packages.lock.json",
+            "Gemfile.lock",
+            "composer.lock",
+        ),
+        "Commit a dependency lock file so installs are reproducible.",
+    ),
+    CheckSpec(
+        "license",
+        "medium",
+        (r"(?:LICENSE|LICENCE|COPYING)[^/]*",),
+        "Add a LICENSE file that states how the code may be used.",
+    ),
+    CheckSpec(
+        "security_policy",
+        "medium",
+        _paths("SECURITY.md", roots=_DOC_ROOTS),
+        "Add a SECURITY.md that explains how to report vulnerabilities.",
+    ),
+    CheckSpec(
+        "contributor_docs",
+        "low",
+        (r"(?:\.github/|docs/)?CONTRIBUTING[^/]*",),
+        "Add CONTRIBUTING guidance that states how changes are proposed and validated.",
+    ),
+    CheckSpec(
+        "dependency_updates",
+        "low",
+        (r"\.github/dependabot\.ya?ml", r"renovate\.json5?", r"\.renovaterc(?:\.json)?"),
+        "Configure Dependabot or Renovate so dependency updates are proposed automatically.",
+    ),
+    CheckSpec(
+        "code_owners",
+        "low",
+        _paths("CODEOWNERS", roots=_DOC_ROOTS),
+        "Add a CODEOWNERS file so every change has a named reviewer.",
+    ),
+)
+CHECK_IDS = tuple(check.id for check in CHECKS)
+
+
+@dataclass(frozen=True)
+class CheckResult:
+    id: str
+    severity: str
+    passed: bool
+    evidence_ids: tuple[str, ...]
+
+
+@dataclass
+class OnboardingResult:
+    run_id: str
+    profile: RepositoryProfile
+    checks: tuple[CheckResult, ...]
+    store: EvidenceStore
+
+
+def state_directory(state_dir: Path, source: Path) -> Path:
+    """Keep onboarding state outside the target, keyed by the resolved checkout path."""
+    key = hashlib.sha256(str(Path(source).resolve()).encode()).hexdigest()[:16]
+    return Path(state_dir) / "onboarding" / key
+
+
+def _matches(spec: CheckSpec, files: tuple[str, ...]) -> list[str]:
+    patterns = [re.compile(pattern) for pattern in spec.patterns]
+    return [path for path in files if any(pattern.fullmatch(path) for pattern in patterns)]
+
+
+def _finding_text(spec: CheckSpec, cited: list[str]) -> str:
+    return f"{spec.advice} Evidence: {', '.join(cited)}."
+
+
+def assess(
+    source: Path,
+    state_dir: Path,
+    *,
+    run_id: str,
+    specialists: Mapping[str, object] | None = None,
+) -> OnboardingResult:
+    """Profile a checkout, run every best-practice check, and store cited findings."""
+    source = Path(source).resolve()
+    profile = profile_repository(source)
+    store = EvidenceStore(state_directory(state_dir, source))
+    inventory = store.add(INVENTORY, "\n".join(profile.files).encode())
+
+    def cite(paths: list[str]) -> tuple[str, ...]:
+        return tuple(store.add(path, (source / path).read_bytes()).id for path in paths)
+
+    tests = [path for path in profile.files if _is_test_file(path)]
+    results = []
+    for spec in CHECKS:
+        matched = tests if spec.id == "automated_tests" else _matches(spec, profile.files)
+        passed = bool(matched)
+        refs = cite(matched[:5]) if passed else (inventory.id,)
+        results.append(CheckResult(spec.id, spec.severity, passed, refs))
+        if not passed:
+            store.add_finding(
+                Finding(spec.id, spec.severity, _finding_text(spec, [INVENTORY]), refs)
+            )
+    if profile.ci_files and profile.contract == "unknown":
+        refs = cite(list(profile.ci_files))
+        store.add_finding(
+            Finding(
+                "validation_contract",
+                "high",
+                "Declare the validation command in CI so onboarding can confirm what proves a"
+                f" change. Evidence: {', '.join(profile.ci_files)}.",
+                refs,
+            )
+        )
+    for conflict in profile.conflicts[:1]:
+        store.add_finding(
+            Finding(
+                "command_conflict",
+                "medium",
+                f"Confirm the validation command: discovery suggests {conflict.suggested!r} but"
+                f" CI runs {conflict.declared!r}. Evidence: {conflict.declared_source}.",
+                cite([conflict.declared_source]),
+            )
+        )
+    for name, output in (specialists or {}).items():
+        store.merge_specialist(output, run_id=run_id, specialist=name)
+    store.save()
+    return OnboardingResult(run_id, profile, tuple(results), store)
+
+
+def pilot_targets(
+    known: Mapping[str, str], environ: Mapping[str, str] | None = None
+) -> list[tuple[str, str]]:
+    """List pilot checkouts; the third pilot comes from ONBOARDING_PILOT_REPO."""
+    environ = os.environ if environ is None else environ
+    return [*known.items(), ("third-pilot", environ.get(PILOT_SETTING, "").strip())]
+
+
+def onboard_pilots(targets: list[tuple[str, str]], state_dir: Path) -> dict[str, dict]:
+    """Assess each pilot, recording skipped pilots instead of failing silently."""
+    report: dict[str, dict] = {}
+    for name, path in targets:
+        if not path:
+            report[name] = {"skipped": f"{PILOT_SETTING} is empty"}
+            continue
+        result = assess(Path(path), state_dir, run_id=f"pilot-{name}")
+        report[name] = {
+            "checks": len(result.checks),
+            "failed": [check.id for check in result.checks if not check.passed],
+            "findings": len(result.store.findings),
+        }
+    _write_json(Path(state_dir) / "onboarding" / "pilots.json", report)
+    return report

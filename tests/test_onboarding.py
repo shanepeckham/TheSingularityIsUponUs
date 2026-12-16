@@ -206,3 +206,49 @@ def test_evidence_state_that_drops_untrusted_marker_is_refused(tmp_path):
     path.write_text(path.read_text().replace('"untrusted": true', '"untrusted": false'))
     with pytest.raises(onboarding.OnboardingError, match="untrusted marker"):
         onboarding.EvidenceStore.load(tmp_path)
+
+
+def test_assess_reports_all_checks_and_cites_evidence_for_failures(agentaeology, tmp_path):
+    before = _digests(agentaeology)
+    result = onboarding.assess(agentaeology, tmp_path / "state", run_id="run-1")
+    assert _digests(agentaeology) == before
+    assert [check.id for check in result.checks] == list(onboarding.CHECK_IDS)
+    assert len(result.checks) == 8
+    checks = {check.id: check for check in result.checks}
+    assert checks["license"].passed and checks["ci_workflow"].passed
+    security = checks["security_policy"]
+    assert not security.passed and security.evidence_ids
+    assert all(ref in result.store.evidence for ref in security.evidence_ids)
+    findings = {finding.id: finding for finding in result.store.findings}
+    assert "security_policy" in findings and "license" not in findings
+    assert "command_conflict" in findings
+    for item in result.store.evidence.values():
+        content = (
+            "\n".join(result.profile.files).encode()
+            if item.path == onboarding.INVENTORY
+            else (agentaeology / item.path).read_bytes()
+        )
+        assert hashlib.sha256(content).hexdigest() == item.sha256 and item.untrusted
+    saved = onboarding.EvidenceStore.load(result.store.directory)
+    assert saved.findings == result.store.findings
+
+
+def test_release_flow_onboards_itself_like_any_other_target(tmp_path):
+    result = onboarding.assess(ROOT, tmp_path / "state", run_id="self")
+    assert [check.id for check in result.checks] == list(onboarding.CHECK_IDS)
+    assert result.profile.contract == "declared"
+    assert {finding.id for finding in result.store.findings} == {
+        check.id for check in result.checks if not check.passed
+    }
+
+
+def test_empty_third_pilot_setting_is_skipped_and_recorded(agentaeology, tmp_path):
+    targets = onboarding.pilot_targets(
+        {"agentaeology": str(agentaeology)}, {"ONBOARDING_PILOT_REPO": " "}
+    )
+    assert targets == [("agentaeology", str(agentaeology)), ("third-pilot", "")]
+    report = onboarding.onboard_pilots(targets, tmp_path / "state")
+    assert report["agentaeology"]["checks"] == 8
+    assert report["third-pilot"] == {"skipped": "ONBOARDING_PILOT_REPO is empty"}
+    saved = (tmp_path / "state/onboarding/pilots.json").read_text()
+    assert "ONBOARDING_PILOT_REPO is empty" in saved

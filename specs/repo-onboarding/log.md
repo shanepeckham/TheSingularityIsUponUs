@@ -14,3 +14,8 @@
 
 - Change: Add an evidence store with SHA-256 digests and untrusted markers, citation and control-directive checks for findings, and specialist envelope validation that records rejection reasons (contracts adapted from Agentaeology, MIT).
 - Checks: `tests/test_onboarding.py` failed first, then 9 passed; Black and Ruff clean. Deviation: none.
+
+## 2026-12-17 T-003
+
+- Change: Add eight best-practice checks with severities, an assess entry point that stores digest-cited findings outside the target, self-onboarding, and pilot runs with the third pilot read from ONBOARDING_PILOT_REPO and skipped when empty.
+- Checks: `tests/test_onboarding.py` failed first, then 12 passed; Black and Ruff clean on changed files. Deviation: none.
