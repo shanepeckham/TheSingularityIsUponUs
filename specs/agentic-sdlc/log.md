@@ -73,3 +73,8 @@
 
 - Change: Poll authenticated worker status without reloading forms. Show recorded execution on run cards and explain how to reconnect when the target or state directory is missing.
 - Checks: 22 targeted tests, scoped Black, Ruff, and mypy. Edge confirmed a synthetic run changed status without a page reload. No live job or GitHub state changed.
+
+## 2026-12-16 T-020
+
+- Change (DEC-011): The runtime budget is now restored from recorded call runtime instead of wall-clock time since the first ledger event. The spec lane shows a single **Allow** / **Pause** toggle that explains its default-paused kill switch.
+- Checks: new idle-gap test failed before the fix and passed after; 60 budget, dashboard, ledger, and spec-run tests; scoped Black and Ruff. No live job or GitHub state changed.

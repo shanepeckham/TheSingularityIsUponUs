@@ -235,7 +235,8 @@ def test_given_paused_spec_lane_when_started_then_requires_enable_and_shows_lane
     status, page, _ = request()
     assert status == 200 and 'action="/spec/run"' not in page
     status, error, _ = request("/spec/run", fields)
-    assert status == 400 and "Enable spec runs" in error
+    assert status == 400 and "Allow spec runs" in error
+    assert 'action="/spec/pause"' not in page
     assert not started.is_set()
 
     try:
@@ -244,6 +245,8 @@ def test_given_paused_spec_lane_when_started_then_requires_enable_and_shows_lane
         assert started.wait(2)
         spec_section, docs_section = request()[1].split('<section id="docs-pilot">', 1)
         assert "Spec runs · Enabled" in spec_section
+        assert 'action="/spec/pause"' in spec_section
+        assert 'action="/spec/enable"' not in spec_section
         assert f"Run {item.run_id} is in progress." in spec_section
         assert "Docs pilot controls · Paused" in docs_section
         assert "is in progress" not in docs_section

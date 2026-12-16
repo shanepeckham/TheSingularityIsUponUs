@@ -189,7 +189,7 @@ class Dashboard:
                 if not snapshot.pull_request_ids and "pr_attempted" not in snapshot.checkpoints:
                     if is_docs:
                         raise PilotError("Docs pilot is paused. Verify rules and enable it first.")
-                    raise PilotError("Spec runs are paused. Enable spec runs first.")
+                    raise PilotError("Spec runs are paused. Choose Allow spec runs first.")
             self.jobs[lane] = (run_id, self.worker.submit(task, run_id, budget))
         return f"Run {run_id} scheduled. Watch its lane for progress."
 
@@ -482,15 +482,26 @@ class Dashboard:
             ' <input name="command" placeholder="pytest -q" required></label>',
             "Queue spec run",
         )
+        if spec_enabled:
+            switch_help = (
+                "Spec runs are allowed. Pausing is the owner kill switch: it blocks new steps"
+                " and publication, but a step already running may finish."
+            )
+            switch = self.form("/spec/pause", "", "Pause spec runs", style="stop")
+        else:
+            switch_help = (
+                "Spec runs are paused. This owner kill switch starts paused so nothing runs"
+                " against the target repo until you allow it. Queuing still works; Start"
+                " appears on queued runs once allowed."
+            )
+            switch = self.form("/spec/enable", "", "Allow spec runs")
         spec_section = f"""<section id="spec-runs"><h2>Spec runs · {'Enabled' if spec_enabled else 'Paused'}</h2>
 <p id="spec-activity" role="status">{escape(activity["spec"])}</p>
-<p>Enable spec runs before starting or resuming a queued spec. A step already in flight may finish
-after pausing.</p>
+<p>{switch_help}</p>
 <p>Point at a spec in the target checkout. The DAH RPI agent researches, plans, implements and
 reviews in an isolated clone; the controller runs your test command, checks paths, and opens one
 draft PR. Merge stays human-owned.</p><p>{agent}</p>
-<div class="actions">{self.form('/spec/enable', '', 'Enable spec runs')}
-{self.form('/spec/pause', '', 'Stop / pause spec runs', style='stop')}
+<div class="actions">{switch}
 <form method="get" action="/#spec-runs"><button>Refresh spec run status</button></form></div>
 <div class="grid"><div><h3>Start from a spec</h3>{spec_form}</div>
 <div><h3>Spec run queue and review</h3>{self.spec_rows(enabled=spec_enabled)}</div></div></section>"""

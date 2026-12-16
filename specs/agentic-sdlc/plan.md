@@ -39,6 +39,7 @@ publisher. Verify with the locked command used by the GitHub workflow.
 - [x] T-017 (AC-010, AC-011, AC-012, AC-016, AC-021, DEC-010): Start a full DAH RPI run from a spec document in any local target checkout, in an isolated clone, limited to owner-chosen paths, gated by the owner's test command and approval mode, and published as one draft PR. Verify: `pytest tests/test_spec_run.py tests/test_dashboard.py tests/test_pilot_cli.py`. Depends: T-014, T-015.
 - [x] T-018 (AC-009, DEC-008, DEC-010): Show pause and activity per dashboard lane; reject paused starts without blocking reconciliation. Verify: `pytest tests/test_dashboard.py tests/test_spec_run.py tests/test_pilot.py`. Depends: T-017.
 - [x] T-019 (AC-009, DEC-010): Show live worker outcomes and saved execution evidence. Verify: `pytest tests/test_dashboard.py`. Depends: T-018.
+- [x] T-020 (NFR-003, AC-021, DEC-011): Count only active runtime against the runtime cap, and show one state-aware spec-lane pause toggle. Verify: `pytest tests/test_budget.py tests/test_dashboard.py`. Depends: T-004, T-019.
 
 ## Deferred
 
@@ -52,6 +53,7 @@ publisher. Verify with the locked command used by the GitHub workflow.
 - DEC-008 (user): Bring F-004 forward, require locked CI and code-owner review, and pilot internal documentation drafts only. Keep merge human-owned, add an owner pause, and measure review wait, first-pass CI, rework, and premium requests per accepted PR before widening scope. Implementation: accept a DAH or human Markdown proposal as data; do not run a shell-capable agent in the unattended publisher.
 - DEC-009 (user): Build a local browser dashboard for the docs pilot only. Stop pauses new work and publication without cancelling an in-flight GitHub request.
 - DEC-010 (user): Add a spec-run lane: point at a spec document in a local target repository and run full DAH RPI through to a draft PR. Choose human or autonomous approval per run; set allowed paths and the test command per run in the dashboard or CLI; sending target code and spec context to the Copilot SDK model is accepted. Merge stays human-owned.
+- DEC-011 (user report, 2026-12-16; wording pending owner confirmation): The runtime cap (NFR-003) counts active time only. That means recorded agent-call time from earlier attempts plus the current attempt. Queueing, approval waits, and restarts do not count, because wall-clock time from the first ledger event exhausted a resumed run.
 
 ## Risks
 

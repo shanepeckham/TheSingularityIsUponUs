@@ -7,7 +7,6 @@ import math
 import threading
 import time
 import uuid
-from datetime import datetime, timezone
 from typing import Awaitable, Callable, Literal, NoReturn, Protocol
 
 from .config import BudgetConfig
@@ -391,14 +390,9 @@ class BudgetManager:
             )
 
     def _restored_start(self, snapshot: LedgerSnapshot) -> float:
-        now = self._clock()
-        if snapshot.first_event_timestamp is None:
-            return now
-        started_at = datetime.fromisoformat(snapshot.first_event_timestamp)
-        if started_at.tzinfo is None:
-            started_at = started_at.replace(tzinfo=timezone.utc)
-        elapsed = max(0.0, (datetime.now(timezone.utc) - started_at).total_seconds())
-        return now - elapsed
+        # Runtime is active time: earlier attempts contribute their recorded call
+        # time, while idle gaps (queueing, human approval, restarts) do not count.
+        return self._clock() - max(0.0, snapshot.runtime_seconds)
 
 
 def _validate_timeout(timeout: int | float) -> float:

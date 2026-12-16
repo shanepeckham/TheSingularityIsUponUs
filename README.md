@@ -326,11 +326,16 @@ uv run release-flow pilot --repo OWNER/TARGET --path /path/to/target dashboard -
 
 In the **Spec runs** section of the dashboard:
 
-1. Choose **Enable spec runs**. The **Docs pilot** can stay paused.
+1. Choose **Allow spec runs**. This lane's owner kill switch starts paused so
+   nothing runs until you allow it; once allowed, the button becomes **Pause
+   spec runs**. The **Docs pilot** can stay paused.
 2. Enter the spec path, the allowed paths (one glob per line), the test command,
    and the approval mode.
 3. Select **Queue spec run**, then **Start / resume** with a draft quota,
-   runtime limit, and premium request budget. Watch progress or errors in
+   runtime limit, and premium request budget. The runtime limit counts active
+   time only: recorded agent-call time from earlier attempts plus the current
+   attempt. Time spent queued, waiting for approval, or between restarts does
+   not count. Watch progress or errors in
    the **Spec runs** section. Each queued run shows execution evidence saved
    in its ledger.
 4. In human mode, inspect the candidate patch and the RPI summary, approve or

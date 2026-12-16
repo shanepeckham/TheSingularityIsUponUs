@@ -221,6 +221,29 @@ async def test_given_runtime_nearly_exhausted_when_next_call_reserved_then_refus
 
 
 @pytest.mark.asyncio
+async def test_given_idle_gap_before_resume_when_call_requested_then_only_active_time_counts(
+    tmp_path,
+):
+    ledger = RunLedger("budget-test", directory=tmp_path)
+    ledger.record_iteration_start()
+    ledger.record_usage(premium_requests=0.1, agent_calls=1, runtime_seconds=30)
+    ledger.path.write_text(
+        ledger.path.read_text().replace('"timestamp": "20', '"timestamp": "19'),
+        encoding="utf-8",
+    )
+    clock = FakeClock()
+    clock.advance(100_000)
+    manager = create_manager(tmp_path, clock, max_runtime_minutes=1)
+    session = FakeSession(clock, premium_requests=0.1, runtime_seconds=5)
+
+    await manager.send_and_wait(session, "resume", timeout=20)
+    with pytest.raises(BudgetLimitError, match="max_runtime_minutes"):
+        await manager.send_and_wait(session, "again", timeout=30)
+
+    assert session.send_calls == 1
+
+
+@pytest.mark.asyncio
 async def test_given_runtime_limit_exhausted_by_call_when_call_completes_then_stops(tmp_path):
     clock = FakeClock()
     manager = create_manager(tmp_path, clock, max_runtime_minutes=1)
