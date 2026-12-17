@@ -84,3 +84,8 @@
 
 - Change: state_directory refuses a resolved state path equal to or inside the target, so assess, run_loop, and the dashboard all enforce it.
 - Checks: test_onboarding + test_dashboard 64 passed; failing first confirmed. Deviation: none.
+
+## 2026-12-17 T-017
+
+- Change: the first live DAH loop on Singularity (run 2f429661) failed validation with 1 failed, 342 passed. `test_cli_passes_budget_limits_to_flow` hit `ImportError` from `from ..utils import setup_logging`, then `AttributeError` on `args.verbose`. The test passed only in the main checkout through test ordering. Moved `setup_logging` into the package; `utils.py` re-exports it. Restored the logging flags that commit b90b9d4 removed.
+- Checks: target test 1 passed in isolation (failed first); full suite 343 passed. Deviation: validation used the owner-confirmed local venv because files.pythonhosted.org is unreachable (DEC in state.json).

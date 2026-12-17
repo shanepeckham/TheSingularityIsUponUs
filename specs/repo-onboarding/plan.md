@@ -27,6 +27,7 @@ Add one read-only module, `release_flow/onboarding.py`, with four parts. It buil
 - [x] T-014 (FR-010, AC-012): Review follow-up RV-005: a built-in finding with a control phrase is recorded as a rejection instead of aborting onboarding. Files: `release_flow/onboarding.py`, `tests/test_onboarding.py`. Verify: `.venv/bin/python -m pytest tests/test_onboarding.py -q`.
 - [x] T-015 (FR-023, FR-024, AC-024): Review follow-up RV-006: the loop ledger is keyed per target, and the dashboard reads the ledger for its own source. Files: `release_flow/onboarding.py`, `release_flow/dashboard_api.py`, `tests/test_onboarding.py`. Verify: `.venv/bin/python -m pytest tests/test_onboarding.py -q`.
 - [x] T-016 (FR-001, AC-001): Review follow-up RV-007: `state_directory` refuses a state path inside the target. Files: `release_flow/onboarding.py`, `tests/test_onboarding.py`. Verify: `.venv/bin/python -m pytest tests/test_onboarding.py -q`.
+- [x] T-017 (AC-028): Live-run blocker: `release-flow` crashed in a clean checkout because `cli.py` imported `setup_logging` from outside the package and read undefined logging flags. Move `setup_logging` into `release_flow/logging_setup.py` and restore `--verbose`, `--debug`, `--log-file`, `--quiet`. Files: `release_flow/logging_setup.py`, `release_flow/cli.py`, `utils.py`. Verify: `.venv/bin/python -m pytest tests/test_config.py -q -k test_cli_passes_budget`.
 
 ## Deferred
 
