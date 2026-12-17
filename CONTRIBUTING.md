@@ -171,7 +171,7 @@ The supported approval modes are described in the README:
 - **Human (default):** pause for recorded human approval before issue, pull-request, and merge actions.
 - **Autonomous:** limited to the internal documentation pilot; eligible drafts can be published without a local decision, but merges and protected-path changes remain human-owned. See [README Approval modes](README.md#approval-modes).
 
-Do not merge your own PRs. Always wait for approval from a code owner listed in [.github/CODEOWNERS](.github/CODEOWNERS).
+Do not merge your own PRs. Wait for the required review approval; protected-path changes also require approval from the relevant code owner listed in [.github/CODEOWNERS](.github/CODEOWNERS).
 
 ### Stale approvals
 
