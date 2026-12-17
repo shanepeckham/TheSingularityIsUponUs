@@ -23,7 +23,11 @@ class HarnessPluginError(RuntimeError):
 
 
 def session_permissions() -> dict[str, object]:
-    """Approve tool requests; SDK 1.x denies them when no handler is registered."""
+    """Approve tool requests; SDK 1.x denies them when no handler is registered.
+
+    This keeps pre-upgrade behavior: CLI 0.0.403 ran tools without permission
+    checks when the SDK registered no handler. Tightening this is a policy change.
+    """
     from copilot import PermissionHandler
 
     return {"on_permission_request": PermissionHandler.approve_all}
