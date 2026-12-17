@@ -7,7 +7,7 @@ status: draft
 
 ## Verdict
 
-Blocked on B-001 only. Fix loop T-010 to T-016 resolved RV-001 to RV-007. AC-001 to AC-027 pass at unit level, and AC-028 is verified by the live DAH draft PR #22. The Python 3.10 suite remains unrun because files.pythonhosted.org is unreachable.
+Blocked on the repository-wide DAH check (B-003). Fix loop T-010 to T-016 resolved RV-001 to RV-007. AC-001 to AC-027 pass at unit level, and AC-028 is verified by the live DAH draft PR #22. The locked Python 3.10 suite passed 343 tests, clearing B-001 and verifying NFR-004.
 
 ## Findings
 
@@ -38,12 +38,18 @@ Blocked on B-001 only. Fix loop T-010 to T-016 resolved RV-001 to RV-007. AC-001
 
 ## Checks
 
-`/Users/shanepeckham/sources/singularity/.venv/bin/python -m pytest tests test_security.py -q --override-ini addopts=` · 343 passed on Python 3.12. The Python 3.10 locked run selected CPython 3.10.20 but could not fetch `pytest_asyncio` metadata from files.pythonhosted.org; no Python 3.10 tests ran (B-001).
+`pytest tests test_security.py`: 343 passed on Python 3.12. On CPython 3.10.20, the same suite passed all 343 tests using `uv run --locked --extra dev` and the package mirror supplied by the product owner (DEC-014). The repository's dependency configuration and lockfile were unchanged.
 
-Live DAH evidence: run `bdd926c84bf345a69ebb7e09e8d1de7d` generated and validated the contributor-docs candidate (343 passed); after the owner approved a one-review requirement on `main`, it published open draft PR [#22](https://github.com/shanepeckham/TheSingularityIsUponUs/pull/22). PR is draft; it was not merged. AC-028 is verified.
+Live DAH evidence: run `bdd926c84bf345a69ebb7e09e8d1de7d` generated and validated the contributor-docs candidate (343 passed). After the owner approved a one-review requirement on `main`, the run published [#22](https://github.com/shanepeckham/TheSingularityIsUponUs/pull/22) as a draft without merging it. The PR was merged later. AC-028 is verified.
+
+`dah check --strict` fails on pre-existing reference and trace errors in the separate [onboarding-contributor-docs spec](../onboarding-contributor-docs/) on `main`.
+
+## Decisions
+
+- DEC-014: The product owner supplied a package mirror for the Python 3.10 validation run after the default host failed to serve dependencies.
 
 ## Follow-ups
 
-1. (B-001) Run the suite on Python 3.10 once the package index is reachable.
+1. (B-003) Fix the contributor-docs spec's DAH errors and rerun `dah check --strict`.
 2. (Q-001) Name the third pilot repository (product owner).
 3. Nits RV-008 to RV-011: optional polish, not planned.

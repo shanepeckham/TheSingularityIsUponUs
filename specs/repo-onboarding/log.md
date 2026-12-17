@@ -96,3 +96,9 @@
 - Decision: the product owner approved one required approving review on `main` (DEC-012). Updated the existing main ruleset, changing only `required_approving_review_count` from 0 to 1.
 - Result: resumed the same candidate and created open draft PR #22. No merge was performed. AC-028 is verified.
 - Remaining: Python 3.10 validation is blocked because files.pythonhosted.org is unreachable; Q-001 still needs the third pilot repository name.
+
+## 2026-12-17 Python 3.10 validation
+
+- On `main` at `a78b218`, the mirror supplied by the product owner (DEC-014) resolved and installed the locked dependencies in a temporary environment. No repository package settings or lockfile changed.
+- Checks: `uv run --python 3.10 --locked --extra dev --default-index "$PYPI_MIRROR" pytest tests test_security.py -q --override-ini addopts= -p pytest_asyncio.plugin` reported 343 passed on CPython 3.10.20. Pytest plugin autoload was disabled, as in locked preflight. This verifies NFR-004 and clears B-001.
+- Separate blocker: the repository-wide DAH strict check already failed on `main` for the contributor-docs spec (B-003).
