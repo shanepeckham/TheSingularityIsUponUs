@@ -145,7 +145,7 @@ Testing:
 Reviewers may request changes. Update your branch and push; the PR will auto-update.
 
 ```bash
-git commit -am "Address review feedback"
+git add -A && git commit -m "Address review feedback"
 git push origin feature/your-feature-name
 ```
 
