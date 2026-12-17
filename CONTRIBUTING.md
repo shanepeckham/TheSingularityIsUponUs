@@ -155,11 +155,9 @@ git push origin feature/your-feature-name
 
 ### Automated checks (CI)
 
-The **Locked preflight** GitHub Actions workflow runs on every PR:
-- Runs the full test suite (`pytest`)
-- Runs linting checks (`ruff`)
-- Runs type checking (`mypy`)
-- Runs security tests (`test_security.py`)
+The **Locked preflight** GitHub Actions workflow runs the test suite, including `test_security.py`, on every PR. Run the following additional checks locally before opening a PR:
+- Linting checks (`ruff`)
+- Type checking (`mypy`)
 
 Your PR must pass all automated checks before it can be merged. If any check fails:
 1. Read the error message carefully
