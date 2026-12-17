@@ -121,7 +121,7 @@ async def test_given_configured_plugin_when_session_opens_then_assets_are_passed
     tmp_path,
 ):
     plugin_root = create_harness_plugin(tmp_path / "plugin")
-    session = SimpleNamespace(destroy=AsyncMock())
+    session = SimpleNamespace(disconnect=AsyncMock())
     flow = object.__new__(ReleaseFlow)
     flow.config = SimpleNamespace(
         copilot=SimpleNamespace(model="test-model", timeout=30, fallback_to_cli=True),
@@ -141,13 +141,15 @@ async def test_given_configured_plugin_when_session_opens_then_assets_are_passed
 
     result = await flow.evaluate_and_implement("improve the project")
 
-    session_config = flow.copilot_client.create_session.await_args.args[0]
+    session_config = flow.copilot_client.create_session.await_args.kwargs
+    assert callable(session_config["on_permission_request"])
     assert set(agent["name"] for agent in session_config["custom_agents"]) == {
         "dah-prd-builder",
         "dah-rpi",
     }
     assert session_config["skill_directories"] == [str(plugin_root / "skills")]
     assert result["summary"] == "implemented"
+    session.disconnect.assert_awaited_once()
     record = flow.ledger.restore().harness_loads[0]
     assert record.plugin_path == str(plugin_root)
     assert set(record.agents) == {"dah-prd-builder", "dah-rpi"}

@@ -38,13 +38,23 @@ from tests.test_harness import create_hve_extension
 PASS = f"{sys.executable} -c pass"
 
 
+# Fields SDK 1.x requires on these event types but the tests do not exercise.
+_REQUIRED_EVENT_FIELDS = {
+    "assistant.message": {"messageId": "m1"},
+    "assistant.usage": {"model": "test-model"},
+    "subagent.started": {"agentDisplayName": "", "agentDescription": "", "toolCallId": "t1"},
+    "subagent.completed": {"agentDisplayName": "", "toolCallId": "t1"},
+    "skill.invoked": {"content": "", "path": ""},
+}
+
+
 def _event(kind, data, index=1):
     return SessionEvent.from_dict(
         {
             "id": f"00000000-0000-0000-0000-{index:012d}",
             "timestamp": "2026-12-16T09:40:00Z",
             "type": kind,
-            "data": data,
+            "data": {**_REQUIRED_EVENT_FIELDS.get(kind, {}), **data},
         }
     )
 
@@ -144,17 +154,7 @@ def test_sdk_activity_records_model_and_subagent_but_not_message_content(tmp_pat
         ("assistant.message", {"content": "not dashboard metadata"}),
         ("subagent.completed", {"agentName": "dah-reviewer"}),
     ):
-        _record_sdk_activity(
-            ledger,
-            SessionEvent.from_dict(
-                {
-                    "id": "00000000-0000-0000-0000-000000000001",
-                    "timestamp": "2026-12-16T09:40:00Z",
-                    "type": kind,
-                    "data": data,
-                }
-            ),
-        )
+        _record_sdk_activity(ledger, _event(kind, data))
 
     snapshot = RunLedger("spec", directory=tmp_path).restore()
     assert snapshot.spec_activity == {
@@ -170,30 +170,33 @@ def test_sdk_activity_records_model_and_subagent_but_not_message_content(tmp_pat
     assert not ledger.restore().spec_activity
 
 
-def test_spec_client_pins_local_cli_and_cleans_up_failed_handshake(tmp_path, monkeypatch):
-    cli = tmp_path / "copilot-cli/node_modules/.bin/copilot"
-    cli.parent.mkdir(parents=True)
-    cli.touch()
-    monkeypatch.setattr(sys, "prefix", str(tmp_path))
-    monkeypatch.delenv("COPILOT_CLI_PATH", raising=False)
+def test_spec_client_honours_cli_override_and_cleans_up_failed_handshake(
+    tmp_path, monkeypatch
+):
+    from copilot import CopilotClient
+
+    monkeypatch.setenv("COPILOT_CLI_PATH", "/opt/copilot")
     monkeypatch.setenv("COPILOT_AUTO_UPDATE", "true")
-    client = AsyncMock()
-    client.start.side_effect = ValueError(
-        "invalid literal for int() with base 10: '2026-12-16T09:29:17.25884Z'"
-    )
-    factory = Mock(return_value=client)
-    monkeypatch.setattr("copilot.client.CopilotClient", factory)
+    clients = []
+
+    async def failing_start(self):
+        clients.append(self)
+        raise RuntimeError("protocol mismatch")
+
+    stop = AsyncMock()
+    monkeypatch.setattr(CopilotClient, "start", failing_start)
+    monkeypatch.setattr(CopilotClient, "stop", stop)
     budget = AsyncMock()
     budget.ledger = Mock()
 
     with pytest.raises(PilotError, match="COPILOT_CLI_PATH"):
         asyncio.run(CopilotAgent(None)(tmp_path, "test", budget))
 
-    options = factory.call_args.args[0]
-    assert options["cli_path"] == str(cli)
-    assert options["env"]["COPILOT_AUTO_UPDATE"] == "false"
+    (client,) = clients
+    assert client._connection.path == "/opt/copilot"
+    assert client._options.env["COPILOT_AUTO_UPDATE"] == "false"
     assert os.environ["COPILOT_AUTO_UPDATE"] == "true"
-    client.stop.assert_awaited_once()
+    stop.assert_awaited_once()
     budget.send_and_wait.assert_not_awaited()
 
 

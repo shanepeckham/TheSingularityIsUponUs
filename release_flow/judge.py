@@ -25,6 +25,7 @@ from typing import Optional
 
 from .config import OperatorConfig, ReleaseFlowConfig
 from .budget import BudgetLimitError, BudgetManager
+from .harness import session_permissions
 from .ledger import RunLedger
 
 logger = logging.getLogger(__name__)
@@ -409,7 +410,9 @@ Return your evaluation as structured text.
 
         session = None
         try:
-            session = await self.copilot_client.create_session(session_config)
+            session = await self.copilot_client.create_session(
+                **session_config, **session_permissions()
+            )
             response = await self.budget_manager.send_and_wait(
                 session,
                 prompt,
@@ -429,7 +432,7 @@ Return your evaluation as structured text.
         finally:
             if session is not None:
                 try:
-                    await session.destroy()
+                    await session.disconnect()
                 except Exception as cleanup_error:
                     if sys.exc_info()[0] is None:
                         raise

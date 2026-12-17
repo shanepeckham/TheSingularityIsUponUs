@@ -8,7 +8,7 @@ version = "1.0.0"
 description = "Automated release flow using GitHub Copilot SDK for continuous code improvement"
 readme = "README.md"
 license = {text = "MIT"}
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 authors = [
     {name = "Release Flow Contributors"}
 ]
@@ -27,7 +27,6 @@ classifiers = [
     "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Topic :: Software Development :: Build Tools",
@@ -36,7 +35,7 @@ classifiers = [
 
 dependencies = [
     "PyGithub>=2.1.0,<3.0.0",
-    "github-copilot-sdk>=0.1.0",
+    "github-copilot-sdk>=1.0.35,<2.0.0",
     "python-dotenv>=1.0.0,<2.0.0",
 ]
 
@@ -67,10 +66,10 @@ release_flow = ["web/*.html", "web/*.css", "web/*.js"]
 
 [tool.black]
 line-length = 100
-target-version = ["py310", "py311", "py312"]
+target-version = ["py311", "py312"]
 
 [tool.mypy]
-python_version = "3.10"
+python_version = "3.11"
 warn_return_any = true
 warn_unused_configs = true
 ignore_missing_imports = true

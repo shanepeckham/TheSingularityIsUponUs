@@ -22,6 +22,13 @@ class HarnessPluginError(RuntimeError):
     """Raised when a configured Harness plugin cannot be loaded safely."""
 
 
+def session_permissions() -> dict[str, object]:
+    """Approve tool requests; SDK 1.x denies them when no handler is registered."""
+    from copilot import PermissionHandler
+
+    return {"on_permission_request": PermissionHandler.approve_all}
+
+
 @dataclass(frozen=True)
 class HarnessAgent:
     """An agent definition adapted for the Copilot SDK."""

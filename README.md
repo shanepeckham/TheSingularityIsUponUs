@@ -301,19 +301,13 @@ measurements have been reviewed.
 
 ## Spec runs against an existing codebase
 
-The locked Copilot SDK 0.1.22 requires CLI protocol 2. From the framework
-checkout, after `uv sync`, install a compatible CLI without changing your global
-installation:
-
-```bash
-npm install --prefix .venv/copilot-cli --ignore-scripts --save-exact @github/copilot@0.0.403
-```
-
-Spec runs use `COPILOT_CLI_PATH` if set, then the virtual environment's
-`copilot-cli/node_modules/.bin/copilot`, then `copilot` on `PATH`. They disable
-auto-update for the CLI subprocess so a cached update cannot change protocols.
-If startup reports an ISO timestamp instead of an integer, check for an
-incompatible `COPILOT_CLI_PATH` override and restart the dashboard.
+Spec runs use the Copilot runtime bundled with the Copilot SDK (1.x), so `uv sync`
+is the only setup step and the model picker lists every model your Copilot plan
+offers. To use a different CLI, set `COPILOT_CLI_PATH` to a build compatible with
+the installed SDK. Auto-update is disabled for the CLI subprocess so a cached
+update cannot change protocols. If startup fails, unset `COPILOT_CLI_PATH` and
+restart the dashboard. Sessions approve tool requests automatically, as
+unattended runs need to edit files and run tests.
 
 A spec run starts from a Markdown spec in **your target repository's** checkout,
 such as `specs/my-feature/prd.md`. It does not need a spec in this repository.
@@ -1252,7 +1246,7 @@ tests/               # Test suite
 
 ## Requirements
 
-- Python 3.10+
+- Python 3.11+
 - GitHub token with `repo` and `workflow` permissions
 - GitHub Copilot subscription (for Copilot SDK)
 - Git installed locally

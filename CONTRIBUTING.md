@@ -6,7 +6,7 @@ Thank you for your interest in contributing! This document explains how to set u
 
 Before you can contribute, ensure you have:
 
-- **Python 3.10 or later** ([download](https://www.python.org/downloads/))
+- **Python 3.11 or later** ([download](https://www.python.org/downloads/))
 - **Git** ([install guide](https://git-scm.com/book/en/v2/Getting-Started-Installing-Git))
 - **uv package manager** (recommended; [install](https://docs.astral.sh/uv/getting-started/installation/))
   - Fallback: **pip** (Python package installer; included with Python)

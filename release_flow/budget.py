@@ -50,7 +50,7 @@ class AgentSession(Protocol):
 
     def on(self, handler: Callable[[object], None]) -> Callable[[], None]: ...
 
-    async def send_and_wait(self, message: dict[str, str], *, timeout: float) -> object: ...
+    async def send_and_wait(self, prompt: str, *, timeout: float) -> object: ...
 
 
 class _UsageCapture:
@@ -228,10 +228,7 @@ class BudgetManager:
             )
             call_started = self._clock()
             try:
-                response = await session.send_and_wait(
-                    {"prompt": prompt},
-                    timeout=timeout,
-                )
+                response = await session.send_and_wait(prompt, timeout=timeout)
             except asyncio.CancelledError:
                 self._settle_call(
                     reservation_id,

@@ -2,8 +2,8 @@
 # https://docs.astral.sh/ruff/
 
 [tool.ruff]
-# Target Python 3.10+
-target-version = "py310"
+# Target Python 3.11+
+target-version = "py311"
 
 # Line length to match Black
 line-length = 100

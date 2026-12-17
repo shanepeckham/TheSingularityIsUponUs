@@ -46,7 +46,7 @@ class FakeSession:
         self.events = events
         self.handlers = set()
         self.send_calls = 0
-        self.destroyed = False
+        self.disconnected = False
 
     def on(self, handler):
         self.handlers.add(handler)
@@ -69,8 +69,8 @@ class FakeSession:
             raise self.error
         return SimpleNamespace(data=SimpleNamespace(content="completed"))
 
-    async def destroy(self):
-        self.destroyed = True
+    async def disconnect(self):
+        self.disconnected = True
 
 
 def create_manager(tmp_path, clock, **budget):
@@ -117,6 +117,8 @@ async def test_given_usage_event_when_call_completes_then_settles_fractional_usa
 
 
 def _wire_event(kind, **data):
+    if kind == "assistant.usage":
+        data.setdefault("model", "claude-haiku-4.5")
     return SessionEvent.from_dict(
         {
             "id": "00000000-0000-0000-0000-000000000001",
@@ -382,7 +384,7 @@ async def test_given_core_budget_denial_when_evaluating_then_does_not_use_cli_fa
 
     flow._fallback_copilot_cli.assert_not_awaited()
     assert session.send_calls == 0
-    assert session.destroyed is True
+    assert session.disconnected is True
 
 
 @pytest.mark.asyncio
@@ -405,7 +407,7 @@ async def test_given_sdk_error_at_call_limit_when_cli_fallback_requested_then_re
 
     flow._fallback_copilot_cli.assert_not_awaited()
     assert flow.budget_manager.ledger.restore().agent_calls == 1
-    assert session.destroyed is True
+    assert session.disconnected is True
 
 
 @pytest.mark.asyncio
@@ -431,7 +433,7 @@ async def test_given_cli_fallback_is_admitted_when_usage_unknown_then_blocks_lat
     snapshot = flow.budget_manager.ledger.restore()
     assert snapshot.agent_calls == 2
     assert snapshot.usage_unknown is True
-    assert session.destroyed is True
+    assert session.disconnected is True
     with pytest.raises(BudgetLimitError, match="unknown usage"):
         await flow.budget_manager.send_and_wait(session, "next", timeout=10)
 
@@ -461,7 +463,7 @@ async def test_given_operator_budget_denial_when_sending_then_preserves_stop_rea
         await operator._send_prompt("assess")
 
     assert session.send_calls == 0
-    assert session.destroyed is True
+    assert session.disconnected is True
 
 
 @pytest.mark.asyncio

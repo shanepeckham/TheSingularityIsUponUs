@@ -9,7 +9,6 @@ import shlex
 import shutil
 import stat
 import subprocess
-import sys
 import threading
 import time
 from collections import deque
@@ -36,6 +35,7 @@ from .harness import (
     HVE_SPEC_AGENT,
     HarnessPluginError,
     harness_adapter,
+    session_permissions,
 )
 from .ledger import LedgerSnapshot, RunLedger
 from .pilot import PilotError, _isolated_environment, _run
@@ -466,21 +466,24 @@ def parse_verdict(text: str) -> str:
 
 
 def _record_sdk_activity(ledger: RunLedger, event: "SessionEvent") -> None:
+    # SDK 1.x event data is typed per event, so absent fields must not raise.
     kind, data = event.type.value, event.data
-    model = {
-        "session.start": data.selected_model,
-        "session.model_change": data.new_model,
-        "assistant.usage": data.model,
+    field = {
+        "session.start": "selected_model",
+        "session.model_change": "new_model",
+        "assistant.usage": "model",
     }.get(kind)
-    if model and model.strip():
+    model = getattr(data, field, None) if field else None
+    if isinstance(model, str) and model.strip():
         ledger.record_spec_activity("model", model)
     action = {
         "subagent.started": "Started",
         "subagent.completed": "Completed",
         "subagent.failed": "Failed",
     }.get(kind)
-    if action and data.agent_name:
-        ledger.record_spec_activity("agent", f"{action}: {data.agent_name}")
+    agent_name = getattr(data, "agent_name", None)
+    if action and agent_name:
+        ledger.record_spec_activity("agent", f"{action}: {agent_name}")
 
 
 _DAH_PHASES = frozenset({"research", "plan", "implement", "review", "done"})
@@ -606,25 +609,30 @@ _TRANSCRIPT_KEYS = ("time", "phase", "type", "title", "text")
 
 
 def _copilot_client() -> Any:
-    from copilot.client import CopilotClient
+    from copilot import CopilotClient
 
-    local_cli = Path(sys.prefix) / "copilot-cli/node_modules/.bin/copilot"
-    cli = os.environ.get("COPILOT_CLI_PATH") or (
-        str(local_cli) if local_cli.is_file() else "copilot"
-    )
     # A cached CLI update can switch RPC protocols even with a pinned executable.
-    return CopilotClient({"cli_path": cli, "env": {**os.environ, "COPILOT_AUTO_UPDATE": "false"}})
+    # The SDK runs COPILOT_CLI_PATH from this env when set, else its bundled runtime.
+    env = {**os.environ, "COPILOT_AUTO_UPDATE": "false"}
+    try:
+        return CopilotClient(env=env)
+    except (FileNotFoundError, ValueError, RuntimeError) as error:
+        raise PilotError(_startup_message(error)) from error
+
+
+def _startup_message(error: Exception) -> str:
+    return (
+        f"Copilot CLI startup failed: {error}. "
+        "Unset COPILOT_CLI_PATH to use the runtime bundled with the Copilot SDK, "
+        "or point it at a CLI compatible with the installed SDK."
+    )
 
 
 async def _start(client: Any) -> None:
     try:
         await client.start()
     except (FileNotFoundError, ValueError, RuntimeError) as error:
-        raise PilotError(
-            f"Copilot CLI startup failed: {error}. "
-            "Check COPILOT_CLI_PATH and SDK compatibility. "
-            "For SDK 0.1.22 use @github/copilot@0.0.403."
-        ) from error
+        raise PilotError(_startup_message(error)) from error
 
 
 def list_models() -> list[str]:
@@ -681,7 +689,7 @@ class CopilotAgent:
         client = _copilot_client()
         try:
             await _start(client)
-            session: Any = await client.create_session(options)
+            session: Any = await client.create_session(**options, **session_permissions())
             try:
                 transcript = Transcript(
                     workspace.parent / TRANSCRIPT_NAME, workspace, budget.ledger
@@ -698,7 +706,7 @@ class CopilotAgent:
                 finally:
                     unsubscribe()
             finally:
-                await session.destroy()
+                await session.disconnect()
         finally:
             await client.stop()
         data = getattr(response, "data", response)

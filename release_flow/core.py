@@ -26,7 +26,7 @@ from typing import Optional, Dict, List, Any, Tuple
 from .approval import ApprovalPolicy
 from .backlog import Backlog
 from .budget import BudgetLimitError, BudgetManager
-from .harness import HarnessPlugin, HarnessPluginError, load_harness_plugin
+from .harness import HarnessPlugin, HarnessPluginError, load_harness_plugin, session_permissions
 from .ledger import RunLedger
 
 # Configure logging
@@ -615,7 +615,9 @@ PRD is needed. Keep one-sentence changes in the Harness quick lane.
                 session_config.update(harness_plugin.session_options())
             
             try:
-                session = await self.copilot_client.create_session(session_config)
+                session = await self.copilot_client.create_session(
+                    **session_config, **session_permissions()
+                )
             except Exception as error:
                 if harness_plugin is not None:
                     reason = (
@@ -679,7 +681,7 @@ PRD is needed. Keep one-sentence changes in the Harness quick lane.
         finally:
             if session is not None:
                 try:
-                    await session.destroy()
+                    await session.disconnect()
                 except Exception as cleanup_error:
                     if sys.exc_info()[0] is None:
                         raise
