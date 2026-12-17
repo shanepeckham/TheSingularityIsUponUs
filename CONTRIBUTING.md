@@ -41,8 +41,8 @@ For detailed setup instructions, see [README Quick Start](README.md#quick-start)
 
 ```bash
 uv run python -m pytest --co -q  # List all tests
-ruff check . --select E,W        # Quick linting check
-mypy --version                   # Type checker available
+uv run ruff check . --select E,W        # Quick linting check
+uv run mypy --version                   # Type checker available
 ```
 
 ## Making Changes
