@@ -6,7 +6,7 @@
   "owner": "",
   "created": "2026-12-16",
   "updated": "2026-12-17",
-  "next": "B-002 AC-028/SM-004 live DAH draft-PR run (needs owner approval); B-001 Python 3.10 suite",
+  "next": "B-001 Python 3.10 suite once files.pythonhosted.org is reachable; Q-001 name the third pilot repository",
   "decisions": [
     "DEC-001 scope everything",
     "DEC-002 targets 2027-03-31",
@@ -15,11 +15,12 @@
     "DEC-005 severity then evidence",
     "DEC-006 max 3 cycles",
     "DEC-007..010 research",
-    "DEC-011 review verdict Blocked on AC-028"
+    "DEC-011 review verdict Blocked on AC-028",
+    "DEC-012 Product owner approved requiring one approving review on main; updated existing repository ruleset for autonomous draft publication",
+    "DEC-013 Product owner confirmed local-venv validation after the package-host outage"
   ],
   "blockers": [
-    "B-001 Python 3.10 suite not run (package index unreachable)",
-    "B-002 AC-028 live DAH draft-PR run awaits owner approval"
+    "B-001 Python 3.10 suite not run (files.pythonhosted.org unreachable)"
   ],
   "follow_ups": [
     "Q-001 name third pilot repo (product owner)",
