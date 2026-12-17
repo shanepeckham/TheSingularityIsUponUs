@@ -25,7 +25,7 @@ cd TheSingularityIsUponUs
 **Option A: uv (recommended)**
 
 ```bash
-uv sync
+uv sync --extra dev
 ```
 
 **Option B: pip**
