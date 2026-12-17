@@ -1,0 +1,14 @@
+{
+  "spec": "onboarding-contributor-docs",
+  "phase": "done",
+  "status": "complete",
+  "next": "Commit and publish",
+  "blockers": [],
+  "mode": "auto",
+  "decisions": [
+    "DEC-001: File structure follows PRD MVP scope (8 sections)",
+    "DEC-002: Approval modes documented by reference to README (avoid duplication)",
+    "DEC-003: Protected paths list exhaustive, matches README.md lines 196-202"
+  ],
+  "deliverable": "CONTRIBUTING.md (222 lines, all AC pass, 343 tests pass)"
+}
