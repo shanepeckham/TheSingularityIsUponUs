@@ -59,7 +59,7 @@ Out of scope:
 - FR-007 (BR-004): CONTRIBUTING.md shall link to the README Quick Start section.
 - FR-008 (BR-004): CONTRIBUTING.md shall link to the README Approval modes section.
 - FR-009 (BR-005): CONTRIBUTING.md shall acknowledge protected paths (.github/**, tests/**, etc.) and reference .github/rulesets.
-- FR-010 (BR-005): CONTRIBUTING.md shall describe approval modes (human, continuous) and when each applies.
+- FR-010 (BR-005): CONTRIBUTING.md shall describe the approval modes (human, autonomous) and distinguish them from continuous execution, including when each applies.
 - FR-011 (BR-001): CONTRIBUTING.md shall be written in Markdown format.
 - FR-012 (BR-002): CONTRIBUTING.md shall be accessible and use clear, concise language for a developer audience.
 
