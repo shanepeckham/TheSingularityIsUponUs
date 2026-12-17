@@ -32,7 +32,7 @@ Add one read-only module, `release_flow/onboarding.py`, with four parts. It buil
 ## Deferred
 
 - Live delivery evidence (needs owner approval for live model access and a draft PR): SM-004 measurement through a real DAH run on Singularity. T-007 proves the path with test doubles.
-- Third pilot measurement (needs Q-001 answered by the product owner): SM-001 for the non-Python repository.
+- Third pilot measurement (SM-001): Q-001 is resolved by DEC-015; run against `bossanova/web` only after explicit live-run approval.
 
 ## Risks
 

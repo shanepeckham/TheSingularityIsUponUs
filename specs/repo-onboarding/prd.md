@@ -102,7 +102,7 @@ Inherited risks RSK-001, RSK-002, and RSK-003 apply. Delivery depends on the age
 
 ## Open Questions
 
-Q-001 stays open and does not block the MVP, because FR-026 reads the third pilot from configuration.
+Q-001 is resolved by DEC-015. The read-only `bossanova/web` profile is recorded, but its validation contract is unknown and does not establish the SM-001 CI match. Compare the profile with applicable CI workflows before claiming the third-pilot measurement.
 
 ## Decisions
 

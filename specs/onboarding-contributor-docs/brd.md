@@ -16,11 +16,11 @@ New contributors to the repository lack clear, discoverable guidance on how to s
 
 ## Goals
 
-- BR-001: Provide a single, discoverable document that new contributors consult first to understand the change workflow.
-- BR-002: Explain how to propose changes (branch, commit, PR process, approval modes).
-- BR-003: Describe validation requirements (tests, linting, CI checks, security).
-- BR-004: Reference existing processes and tools (uv, pytest, ruff, GitHub rules) without duplicating README content.
-- BR-005: Ensure the guidance aligns with actual repository policy (approval modes, protected paths, branch rules).
+- BR-001 (IN-002, IN-010): Provide one discoverable CONTRIBUTING.md that new contributors consult first to understand the change workflow.
+- BR-002 (IN-002, IN-004): Explain how to propose changes (branch, commit, PR process, approval modes).
+- BR-003 (IN-002, IN-005, IN-006, IN-007): Describe validation requirements (tests, linting, CI checks, security).
+- BR-004 (IN-004, IN-007): Reference existing README sections and development tools without duplicating README content.
+- BR-005 (IN-003, IN-005, IN-009): Ensure the guidance aligns with best practices and actual repository policy (approval modes, protected paths, branch rules).
 
 ## Scope
 

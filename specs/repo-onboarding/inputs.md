@@ -13,6 +13,8 @@ status: draft
 - SRC-002: Local probes of Release Flow discovery against Agentaeology, 2026-12-16; [probes](sources/probes.md).
 - SRC-003: Release Flow code inspection, 2026-12-16; [probes](sources/probes.md) and [spec_run.py](../../release_flow/spec_run.py).
 - SRC-004: Agentaeology code inspection, 2026-12-16; [probes](sources/probes.md) and [evidence.py](/Users/shanepeckham/sources/agentaeology/src/reverse_engineering_swarm/evidence.py).
+- SRC-005: Product owner response, 2026-12-17; candidate local checkout `/Users/shanepeckham/sources/bossanova` and repository `https://github.com/shanepeckham/bossanova`.
+- SRC-006: Product owner decision, 2026-12-17; select the TypeScript web subproject as the non-Python pilot target.
 
 ## Inputs
 
@@ -56,3 +58,5 @@ status: draft
 - IN-038 [validated] (SRC-001): Best-practice checks are: CI workflow present, lockfile or reproducible install, automated tests present, contributor docs, license file, security policy, dependency update config, and code owners file.
 - IN-039 [validated] (SRC-001): Backlog priority rule: "Severity (high > medium > low), then evidence count".
 - IN-040 [validated] (SRC-001): A loop run allows at most 3 onboard, deliver, and reassess cycles.
+- IN-041 [validated] (SRC-005): The product owner proposed the bossanova checkout and GitHub repository as the Q-001 third-pilot candidate.
+- IN-042 [validated] (SRC-006): The product owner selected `/Users/shanepeckham/sources/bossanova/web` as the non-Python third-pilot target; it contains `package.json` and `tsconfig.json` and no `pyproject.toml`.

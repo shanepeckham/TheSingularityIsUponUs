@@ -102,3 +102,22 @@
 - On `main` at `a78b218`, the mirror supplied by the product owner (DEC-014) resolved and installed the locked dependencies in a temporary environment. No repository package settings or lockfile changed.
 - Checks: `uv run --python 3.10 --locked --extra dev --default-index "$PYPI_MIRROR" pytest tests test_security.py -q --override-ini addopts= -p pytest_asyncio.plugin` reported 343 passed on CPython 3.10.20. Pytest plugin autoload was disabled, as in locked preflight. This verifies NFR-004 and clears B-001.
 - Separate blocker: the repository-wide DAH strict check already failed on `main` for the contributor-docs spec (B-003).
+
+## 2026-12-17 B-003 and Q-001 follow-up
+
+- Change: Repair the contributor-docs spec trace and record the product owner's bossanova proposal as IN-041. The repository root has a Python `pyproject.toml` requiring Python 3.11+ and a TypeScript `web/package.json`, so the proposed whole-repository target does not meet the existing non-Python pilot description.
+- Checks: `dah trace onboarding-contributor-docs --matrix` reports no gaps; `dah check --strict` passes with the contributor-docs draft-metric warning. No pilot was run.
+- At this point, Q-001 remained open while awaiting the product owner's target selection.
+
+## 2026-12-17 Q-001 decision
+
+- Decision: The product owner selected `bossanova/web` as the TypeScript-only third-pilot target (DEC-015). The local subproject contains `package.json` and `tsconfig.json` but no `pyproject.toml`.
+- Follow-up: Run the pilot only after separate explicit live-run approval; no target code or workflow was run or changed.
+
+## 2026-12-17 Read-only bossanova/web pilot
+
+- Run: `.venv/bin/release-flow onboard /Users/shanepeckham/sources/bossanova/web --state-dir "$HOME/.release-flow/bossanova-web-pilot"` completed successfully. The assessment used no loop, queue, command confirmation, target commands, or publication.
+- Profile: Validation contract `unknown`; project `.` uses `package.json` and reports 6 tests. Two of 8 best-practice checks passed (`automated_tests`, `reproducible_install`); six findings remain: high `ci_workflow`; medium `license`, `security_policy`; low `code_owners`, `contributor_docs`, `dependency_updates`.
+- Evidence: Seven hashed evidence records and zero rejected findings were stored under `~/.release-flow/bossanova-web-pilot/onboarding/b7ccf44caf5d565e/` in `evidence.json` and `memory.json`.
+- Target status: The post-run Git status scoped to `bossanova/web` is clean; the pre-run repository status showed only changes outside that subdirectory.
+- Result: This read-only profile does not establish an SM-001 match because its validation contract is unknown. Compare it with applicable CI workflows before claiming the third-pilot metric. No live delivery was attempted.

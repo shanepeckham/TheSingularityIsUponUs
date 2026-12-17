@@ -18,7 +18,7 @@ PRD defines MVP scope (Section 1-8):
 7. Protected paths and special considerations
 8. References and links
 
-**Decision: DEC-001** (spec PRD lines 33-41) — Use these 8 sections in order.
+The eight sections and their order are already set by the PRD MVP scope.
 
 ### F-002: What are the README sections to link?
 **Evidence:**
@@ -80,11 +80,7 @@ CONTRIBUTING.md shall mention these and reference .github/rulesets for the defin
 
 ## Assumptions Verified
 
-- ASM-001: .github/rulesets and locked-preflight are authoritative ✓ (confirmed in README, .github/rulesets/pilot-main.json visible)
-- ASM-002: Contributors have already cloned repo ✓ (PRD line 88)
-- ASM-003: uv is preferred, pip fallback ✓ (README lines 115-120)
-- ASM-004: pytest + ruff + mypy are standard ✓ (pyproject.toml deps)
-- ASM-005: README sections are stable ✓ (checked; sections present)
+Repository evidence confirms the documented validation sources, post-clone audience, package-manager preference, development tools, and README sections.
 
 ## Blockers
 

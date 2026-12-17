@@ -12,7 +12,8 @@ Create CONTRIBUTING.md at repository root following PRD structure and linking to
 ## Tasks
 
 ### Section 1: Prerequisites (T-001)
-**AC mapping:** AC-001, AC-002
+**Requirements:** (FR-001), (FR-011), (FR-012), (NFR-001), (NFR-002)
+**AC mapping:** (AC-001), (AC-002), (AC-008), (AC-009)
 - Document Python 3.10+ requirement
 - Document git requirement
 - Document uv as primary package manager
@@ -30,7 +31,8 @@ Before you can contribute, ensure you have:
 ```
 
 ### Section 2: Development Setup (T-002)
-**AC mapping:** AC-002, AC-004
+**Requirements:** (FR-002), (FR-003), (FR-004), (NFR-002), (NFR-003)
+**AC mapping:** (AC-002), (AC-004)
 - Document `uv sync` command
 - Document pytest setup
 - Document ruff setup
@@ -63,7 +65,8 @@ mypy --version                   # Type checker available
 ```
 
 ### Section 3: Making Changes (T-003)
-**AC mapping:** AC-003
+**Requirements:** (FR-005)
+**AC mapping:** (AC-003)
 - Document branching strategy
 - Document commit practices
 - Provide workflow overview
@@ -86,7 +89,8 @@ Naming convention: use descriptive names (e.g., feature/add-logger, fix/auth-tok
 ```
 
 ### Section 4: Validating Changes Locally (T-004)
-**AC mapping:** AC-002, AC-004
+**Requirements:** (FR-003), (FR-004), (FR-006), (NFR-002)
+**AC mapping:** (AC-002), (AC-004)
 - Document pytest execution
 - Document ruff execution
 - Document mypy execution
@@ -124,7 +128,8 @@ If all commands exit cleanly, your changes are ready for review.
 ```
 
 ### Section 5: Submitting a Pull Request (T-005)
-**AC mapping:** AC-003
+**Requirements:** (FR-005)
+**AC mapping:** (AC-003)
 - Document commit message style
 - Document PR description expectations
 - Link to approval modes
@@ -160,7 +165,8 @@ Do not force-push; reviewers use the commit history to understand changes.
 ```
 
 ### Section 6: Code Review and Approval Process (T-006)
-**AC mapping:** AC-007
+**Requirements:** (FR-006), (FR-008), (FR-010), (NFR-003)
+**AC mapping:** (AC-004), (AC-007)
 - Explain the approval process
 - Reference README Approval modes section
 - Explain CI checks
@@ -193,7 +199,8 @@ If you push new changes after approval, stale approvals are dismissed and re-rev
 ```
 
 ### Section 7: Protected Paths and Special Considerations (T-007)
-**AC mapping:** AC-006
+**Requirements:** (FR-009), (FR-010), (NFR-003)
+**AC mapping:** (AC-006), (AC-007)
 - List protected paths
 - Explain approval implications
 - Reference .github/rulesets
@@ -226,7 +233,8 @@ Changes to protected paths always require human approval; there is no automated 
 ```
 
 ### Section 8: References (T-008)
-**AC mapping:** AC-005
+**Requirements:** (FR-007), (FR-008), (FR-011), (FR-012), (NFR-001), (NFR-002), (NFR-003)
+**AC mapping:** (AC-005), (AC-008), (AC-009), (AC-010)
 - Provide links to README sections
 - Provide links to other policies
 - Provide links to CI configuration
@@ -251,16 +259,16 @@ If you have questions not answered here, open a discussion or issue on GitHub.
 
 | AC | Task | Status |
 |---|---|---|
-| AC-001 | T-001 | File exists and readable ✓ |
-| AC-002 | T-002, T-004 | Setup and validation instructions ✓ |
-| AC-003 | T-003, T-005 | PR workflow documented ✓ |
-| AC-004 | T-004 | Validation section present ✓ |
-| AC-005 | T-008 | Links to README sections ✓ |
-| AC-006 | T-007 | Protected paths documented ✓ |
-| AC-007 | T-006 | Approval modes referenced ✓ |
-| AC-008 | All | Markdown format valid ✓ |
-| AC-009 | All | <500 lines requirement ✓ |
-| AC-010 | All | PR workflow complete ✓ |
+| (AC-001) | T-001 | File exists and readable ✓ |
+| (AC-002) | T-002, T-004 | Setup and validation instructions ✓ |
+| (AC-003) | T-003, T-005 | PR workflow documented ✓ |
+| (AC-004) | T-004 | Validation section present ✓ |
+| (AC-005) | T-008 | Links to README sections ✓ |
+| (AC-006) | T-007 | Protected paths documented ✓ |
+| (AC-007) | T-006 | Approval modes referenced ✓ |
+| (AC-008) | All | Markdown format valid ✓ |
+| (AC-009) | All | <500 lines requirement ✓ |
+| (AC-010) | All | PR workflow complete ✓ |
 
 ## Implementation Notes
 
@@ -272,14 +280,14 @@ If you have questions not answered here, open a discussion or issue on GitHub.
 
 ## Exit Criteria
 
-- [ ] T-001: Prerequisites section written
-- [ ] T-002: Development Setup section written
-- [ ] T-003: Making Changes section written
-- [ ] T-004: Validating Changes section written
-- [ ] T-005: Submitting PR section written
-- [ ] T-006: Code Review section written
-- [ ] T-007: Protected Paths section written
-- [ ] T-008: References section written
+- [ ] T-001 (FR-001, FR-011, FR-012, NFR-001, NFR-002, AC-001, AC-002, AC-008, AC-009): Prerequisites section written
+- [ ] T-002 (FR-002, FR-003, FR-004, NFR-002, NFR-003, AC-002, AC-004): Development Setup section written
+- [ ] T-003 (FR-005, AC-003): Making Changes section written
+- [ ] T-004 (FR-003, FR-004, FR-006, NFR-002, AC-002, AC-004): Validating Changes section written
+- [ ] T-005 (FR-005, AC-003): Submitting PR section written
+- [ ] T-006 (FR-006, FR-008, FR-010, NFR-003, AC-004, AC-007): Code Review section written
+- [ ] T-007 (FR-009, FR-010, NFR-003, AC-006, AC-007): Protected Paths section written
+- [ ] T-008 (FR-007, FR-008, FR-011, FR-012, NFR-001, NFR-002, NFR-003, AC-005, AC-008, AC-009, AC-010): References section written
 - [ ] File passes markdown lint (if applicable)
 - [ ] All links are correct and use relative paths
 - [ ] Line count < 500

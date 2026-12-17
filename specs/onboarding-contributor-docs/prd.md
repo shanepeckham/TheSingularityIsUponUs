@@ -65,9 +65,9 @@ Out of scope:
 
 ### Non-Functional Requirements
 
-- NFR-001: The document shall be no longer than 500 lines (keep it accessible; link to README for detail).
-- NFR-002: The document shall use standard Markdown headings and formatting for readability and GitHub parsing.
-- NFR-003: All links to repository files and sections shall be relative paths or anchors that work in GitHub UI and markdown renderers.
+- NFR-001 (BR-001): The document shall be no longer than 500 lines, verified by counting the lines in CONTRIBUTING.md.
+- NFR-002 (BR-001): The document shall use standard Markdown headings and formatting for readability and GitHub parsing.
+- NFR-003 (BR-004): All links to repository files and sections shall be relative paths or anchors that work in GitHub UI and markdown renderers.
 
 ## Acceptance Criteria
 
@@ -84,11 +84,9 @@ Out of scope:
 
 ## Assumptions
 
-- ASM-001 (SRC-002, SRC-003): The .github/rulesets/ and locked-preflight workflow are the definitive source for validation rules; CONTRIBUTING.md documents them as they exist.
-- ASM-002: Contributors have already performed `git clone`; CONTRIBUTING.md focuses on the post-clone development workflow.
-- ASM-003: uv is the primary package manager; pip is documented as a fallback.
-- ASM-004: pytest, ruff, and mypy are the standard test, lint, and type-check tools; updates to these stacks would require CONTRIBUTING.md updates.
-- ASM-005: The README Quick Start and Approval modes sections are stable; CONTRIBUTING.md links to them rather than duplicating.
+No new assumptions are introduced. The inherited assumptions (ASM-001), (ASM-002), (ASM-003), and (ASM-004) remain as recorded upstream.
+
+- ASM-005 (IN-004): The README Quick Start and Approval modes sections remain available while CONTRIBUTING.md links to them.
 
 ## Risks and Dependencies
 

@@ -11,7 +11,7 @@ status: draft
 
 - SRC-001: Onboarding finding from automated repository assessment, 2026-12-17; finding ID: `contributor_docs`, severity: low.
 - SRC-002: Existing repository code inspection: README.md, .github/, tests/, pyproject.toml, 2026-12-17.
-- SRC-003: Best-practice check definition from repo-onboarding spec (IN-038): contributor_docs is one of 8 standard checks.
+- SRC-003: Best-practice check definition in the repo-onboarding specification: contributor_docs is one of eight standard checks.
 
 ## Inputs
 

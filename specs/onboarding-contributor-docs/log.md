@@ -125,24 +125,24 @@ Implemented in CONTRIBUTING.md lines 185-199. Provides links to:
 
 | AC | Requirement | Implementation | Status |
 |---|---|---|---|
-| AC-001 | CONTRIBUTING.md exists and readable in repo root | File created at `/work/CONTRIBUTING.md` | ✓ |
-| AC-002 | Setup and validation instructions without README consultation | Sections 2 (Setup), 4 (Validating Changes) | ✓ |
-| AC-003 | PR workflow steps: branch → commit → PR | Section 3 (Making Changes), Section 5 (Submitting PR) | ✓ |
-| AC-004 | Validation section with tests, linting, type checks | Section 4 with copy-paste commands | ✓ |
-| AC-005 | Links to Quick Start and Approval modes | Section 2 → README#quick-start, Section 6 → README#approval-modes | ✓ |
-| AC-006 | Protected paths documented | Section 7 lists all 9 protected paths from README | ✓ |
-| AC-007 | Approval modes referenced with clear guidance | Section 6, Section 7 reference README#approval-modes | ✓ |
-| AC-008 | Markdown format, proper display, no broken links | File is valid Markdown; all 8 links tested and verified | ✓ |
-| AC-009 | <500 lines | File is 222 lines | ✓ |
-| AC-010 | Complete PR workflow with no CI surprises | Sections 2-6 cover full workflow; validation section mirrors CI checks | ✓ |
+| (AC-001) | CONTRIBUTING.md exists and readable in repo root | File created at `/work/CONTRIBUTING.md` | ✓ |
+| (AC-002) | Setup and validation instructions without README consultation | Sections 2 (Setup), 4 (Validating Changes) | ✓ |
+| (AC-003) | PR workflow steps: branch → commit → PR | Section 3 (Making Changes), Section 5 (Submitting PR) | ✓ |
+| (AC-004) | Validation section with tests, linting, type checks | Section 4 with copy-paste commands | ✓ |
+| (AC-005) | Links to Quick Start and Approval modes | Section 2 → README#quick-start, Section 6 → README#approval-modes | ✓ |
+| (AC-006) | Protected paths documented | Section 7 lists all 9 protected paths from README | ✓ |
+| (AC-007) | Approval modes referenced with clear guidance | Section 6, Section 7 reference README#approval-modes | ✓ |
+| (AC-008) | Markdown format, proper display, no broken links | File is valid Markdown; all 8 links tested and verified | ✓ |
+| (AC-009) | <500 lines | File is 222 lines | ✓ |
+| (AC-010) | Complete PR workflow with no CI surprises | Sections 2-6 cover full workflow; validation section mirrors CI checks | ✓ |
 
 ## Non-Functional Requirements
 
 | NFR | Implementation | Status |
 |---|---|---|
-| NFR-001 | <500 lines | 222 lines ✓ |
-| NFR-002 | Standard Markdown, proper formatting | H1 title, H2 sections, code blocks, lists ✓ |
-| NFR-003 | Relative paths working in GitHub | All links use relative paths (README.md#section, .github/file.yml) ✓ |
+| (NFR-001) | <500 lines | 222 lines ✓ |
+| (NFR-002) | Standard Markdown, proper formatting | H1 title, H2 sections, code blocks, lists ✓ |
+| (NFR-003) | Relative paths working in GitHub | All links use relative paths (README.md#section, .github/file.yml) ✓ |
 
 ## Code Quality Checks
 
@@ -183,3 +183,8 @@ CONTRIBUTING.md created with 8 sections covering:
 8. References (links to README, security, CI, rulesets)
 
 All acceptance criteria satisfied. File ready for testing and review.
+
+## 2026-12-17 B-003 trace repair
+
+- Change: Remove duplicate requirement and assumption definitions, repair the dangling input source, cite BRD requirements to inputs, and map each planned task to its requirements and acceptance criteria.
+- Checks: `dah trace onboarding-contributor-docs --matrix` reports no gaps and plans all 15 FR/NFR items. `dah check --strict` passes with a warning because the four existing PRD success metrics lack targets and deadlines; `dah eval` for the PRD remains blocked by that `targets` gate. No values were invented.

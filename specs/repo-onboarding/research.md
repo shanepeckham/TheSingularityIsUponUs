@@ -12,7 +12,7 @@ status: draft
 - How is harness behavior chosen, and how can it become adapter based without breaking stored runs? (FR-015 to FR-017)
 - Where should evidence, findings, memory, and outcomes live? (FR-007, FR-008, FR-018 to FR-020, FR-023)
 - How can the loop reuse existing budget, quota, approval, and protected-path controls? (FR-021, FR-022)
-- The third pilot question (BRD Q-001) stays open; FR-026 makes it non-blocking.
+- The product owner proposed the bossanova repository (IN-041), then selected its TypeScript-only `web/` subproject as the non-Python target (IN-042). The root `pyproject.toml` requires Python 3.11+; the selected subproject contains `package.json` and `tsconfig.json` but no `pyproject.toml`.
 
 ## Findings
 
@@ -51,4 +51,4 @@ status: draft
 
 ## Ready to plan?
 
-Yes. No blockers. Q-001 is tracked and non-blocking.
+Yes. The DAH strict gate is clear, and Q-001 is resolved by DEC-015. The third-pilot measurement remains pending explicit live-run approval.

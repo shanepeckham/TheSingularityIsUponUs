@@ -6,7 +6,7 @@
   "owner": "",
   "created": "2026-12-16",
   "updated": "2026-12-17",
-  "next": "B-003 fix contributor-docs spec validation and rerun DAH strict check; Q-001 name the third pilot repository",
+  "next": "Compare the bossanova/web onboarding profile with applicable CI workflows; establish the validation contract before claiming the SM-001 match",
   "decisions": [
     "DEC-001 scope everything",
     "DEC-002 targets 2027-03-31",
@@ -18,13 +18,12 @@
     "DEC-011 review verdict Blocked on AC-028",
     "DEC-012 Product owner approved requiring one approving review on main; updated existing repository ruleset for autonomous draft publication",
     "DEC-013 Product owner confirmed local-venv validation after the package-host outage",
-    "DEC-014 Product owner supplied a package mirror for locked Python 3.10 validation"
+    "DEC-014 Product owner supplied a package mirror for locked Python 3.10 validation",
+    "DEC-015 Product owner selected bossanova/web as the TypeScript-only third-pilot target"
   ],
-  "blockers": [
-    "B-003 Repository-wide DAH strict check fails on the contributor-docs spec"
-  ],
+  "blockers": [],
   "follow_ups": [
-    "Q-001 third pilot repo remains undecided by product owner",
+    "SM-001 remains unverified: the read-only bossanova/web profile reported an unknown validation contract",
     "RV-008..RV-011 optional nits"
   ],
   "dt": null,

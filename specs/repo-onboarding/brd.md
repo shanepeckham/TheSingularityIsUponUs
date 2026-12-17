@@ -71,10 +71,11 @@ Out of scope: merging the Agentaeology repository or its reverse-engineering spe
 
 ## Open Questions
 
-- Q-001 (IN-027): Which non-Python repository is the third pilot; owner: product owner.
+- Q-001 (IN-027): Which non-Python repository or standalone subproject is the third pilot; owner: product owner.
 
 ## Decisions
 
 - DEC-001 (IN-021): All roadmap items are in this initiative, agreed by the product owner on 2026-12-16.
 - DEC-002 (IN-022, IN-024, IN-025, IN-026): Objective targets and the 2027-03-31 date, agreed by the product owner on 2026-12-16.
 - DEC-003 (IN-027): The third pilot repository is an environment placeholder, agreed by the product owner on 2026-12-16.
+- DEC-015 (IN-042, Q-001): The product owner selected `/Users/shanepeckham/sources/bossanova/web` as the TypeScript-only third-pilot target on 2026-12-17; the Python repository root is not the pilot target.

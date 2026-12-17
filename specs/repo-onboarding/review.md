@@ -7,7 +7,7 @@ status: draft
 
 ## Verdict
 
-Blocked on the repository-wide DAH check (B-003). Fix loop T-010 to T-016 resolved RV-001 to RV-007. AC-001 to AC-027 pass at unit level, and AC-028 is verified by the live DAH draft PR #22. The locked Python 3.10 suite passed 343 tests, clearing B-001 and verifying NFR-004.
+The B-003 blocker is resolved: the contributor-docs trace has no gaps and `dah check --strict` passes. T-010 through T-016 resolved RV-001 through RV-007. AC-001 through AC-027 pass unit tests; draft PR #22 verifies AC-028. Python 3.10 passed 343 tests, clearing B-001 and NFR-004. Q-001 is resolved by DEC-015. Read-only `bossanova/web` onboarding found an unknown validation contract (2/8 checks passed; 6 findings), so SM-001 remains unverified.
 
 ## Findings
 
@@ -42,7 +42,7 @@ Blocked on the repository-wide DAH check (B-003). Fix loop T-010 to T-016 resolv
 
 Live DAH evidence: run `bdd926c84bf345a69ebb7e09e8d1de7d` generated and validated the contributor-docs candidate (343 passed). After the owner approved a one-review requirement on `main`, the run published [#22](https://github.com/shanepeckham/TheSingularityIsUponUs/pull/22) as a draft without merging it. The PR was merged later. AC-028 is verified.
 
-`dah check --strict` fails on pre-existing reference and trace errors in the separate [onboarding-contributor-docs spec](../onboarding-contributor-docs/) on `main`.
+`dah check --strict` passes after correcting duplicate and dangling references and requirement/task trace links in the separate [onboarding-contributor-docs spec](../onboarding-contributor-docs/). The check still reports advisory target warnings for that draft PRD.
 
 ## Decisions
 
@@ -50,6 +50,5 @@ Live DAH evidence: run `bdd926c84bf345a69ebb7e09e8d1de7d` generated and validate
 
 ## Follow-ups
 
-1. (B-003) Fix the contributor-docs spec's DAH errors and rerun `dah check --strict`.
-2. (Q-001) Name the third pilot repository (product owner).
-3. Nits RV-008 to RV-011: optional polish, not planned.
+1. Compare the stored profile with applicable `bossanova/web` CI workflows before claiming the SM-001 match. Live delivery was not attempted.
+2. Nits RV-008 to RV-011: optional polish, not planned.
