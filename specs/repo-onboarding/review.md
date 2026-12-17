@@ -7,7 +7,7 @@ status: draft
 
 ## Verdict
 
-Blocked. Fix loop T-010 to T-016 resolved RV-001 to RV-007, and AC-001 to AC-027 pass at unit level. AC-028 stays unverified until the owner approves a live DAH draft-PR run (B-002). Python 3.10 tests are still not run (B-001).
+Blocked on B-001 only. Fix loop T-010 to T-016 resolved RV-001 to RV-007. AC-001 to AC-027 pass at unit level, and AC-028 is verified by the live DAH draft PR #22. The Python 3.10 suite remains unrun because files.pythonhosted.org is unreachable.
 
 ## Findings
 
@@ -34,14 +34,16 @@ Blocked. Fix loop T-010 to T-016 resolved RV-001 to RV-007, and AC-001 to AC-027
 | `e32c544` | RV-005, T-014 | Fixed: rejected built-in findings recorded, assess continues |
 | `742d1e7` | RV-006, T-015 | Fixed: ledger ID `onboarding-<target key>` |
 | `665d4e1` | RV-007, T-016 | Fixed: `state_directory` refuses state inside the target |
+| `ee99312` | T-017 | Fixed: package the logging helper and restore the logging CLI flags required for clean-checkout execution |
 
 ## Checks
 
-`pytest tests test_security.py` 343 passed on Python 3.12 after T-016 · Python 3.10 grammar parse of changed modules passed · Python 3.10 pytest not run (B-001) · AC verified: AC-001 to AC-027 · AC-028 not verified.
+`/Users/shanepeckham/sources/singularity/.venv/bin/python -m pytest tests test_security.py -q --override-ini addopts=` · 343 passed on Python 3.12. The Python 3.10 locked run selected CPython 3.10.20 but could not fetch `pytest_asyncio` metadata from files.pythonhosted.org; no Python 3.10 tests ran (B-001).
+
+Live DAH evidence: run `bdd926c84bf345a69ebb7e09e8d1de7d` generated and validated the contributor-docs candidate (343 passed); after the owner approved a one-review requirement on `main`, it published open draft PR [#22](https://github.com/shanepeckham/TheSingularityIsUponUs/pull/22). PR is draft; it was not merged. AC-028 is verified.
 
 ## Follow-ups
 
-1. (B-002, AC-028, SM-004) Live DAH draft-PR run on a pilot target; needs owner approval.
-2. (B-001) Run the suite on Python 3.10 once the package index is reachable.
-3. (Q-001) Name the third pilot repository (product owner).
-4. Nits RV-008 to RV-011: optional polish, not planned.
+1. (B-001) Run the suite on Python 3.10 once the package index is reachable.
+2. (Q-001) Name the third pilot repository (product owner).
+3. Nits RV-008 to RV-011: optional polish, not planned.

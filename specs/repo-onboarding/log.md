@@ -89,3 +89,10 @@
 
 - Change: the first live DAH loop on Singularity (run 2f429661) failed validation with 1 failed, 342 passed. `test_cli_passes_budget_limits_to_flow` hit `ImportError` from `from ..utils import setup_logging`, then `AttributeError` on `args.verbose`. The test passed only in the main checkout through test ordering. Moved `setup_logging` into the package; `utils.py` re-exports it. Restored the logging flags that commit b90b9d4 removed.
 - Checks: target test 1 passed in isolation (failed first); full suite 343 passed. Deviation: validation used the owner-confirmed local venv because files.pythonhosted.org is unreachable (DEC in state.json).
+
+## Live pilot · AC-028
+
+- Run: `bdd926c84bf345a69ebb7e09e8d1de7d` generated the contributor-docs candidate and passed 343 tests using the owner-confirmed local venv. The first publication attempt stopped because autonomous drafts require a GitHub review rule.
+- Decision: the product owner approved one required approving review on `main` (DEC-012). Updated the existing main ruleset, changing only `required_approving_review_count` from 0 to 1.
+- Result: resumed the same candidate and created open draft PR #22. No merge was performed. AC-028 is verified.
+- Remaining: Python 3.10 validation is blocked because files.pythonhosted.org is unreachable; Q-001 still needs the third pilot repository name.
