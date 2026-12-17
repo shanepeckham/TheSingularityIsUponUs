@@ -82,7 +82,7 @@ This runs all unit tests and security tests. All tests must pass before opening 
 ruff check .
 ```
 
-Ruff checks for style issues, logical errors, and security problems. Fix any issues it reports.
+Ruff checks configured style, import, and common Python errors. Fix any issues it reports.
 
 ### Run type checking
 
