@@ -167,9 +167,9 @@ Your PR must pass all automated checks before it can be merged. If any check fai
 
 ### Human review
 
-One repository maintainer must review and approve your PR. The approval process is described in the README:
-- [README Quick Start](README.md#quick-start) — Installation and configuration
-- [README Approval modes](README.md#approval-modes) — Change approval policies and requirements
+The supported approval modes are described in the README:
+- **Human (default):** pause for recorded human approval before issue, pull-request, and merge actions.
+- **Autonomous:** limited to the internal documentation pilot; eligible drafts can be published without a local decision, but merges and protected-path changes remain human-owned. See [README Approval modes](README.md#approval-modes).
 
 Do not merge your own PRs. Always wait for approval from a code owner listed in [.github/CODEOWNERS](.github/CODEOWNERS).
 
