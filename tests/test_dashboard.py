@@ -56,6 +56,52 @@ def operator(tmp_path):
             dashboard.worker.shutdown()
 
 
+def test_onboarding_route_reports_latest_loop_and_target_rollups(tmp_path, operator):
+    from release_flow.onboarding import loop_ledger_id, main
+
+    dashboard, request = operator
+    dashboard.source = tmp_path / "target"
+    dashboard.source.mkdir()
+    subprocess.run(["git", "init", "-q", str(dashboard.source)], check=True)
+    status, shell, _ = request("/")
+    assert status == 200 and 'href="#onboarding"' in shell
+    status, body, _ = request("/api/onboarding")
+    assert status == 200
+    assert json.loads(body)["metrics"]["resolution_rate"] is None
+
+    main([str(dashboard.source), "--state-dir", str(dashboard.backlog.directory)])
+    ledger = RunLedger(loop_ledger_id(dashboard.source), directory=dashboard.backlog.directory)
+    for stage, cycle, items, invocation in (
+        ("onboarding", 0, ["license"], ""),
+        ("reassessment", 1, ["license", "resolved"], ""),
+        ("stop", 1, ["max_cycles: stopped after 1 cycles"], ""),
+        ("loop_start", 0, [], "next"),
+        ("cycle_start", 1, ["license"], "next"),
+        ("loop_start", 0, [], "latest"),
+        ("reassessment", 1, ["license", "unresolved"], "next"),
+        ("stop", 1, ["budget max_pull_requests: stopped", "budget"], "next"),
+    ):
+        event = {"stage": stage, "cycle": cycle, "items": items}
+        if invocation:
+            event["invocation"] = invocation
+        ledger.record_onboarding(event)
+    other = RunLedger(loop_ledger_id(tmp_path / "other"), directory=dashboard.backlog.directory)
+    other.record_onboarding({"stage": "stop", "cycle": 3, "items": ["other target"]})
+
+    status, body, _ = request("/api/onboarding")
+    assert status == 200
+    data = json.loads(body)
+    assert data["cycles"] == 0 and not data["stop_reason"]
+    assert [event["stage"] for event in data["latest_events"]] == ["loop_start"]
+    assert any(event["stage"] == "stop" for event in data["events"])
+    assert data["metrics"] == {
+        "loops": 3, "cycles": 2, "stop_reasons": {"max_cycles": 1, "budget": 1},
+        "reassessed": 2, "resolved": 1, "resolution_rate": 0.5,
+        "read_only_assessments": 1, "latest_read_only_contract": "unknown",
+        "current_findings": len(data["findings"]), "current_cited_findings": len(data["findings"]),
+    }
+
+
 def test_local_dashboard_requires_auth_and_rejects_cross_origin_stop(operator):
     dashboard, request = operator
     dashboard.backlog.set_enabled(True, repo=dashboard.repo)

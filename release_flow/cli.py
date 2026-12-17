@@ -121,7 +121,7 @@ Environment Variables:
         "--harness-plugin-path",
         type=str,
         default=os.environ.get("DAH_PLUGIN_PATH"),
-        help="Disciplined AI Harness plugin root (default: DAH_PLUGIN_PATH)",
+        help="Harness plugin root or unpacked HVE Core extension (default: DAH_PLUGIN_PATH)",
     )
     
     parser.add_argument(

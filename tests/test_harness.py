@@ -50,6 +50,44 @@ def create_harness_plugin(root):
     return root
 
 
+def create_hve_extension(root):
+    base = root / ".github/plugins/base"
+    agent = base / "agents/hve-core/rpi-agent.agent.md"
+    agent.parent.mkdir(parents=True)
+    agent.write_text(
+        '---\nname: RPI Agent\ndescription: "Coordinate RPI."\n---\nActivate the rpi skill.',
+        encoding="utf-8",
+    )
+    (root / "package.json").write_text(json.dumps({
+        "name": "hve-core", "publisher": "ise-hve-essentials", "version": "4.0.0",
+    }), encoding="utf-8")
+    for name in (
+        "rpi", "rpi-research", "rpi-plan", "rpi-plan-critique", "rpi-implement",
+        "rpi-review", "rpi-refine", "rpi-walkthrough",
+    ):
+        skill = base / "skills/rpi" / name / "SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text(f"---\nname: {name}\n---\n# {name}\n", encoding="utf-8")
+    return root
+
+
+def test_hve_extension_loads_only_rpi_assets_without_dah_mcp(tmp_path):
+    from release_flow.harness import load_plugin
+
+    hve_extension = create_hve_extension(tmp_path / "extension")
+    plugin = load_plugin(hve_extension)
+    options = plugin.session_options("rpi-agent")
+    skills = hve_extension / ".github/plugins/base/skills/rpi"
+    assert plugin.adapter == "hve-rpi"
+    assert options["skill_directories"] == [str(skills)]
+    assert "Activate the rpi skill." in options["system_message"]["content"]
+    assert "mcp_servers" not in options
+
+    (skills / "rpi-review/SKILL.md").unlink()
+    with pytest.raises(HarnessPluginError, match="RPI skill is missing: rpi-review"):
+        load_plugin(hve_extension)
+
+
 def test_given_valid_plugin_when_loaded_then_sdk_options_include_prd_rpi_and_dah_tools(
     tmp_path,
 ):
@@ -186,7 +224,7 @@ def test_registered_adapter_not_agent_prefix_chooses_prompt_method():
     from release_flow.harness import HARNESS_ADAPTERS, harness_adapter
     from release_flow.spec_run import SpecRequest
 
-    assert set(HARNESS_ADAPTERS) == {"dah", "generic"}
+    assert set(HARNESS_ADAPTERS) == {"dah", "generic", "hve-rpi"}
     default = SpecRequest("x", ("src/**",), ("true",))
     assert default.harness == "dah"
     work, spec = _prompts(default)
@@ -202,6 +240,14 @@ def test_registered_adapter_not_agent_prefix_chooses_prompt_method():
     work, spec = _prompts(generic)
     assert "Act as the `dah-rpi` agent" in work and "Disciplined AI Harness" not in work
     assert "Act as the `coder` agent" in spec
+    hve = SpecRequest(
+        "x", ("src/**", ".copilot-tracking/**"), ("true",),
+        agent="rpi-agent", spec_agent="release-flow-spec-author", harness="hve-rpi",
+    )
+    work, spec = _prompts(hve)
+    assert "activate the HVE Core `rpi` skill" in work and "through Review" in work
+    assert "Never change CI workflows" in work and "The controller runs `true`" in work
+    assert "specs/feature/prd.md" in spec and "Do not write product code" in spec
     with pytest.raises(HarnessPluginError, match="unknown harness"):
         harness_adapter("other")
 

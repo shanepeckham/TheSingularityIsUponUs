@@ -8,6 +8,8 @@ import re
 import shlex
 import sqlite3
 import subprocess
+from collections import Counter
+from collections.abc import Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -15,8 +17,16 @@ from github import GithubException
 
 from .backlog import CANCELLED, WorkItem
 from .budget import BudgetLimitError
-from .harness import DEFAULT_HARNESS, HARNESS_ADAPTERS, HarnessPluginError
-from .ledger import LedgerSnapshot, RunLedger
+from .harness import (
+    DEFAULT_HARNESS,
+    HARNESS_ADAPTERS,
+    HVE_AGENT,
+    HVE_HARNESS,
+    HVE_REVIEWER,
+    HVE_SPEC_AGENT,
+    HarnessPluginError,
+)
+from .ledger import LedgerCorruptionError, LedgerSnapshot, OnboardingRecord, RunLedger
 from .pilot import PilotError
 from .spec_run import (
     DEFAULT_AGENT,
@@ -99,6 +109,45 @@ def explain_failure(error: BaseException) -> tuple[str, str]:
 
 class UnknownRun(ValueError):
     """The ID does not identify a run owned by this dashboard."""
+
+
+def _onboarding_loops(
+    records: tuple[OnboardingRecord, ...],
+) -> list[list[OnboardingRecord]]:
+    loops: list[list[OnboardingRecord]] = []
+    by_invocation: dict[str, list[OnboardingRecord]] = {}
+    legacy: list[OnboardingRecord] = []
+    for record in records:
+        if record.stage == "assessment":
+            continue
+        if record.invocation:
+            if record.invocation not in by_invocation:
+                by_invocation[record.invocation] = []
+                loops.append(by_invocation[record.invocation])
+            by_invocation[record.invocation].append(record)
+            continue
+        if not legacy or record.stage in {"loop_start", "onboarding"} or legacy[-1].stage == "stop":
+            legacy = []
+            loops.append(legacy)
+        legacy.append(record)
+    return loops
+
+
+def _onboarding_stop_code(items: tuple[str, ...]) -> str:
+    if len(items) > 1:
+        return items[1]
+    prefix = items[0].partition(":")[0]
+    if prefix.startswith("budget "):
+        return "budget"
+    code = prefix.replace(" ", "_")
+    return code if code in {
+        "unconfirmed_command", "control_refused", "backlog_empty", "awaiting_approval",
+        "delivery_refused", "backlog_conflict", "max_cycles",
+    } else "other"
+
+
+def _onboarding_events(records: Iterable[OnboardingRecord]) -> list[dict[str, object]]:
+    return [{"stage": r.stage, "cycle": r.cycle, "items": list(r.items)} for r in records]
 
 
 class MissionControl:
@@ -401,7 +450,7 @@ class MissionControl:
         raise UnknownRun("Saved artifact not found.")
 
     def onboarding(self, loop_id: str | None = None) -> dict[str, object]:
-        """Summarize an onboarding loop: findings, ranked backlog, and cycle count."""
+        """Return the latest loop and per-target history from the onboarding ledger."""
         from .onboarding import LANE as ONBOARDING_LANE
         from .onboarding import EvidenceStore, loop_ledger_id, rank_findings, state_directory
 
@@ -409,12 +458,31 @@ class MissionControl:
         loop_id = loop_id or loop_ledger_id(board.source)
         try:
             records = RunLedger(loop_id, directory=board.backlog.directory).restore().onboarding
+        except LedgerCorruptionError:
+            raise
         except ValueError as error:
             raise UnknownRun("Onboarding loop not found on this target.") from error
         store = EvidenceStore.load(state_directory(board.backlog.directory, board.source))
         states = {item.text: item.state for item in board.backlog.list(board.repo, ONBOARDING_LANE)}
-        ranked = next((r.items for r in reversed(records) if r.stage == "backlog"), ())
-        stop = next((r.items[0] for r in reversed(records) if r.stage == "stop" and r.items), "")
+        findings = rank_findings(store.findings)
+        loops = _onboarding_loops(records)
+        latest = loops[-1] if loops else []
+        assessments = [r for r in records if r.stage == "assessment" and r.items]
+        ranked = next(
+            (r.items for r in reversed(latest) if r.stage == "backlog"),
+            tuple(f.id for f in findings if f.text in states),
+        )
+        stop = next((r.items[0] for r in reversed(latest) if r.stage == "stop" and r.items), "")
+        stops = Counter(
+            _onboarding_stop_code(r.items)
+            for r in records if r.stage == "stop" and r.items
+        )
+        outcomes = Counter(
+            r.items[1] for r in records
+            if r.stage == "reassessment" and len(r.items) == 2
+            and r.items[1] in {"resolved", "unresolved"}
+        )
+        reassessed = outcomes["resolved"] + outcomes["unresolved"]
         return {
             "findings": [
                 {
@@ -424,14 +492,28 @@ class MissionControl:
                     "evidence": list(finding.evidence_ids),
                     "state": states.get(finding.text, ""),
                 }
-                for finding in rank_findings(store.findings)
+                for finding in findings
             ],
             "backlog": list(ranked),
-            "cycles": max((r.cycle for r in records), default=0),
+            "cycles": max((r.cycle for r in latest), default=0),
             "stop_reason": stop,
-            "events": [
-                {"stage": r.stage, "cycle": r.cycle, "items": list(r.items)} for r in records
-            ],
+            "events": _onboarding_events(records),
+            "latest_events": _onboarding_events(latest),
+            "metrics": {
+                "loops": len(loops),
+                "cycles": sum(max(r.cycle for r in loop) for loop in loops),
+                "stop_reasons": dict(stops),
+                "reassessed": reassessed,
+                "resolved": outcomes["resolved"],
+                "resolution_rate": outcomes["resolved"] / reassessed if reassessed else None,
+                "read_only_assessments": len(assessments),
+                "latest_read_only_contract": assessments[-1].items[0] if assessments else None,
+                "current_findings": len(findings),
+                "current_cited_findings": sum(
+                    bool(f.evidence_ids) and all(ref in store.evidence for ref in f.evidence_ids)
+                    for f in findings
+                ),
+            },
         }
 
     def setup(self) -> dict[str, object]:
@@ -463,7 +545,12 @@ class MissionControl:
             },
             "harnesses": sorted(HARNESS_ADAPTERS),
             "plugins": [
-                {"name": plugin.name, "root": str(plugin.root), "agents": plugin.agent_names}
+                {
+                    "name": plugin.name, "root": str(plugin.root), "agents": plugin.agent_names,
+                    "defaults": {
+                        "agent": HVE_AGENT, "spec_agent": HVE_SPEC_AGENT, "reviewer": HVE_REVIEWER,
+                    } if plugin.adapter == HVE_HARNESS else {},
+                }
                 for plugin in board.plugins()
             ],
         }

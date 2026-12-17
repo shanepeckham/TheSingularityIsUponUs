@@ -576,16 +576,46 @@ release-flow onboard ../other-repo --loop --yes --repo owner/other-repo \
 How the loop behaves:
 
 - It delivers each finding as a spec run from a prompt, using `--harness`
-  (`dah` by default, or `generic`).
+  (`dah`, `generic`, or `hve-rpi`). If omitted, the configured plugin determines
+  the adapter.
 - It refuses to start without `--yes`, or when the test command has no
   recorded owner confirmation.
 - It stops at the cycle limit, or when the spec lane is paused or any budget
   control refuses.
-- It writes each stage to the `onboarding-loop` run ledger.
-  `GET /api/onboarding` on Mission Control returns the findings, ranked
-  backlog, and cycle count.
+- It writes each stage to the target's onboarding ledger. Open **Onboarding**
+  in Mission Control, or read `GET /api/onboarding`, for findings, evidence IDs,
+  ranked backlog, the latest loop, and historical metrics for that target.
+  Point the dashboard at the same target path and external `--state-dir`
+  used for onboarding.
 - Repository memory skips CI files whose digest has not changed, and outcome
   memory records whether each delivered finding was resolved.
+
+Read-only assessments are counted separately from loops. Cycle counts include
+attempted deliveries that stop before reassessment; the finding-resolution
+rate is resolved reassessments divided by all recorded reassessments, and is
+unmeasured until there is at least one. A detected validation contract is
+not proof that it matches a pilot's CI. Older read-only assessments that have
+no ledger entry still show their stored findings but do not count as recorded
+assessments.
+
+### HVE Core RPI
+
+Unpack the trusted HVE Core 4.x VSIX outside the target checkout. Pass the
+unpacked `extension` directory (the one containing `package.json`) rather
+than the VSIX file:
+
+```bash
+unzip hve-core-4.0.0.vsix -d "$HOME/.local/share/hve-core-4.0.0"
+```
+
+In Mission Control, start the controller with `--harness-plugin-path` pointing
+to that directory and choose **hve-core** in **New run**. For the onboarding
+loop, use `--plugin-path` with the same directory and `--harness hve-rpi`.
+Allow `.copilot-tracking/**` explicitly alongside the product paths if the run
+may retain RPI artifacts in the candidate. RPI runs through Review; it does
+not replace Release Flow's command confirmation, path restrictions, budgets,
+or publication approvals. For a run that starts from a prompt, Release Flow
+drafts the spec in `specs/<slug>/prd.md` before RPI delivery.
 
 ---
 

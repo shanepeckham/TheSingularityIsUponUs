@@ -21,7 +21,7 @@ The B-003 blocker is resolved: the contributor-docs trace has no gaps and `dah c
 - RV-008 (T-005, AC-019) [nit]: Memory entries are not type-checked before reuse.
 - RV-009 (T-005, AC-019) [nit]: Only CI parsing is reused for unchanged digests; checks rerun.
 - RV-010 (T-006, AC-017) [nit]: Legacy requests infer the harness from `agent` only, not `spec_agent`.
-- RV-011 (T-008, AC-024) [nit]: The dashboard has the onboarding API but no panel.
+- RV-011 (T-008, AC-024) [resolved by T-019]: Mission Control now has an Onboarding panel and ledger rollups.
 
 ## Resolution
 
@@ -51,4 +51,4 @@ Live DAH evidence: run `bdd926c84bf345a69ebb7e09e8d1de7d` generated and validate
 ## Follow-ups
 
 1. Compare the stored profile with applicable `bossanova/web` CI workflows before claiming the SM-001 match. Live delivery was not attempted.
-2. Nits RV-008 to RV-011: optional polish, not planned.
+2. Nits RV-008 to RV-010: optional polish, not planned.

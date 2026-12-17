@@ -33,6 +33,7 @@ from release_flow.spec_run import (
     resolve_spec,
     spec_slug,
 )
+from tests.test_harness import create_hve_extension
 
 PASS = f"{sys.executable} -c pass"
 
@@ -826,3 +827,23 @@ def test_enqueue_records_selected_harness_and_rejects_unknown_ones(runner):
         "specs/feature/prd.md", allowed_paths="docs/**", test_command=PASS, mode="human"
     )
     assert spec_run.SpecRequest.load(default.text).harness == "dah"
+
+
+def test_hve_intake_uses_rpi_roles_and_rejects_artifact_only_delivery(runner, tmp_path):
+    hve_extension = create_hve_extension(tmp_path / "extension")
+    limits = {"allowed_paths": "src/**,.copilot-tracking/**", "test_command": PASS, "mode": "human"}
+    with pytest.raises(PilotError, match="requires an unpacked HVE Core"):
+        runner.enqueue("feature", prompt="Add a result", harness="hve-rpi", **limits)
+    generated = runner.enqueue("hve-spec", prompt="Add a result", plugin=hve_extension, **limits)
+    request = spec_run.SpecRequest.load(generated.text)
+    assert (request.harness, request.agent, request.spec_agent) == (
+        "hve-rpi", "rpi-agent", "release-flow-spec-author",
+    )
+    item = runner.enqueue("specs/feature/prd.md", plugin=hve_extension, **limits)
+    path = ".copilot-tracking/rpi-sessions/session/state.json"
+    runner.agent = agent_writing({path: "{}\n"})
+    with pytest.raises(PilotError, match="only specification files"):
+        runner.run(item.run_id)
+    item = runner.enqueue("specs/feature/prd.md", plugin=hve_extension, **limits)
+    runner.agent = agent_writing({path: "{}\n", "src/app.py": "VALUE = 2\n"})
+    assert runner.run(item.run_id) is None

@@ -539,8 +539,11 @@ def test_loop_writes_each_stage_to_the_run_ledger(agentaeology, tmp_path):
     )
     records = RunLedger("onboarding-loop", directory=tmp_path / "state").restore().onboarding
     stages = [r.stage for r in records]
-    assert stages[:4] == ["onboarding", "backlog", "delivery", "reassessment"]
-    assert stages[-1] == "stop" and records[2].items == (delivered[0], "delivery-1")
+    assert stages == [
+        "loop_start", "onboarding", "backlog", "cycle_start", "delivery", "reassessment", "stop",
+    ]
+    assert records[4].items == (delivered[0], "delivery-1")
+    assert {record.invocation for record in records} == {report.events[0]["invocation"]}
     assert [(r.stage, r.cycle, list(r.items)) for r in records] == [
         (e["stage"], e["cycle"], e["items"]) for e in report.events
     ]
@@ -578,6 +581,9 @@ def test_dashboard_api_summarizes_findings_ranked_backlog_and_cycles(agentaeolog
     assert summary["backlog"] == ranked
     assert [f["state"] for f in summary["findings"]][:2] == ["delivered", "delivered"]
     assert all(f["evidence"] for f in summary["findings"])
+    assert summary["metrics"]["cycles"] == summary["metrics"]["reassessed"] == 2
+    assert summary["metrics"]["resolution_rate"] == 0
+    assert summary["metrics"]["current_cited_findings"] == len(ranked)
 
 
 def test_onboard_cli_prints_findings_queues_and_leaves_checkout_untouched(

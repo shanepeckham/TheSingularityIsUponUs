@@ -24,7 +24,8 @@
   "blockers": [],
   "follow_ups": [
     "SM-001 remains unverified: the read-only bossanova/web profile reported an unknown validation contract",
-    "RV-008..RV-011 optional nits"
+    "RV-008..RV-010 optional nits",
+    "Phase 7 implementation verified locally; live HVE RPI delivery not exercised"
   ],
   "dt": null,
   "guidance": "full"

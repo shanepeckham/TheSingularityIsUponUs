@@ -552,7 +552,7 @@ class Dashboard:
             raise PilotError(
                 "Spec runs are paused. Choose Allow spec runs, or queue without starting."
             )
-        plugin, _, agent = fields.get("agent", f"::{DEFAULT_AGENT}").rpartition("::")
+        plugin, _, agent = fields.get("agent", "").rpartition("::")
         with self.spec_runner() as runner:
             item = runner.enqueue(
                 target,
@@ -560,14 +560,14 @@ class Dashboard:
                 test_command=fields["command"],
                 mode=fields["mode"],
                 plugin=plugin or None,
-                agent=agent,
+                agent=agent or None,
                 model=fields.get("model", ""),
                 require_code=fields.get("require_code") == "1",
                 auto_review=fields.get("auto_review") == "1",
-                reviewer=fields.get("reviewer") or DEFAULT_REVIEWER,
+                reviewer=fields.get("reviewer") or None,
                 auto_merge=fields.get("auto_merge") == "1",
                 prompt=prompt,
-                spec_agent=fields.get("spec_agent") or DEFAULT_SPEC_AGENT,
+                spec_agent=fields.get("spec_agent") or None,
                 approve_spec=fields.get("approve_spec") == "1",
                 harness=fields.get("harness") or None,
             )

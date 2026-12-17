@@ -29,6 +29,11 @@ Add one read-only module, `release_flow/onboarding.py`, with four parts. It buil
 - [x] T-016 (FR-001, AC-001): Review follow-up RV-007: `state_directory` refuses a state path inside the target. Files: `release_flow/onboarding.py`, `tests/test_onboarding.py`. Verify: `.venv/bin/python -m pytest tests/test_onboarding.py -q`.
 - [x] T-017 (AC-028): Live-run blocker: `release-flow` crashed in a clean checkout because `cli.py` imported `setup_logging` from outside the package and read undefined logging flags. Move `setup_logging` into `release_flow/logging_setup.py` and restore `--verbose`, `--debug`, `--log-file`, `--quiet`. Files: `release_flow/logging_setup.py`, `release_flow/cli.py`, `utils.py`. Verify: `.venv/bin/python -m pytest tests/test_config.py -q -k test_cli_passes_budget`.
 
+- [x] T-018 (FR-017): Add HVE RPI; verify VSIX, routing, and gates.
+- [x] T-019 (FR-023, FR-024, AC-024): Show findings, backlog, loop, and rollups in Mission Control.
+
+Phase 7: 346 tests passed; Chromium and HVE Core 4.0.0 checks passed.
+
 ## Deferred
 
 - Live delivery evidence (needs owner approval for live model access and a draft PR): SM-004 measurement through a real DAH run on Singularity. T-007 proves the path with test doubles.

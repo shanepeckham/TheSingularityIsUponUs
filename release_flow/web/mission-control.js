@@ -121,7 +121,7 @@ function route() {
     return { screen: "run", id, artifact };
   }
   if (value.startsWith("new/")) return { screen: "new", reuse: value.slice(4) };
-  return { screen: ["runs", "inbox", "new"].includes(value) ? value : "overview" };
+  return { screen: ["runs", "inbox", "new", "onboarding"].includes(value) ? value : "overview" };
 }
 
 function syncControls() {
@@ -161,6 +161,15 @@ async function refresh() {
           update($("run-header"), error.message, () => heading("Run workspace", "Cannot read run", error.message));
         }
       }
+    } else if (current.screen === "onboarding") {
+      try {
+        const data = await request("/onboarding");
+        if (id === refreshId) renderOnboarding(data);
+      } catch (error) {
+        if (id === refreshId) {
+          update($("results"), error.message, () => node("p", { role: "alert" }, error.message));
+        }
+      }
     } else if (current.screen !== "new") {
       renderOverview(current.screen);
     }
@@ -170,6 +179,44 @@ async function refresh() {
     $("connection").title = error.message;
     if (!overview && $("results")) $("results").textContent = error.message;
   }
+}
+
+function renderOnboarding(data) {
+  const { findings, backlog, cycles, latest_events: events, stop_reason: stopReason, metrics } = data;
+  const findingById = new Map(findings.map((finding) => [finding.id, finding]));
+  const words = (value) => value.replaceAll("_", " ");
+  const panel = (title, ...children) => node("section", { class: "panel" },
+    node("h2", {}, title), ...children);
+  const list = (tag, values, empty, render) => values.length
+    ? node(tag, {}, values.map(render)) : node("p", {}, empty);
+  const rate = metrics.resolution_rate === null ? "Not measured"
+    : new Intl.NumberFormat(undefined, { style: "percent", maximumFractionDigits: 1 })
+      .format(metrics.resolution_rate);
+  update($("results"), data, () => [
+    panel("Findings",
+      list("ul", findings, "No findings recorded for this target.", (finding) => node("li", {},
+        node("strong", {}, finding.id), ` · ${finding.severity} · ${finding.state || "not queued"}`,
+        node("p", {}, finding.text), node("p", {}, `Evidence: ${finding.evidence.join(", ")}`)))),
+    panel("Ranked backlog", list("ol", backlog, "No ranked backlog recorded.", (id) => node("li", {},
+      id, findingById.get(id)?.state ? ` · ${findingById.get(id).state}` : ""))),
+    panel("Latest loop",
+      node("p", {}, events.length ? `${cycles} cycles attempted · ${stopReason || "No stop recorded"}`
+        : "No loop recorded for this target."),
+      list("ol", events, "No loop events recorded.", (event) => node("li", {},
+        `Cycle ${event.cycle} · ${words(event.stage)}`,
+        event.items.length ? ` · ${event.stage === "stop" ? event.items[0] : event.items.join(" · ")}` : ""))),
+    panel("Pilot and loop metrics",
+      definitions([
+        ["Loops", metrics.loops], ["Cycles attempted", metrics.cycles],
+        ["Finding resolution rate", `${rate} (${metrics.resolved}/${metrics.reassessed} reassessments)`],
+        ["Read-only assessments", metrics.read_only_assessments],
+        ["Latest read-only validation contract", metrics.latest_read_only_contract ?? "Not recorded"],
+        ["Current findings with evidence", `${metrics.current_cited_findings}/${metrics.current_findings}`],
+      ]),
+      node("h3", {}, "Stop reasons"),
+      list("ul", Object.entries(metrics.stop_reasons), "No stops recorded.",
+        ([reason, count]) => node("li", {}, `${words(reason)}: ${count}`))),
+  ]);
 }
 
 function table(runs, empty) {
@@ -558,11 +605,13 @@ async function setupCreation(reuse) {
     const defaultPlugin = data.plugins.find(({ agents }) => agents.includes(data.defaults.agent));
     if (defaultPlugin) plugin.value = defaultPlugin.root;
     const updateAgents = () => {
-      const agents = data.plugins.find(({ root }) => root === plugin.value)?.agents || [];
+      const selected = data.plugins.find(({ root }) => root === plugin.value);
+      const agents = selected?.agents || [];
       for (const [control, key] of [[$("implementer"), "agent"], [input("spec_agent"), "spec_agent"],
         [input("reviewer"), "reviewer"]]) {
-        control.replaceChildren(...agents.map((agent) => option(agent)));
-        if (agents.includes(data.defaults[key])) control.value = data.defaults[key];
+        const preferred = selected?.defaults?.[key];
+        control.replaceChildren(...(preferred ? [preferred] : agents).map((agent) => option(agent)));
+        if (!preferred && agents.includes(data.defaults[key])) control.value = data.defaults[key];
       }
     };
     plugin.addEventListener("change", updateAgents);
@@ -604,7 +653,7 @@ async function setupCreation(reuse) {
 function navigate() {
   const current = route();
   const destination = current.screen === "run" ? "runs" : current.screen;
-  for (const view of ["overview", "runs", "inbox"]) {
+  for (const view of ["overview", "runs", "inbox", "onboarding"]) {
     if (view === destination) $(`nav-${view}`).setAttribute("aria-current", "page");
     else $(`nav-${view}`).removeAttribute("aria-current");
   }
@@ -621,6 +670,7 @@ function navigate() {
       overview: ["Operations", "Mission Control", "Supervise the specification-to-PR lifecycle on this target."],
       runs: ["Run history", "Runs", "Filter open and historical work. Newest runs appear first."],
       inbox: ["Operator decisions", "Inbox", "Review approval gates, blockers, and interrupted work in one place."],
+      onboarding: ["Repository evolution", "Onboarding", "Inspect findings, delivery progress, and recorded pilot outcomes for this target."],
     };
     screen.append(heading(...titles[current.screen]));
     if (current.screen === "runs") {
@@ -633,8 +683,9 @@ function navigate() {
           history: "History", ...labels }).filter(([key]) => !["passed", "detected", "unverified"].includes(key))
           .map(([value, name]) => node("option", { value, selected: value === filters.status }, name))))));
     }
-    screen.append(node("div", { id: "results", class: "form-stack" }, node("p", {}, "Loading saved runs.")));
-    renderOverview(current.screen);
+    screen.append(node("div", { id: "results", class: "form-stack" }, node("p", {},
+      current.screen === "onboarding" ? "Loading onboarding records." : "Loading saved runs.")));
+    if (current.screen !== "onboarding") renderOverview(current.screen);
   }
   refresh();
 }

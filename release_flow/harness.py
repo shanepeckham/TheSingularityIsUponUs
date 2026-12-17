@@ -1,4 +1,4 @@
-"""Load Disciplined AI Harness assets for Copilot SDK sessions."""
+"""Load harness assets and adapt workflows for Copilot SDK sessions."""
 
 from __future__ import annotations
 
@@ -12,6 +12,10 @@ from pathlib import Path
 _REQUIRED_AGENTS = {"dah-prd-builder", "dah-rpi"}
 _REQUIRED_SKILLS = {"dah-prd", "dah-rpi"}
 _MCP_ARGS = ["-I", "${PLUGIN_ROOT}/dah/plugin_entry.py", "mcp"]
+HVE_HARNESS = "hve-rpi"
+HVE_AGENT = "rpi-agent"
+HVE_SPEC_AGENT = "release-flow-spec-author"
+HVE_REVIEWER = "release-flow-reviewer"
 
 
 class HarnessPluginError(RuntimeError):
@@ -50,6 +54,13 @@ class HarnessPlugin:
     description: str = ""
     dah: bool = True
     mcp_servers: dict[str, dict[str, object]] | None = field(default=None, compare=False)
+    skill_directory: Path | None = None
+
+    @property
+    def adapter(self) -> str:
+        if self.skill_directory is not None:
+            return HVE_HARNESS
+        return "dah" if self.dah else "generic"
 
     @property
     def agent_names(self) -> tuple[str, ...]:
@@ -84,7 +95,7 @@ class HarnessPlugin:
             "custom_agents": [item.to_sdk_config() for item in self.agents],
         }
         if self.skill_names:
-            options["skill_directories"] = [str(self.root / "skills")]
+            options["skill_directories"] = [str(self.skill_directory or self.root / "skills")]
         if content:
             options["system_message"] = {"mode": "append", "content": content}
         servers = self.mcp_servers
@@ -130,6 +141,8 @@ def load_plugin(plugin_path: Path | str) -> HarnessPlugin:
     except (OSError, RuntimeError, ValueError) as error:
         raise HarnessPluginError(f"Plugin path cannot be resolved: {plugin_path}") from error
     marker = root / "plugin.json"
+    if not marker.is_file() and (root / "package.json").is_file():
+        return _load_hve_extension(root)
     try:
         metadata = json.loads(marker.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError) as error:
@@ -169,6 +182,51 @@ def load_plugin(plugin_path: Path | str) -> HarnessPlugin:
         description,
         dah=False,
         mcp_servers=_plugin_mcp_servers(root),
+    )
+
+
+def _load_hve_extension(root: Path) -> HarnessPlugin:
+    """Load the RPI bundle from an unpacked HVE Core 4.x extension."""
+    manifest = root / "package.json"
+    try:
+        metadata = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise HarnessPluginError(f"Extension manifest is unreadable: {manifest}") from error
+    if (
+        not isinstance(metadata, dict)
+        or metadata.get("name") != "hve-core"
+        or metadata.get("publisher") != "ise-hve-essentials"
+        or not str(metadata.get("version", "")).startswith("4.")
+    ):
+        raise HarnessPluginError(f"Expected an unpacked HVE Core 4.x extension: {root}")
+    base = root / ".github/plugins/base"
+    skills = base / "skills/rpi"
+    required = (
+        "rpi", "rpi-research", "rpi-plan", "rpi-plan-critique", "rpi-implement",
+        "rpi-review", "rpi-refine", "rpi-walkthrough",
+    )
+    for name in required:
+        if not (skills / name / "SKILL.md").is_file():
+            raise HarnessPluginError(f"HVE Core RPI skill is missing: {name} in {skills}")
+    agent = _load_agent(base / "agents/hve-core" / f"{HVE_AGENT}.agent.md")
+    return HarnessPlugin(
+        root=root,
+        agents=(
+            agent,
+            HarnessAgent(
+                HVE_SPEC_AGENT, "Release Flow spec author",
+                "Draft a bounded specification.", "Write only the requested spec.",
+            ),
+            HarnessAgent(
+                HVE_REVIEWER, "Release Flow reviewer",
+                "Review a tested candidate.", "Review the candidate without editing it.",
+            ),
+        ),
+        skill_names=required,
+        rules="",
+        name="hve-core",
+        dah=False,
+        skill_directory=skills,
     )
 
 
@@ -257,21 +315,7 @@ def _load_agents(directory: Path) -> tuple[HarnessAgent, ...]:
     if not directory.is_dir():
         raise HarnessPluginError(f"DAH agents directory is missing: {directory}")
 
-    agents: list[HarnessAgent] = []
-    for path in sorted(directory.glob("*.agent.md")):
-        try:
-            text = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeError) as error:
-            raise HarnessPluginError(f"DAH agent cannot be read: {path}") from error
-        display_name, description, prompt = _parse_agent(path, text)
-        agents.append(
-            HarnessAgent(
-                name=path.name.removesuffix(".agent.md"),
-                display_name=display_name,
-                description=description,
-                prompt=prompt,
-            )
-        )
+    agents = [_load_agent(path) for path in sorted(directory.glob("*.agent.md"))]
 
     names = [agent.name for agent in agents]
     if len(names) != len(set(names)):
@@ -279,6 +323,15 @@ def _load_agents(directory: Path) -> tuple[HarnessAgent, ...]:
     if not agents:
         raise HarnessPluginError(f"DAH plugin contains no agent definitions: {directory}")
     return tuple(agents)
+
+
+def _load_agent(path: Path) -> HarnessAgent:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as error:
+        raise HarnessPluginError(f"Harness agent cannot be read: {path}") from error
+    display_name, description, prompt = _parse_agent(path, text)
+    return HarnessAgent(path.name.removesuffix(".agent.md"), display_name, description, prompt)
 
 
 def _parse_agent(path: Path, text: str) -> tuple[str, str, str]:
@@ -376,10 +429,23 @@ in `specs/{slug}/`."""
 scope, functional requirements, and testable acceptance criteria for this request."""
 
 
+class HveRpiAdapter(GenericAdapter):
+    """HVE Core RPI delivery with Release Flow's bounded specification step."""
+
+    def delivery_workflow(self, agent: str, slug: str) -> str:
+        return f"""Act as `{agent}` and activate the HVE Core `rpi` skill for `{slug}`.
+Use automatic mode through Review, with subagents disabled. Use the specified document as
+authoritative scope and run Research, Plan, Implement, and Review. Respect the allowed paths
+when writing RPI state and artifacts under `.copilot-tracking/`; if they are not permitted,
+report the blocker. Optional canvas features are not required. Stop after Review; do not
+start follow-up work or bypass controller approvals."""
+
+
 DEFAULT_HARNESS = "dah"
 HARNESS_ADAPTERS: dict[str, HarnessAdapter] = {
     "dah": DahAdapter("dah"),
     "generic": GenericAdapter("generic"),
+    HVE_HARNESS: HveRpiAdapter(HVE_HARNESS),
 }
 
 

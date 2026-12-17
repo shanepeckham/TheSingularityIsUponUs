@@ -28,7 +28,15 @@ from .approval import _matches_path_pattern
 from .backlog import CANCELLED, Backlog, WorkItem
 from .budget import BudgetManager, unresolved_usage_error
 from .config import BudgetConfig
-from .harness import DEFAULT_HARNESS, HarnessPluginError, harness_adapter
+from .harness import (
+    DEFAULT_HARNESS,
+    HVE_AGENT,
+    HVE_HARNESS,
+    HVE_REVIEWER,
+    HVE_SPEC_AGENT,
+    HarnessPluginError,
+    harness_adapter,
+)
 from .ledger import LedgerSnapshot, RunLedger
 from .pilot import PilotError, _isolated_environment, _run
 
@@ -812,14 +820,14 @@ class SpecRun:
         test_command: str | list[str] | tuple[str, ...],
         mode: str,
         plugin: str | Path | None = None,
-        agent: str = DEFAULT_AGENT,
+        agent: str | None = None,
         model: str = "",
         require_code: bool = True,
         auto_review: bool = False,
-        reviewer: str = DEFAULT_REVIEWER,
+        reviewer: str | None = None,
         auto_merge: bool = False,
         prompt: str = "",
-        spec_agent: str = DEFAULT_SPEC_AGENT,
+        spec_agent: str | None = None,
         approve_spec: bool = False,
         harness: str | None = None,
     ) -> WorkItem:
@@ -828,8 +836,7 @@ class SpecRun:
         With ``prompt``, ``spec`` is the new spec slug (derived from the prompt when blank) and
         the run first asks ``spec_agent`` to write ``specs/<slug>/prd.md`` before implementing.
 
-        ``harness`` selects the prompt adapter; when omitted it is DAH unless the selected
-        plugin is a generic, non-DAH plugin.
+        ``harness`` selects the prompt adapter; when omitted it follows the selected plugin.
         """
         if mode not in {"human", "autonomous"}:
             raise ValueError("Approval mode must be human or autonomous")
@@ -839,18 +846,32 @@ class SpecRun:
             self._require_merge_permitted()
         model = model.strip()
         prompt = prompt.strip()
+        from .harness import load_plugin
+
+        plugin_path = plugin or self.plugin_path
+        try:
+            loaded = load_plugin(plugin_path) if plugin_path else None
+            harness = harness or (loaded.adapter if loaded else DEFAULT_HARNESS)
+            harness_adapter(harness)
+        except HarnessPluginError as error:
+            raise PilotError(str(error)) from error
+        is_hve = harness == HVE_HARNESS
+        if is_hve:
+            if loaded is None or loaded.adapter != HVE_HARNESS:
+                raise PilotError("hve-rpi requires an unpacked HVE Core 4.x extension")
+            if agent not in (None, HVE_AGENT):
+                raise PilotError(f"hve-rpi requires {HVE_AGENT} as its delivery agent")
+        agent = agent or (HVE_AGENT if is_hve else DEFAULT_AGENT)
+        reviewer = reviewer or (HVE_REVIEWER if is_hve else DEFAULT_REVIEWER)
+        spec_agent = spec_agent or (HVE_SPEC_AGENT if is_hve else DEFAULT_SPEC_AGENT)
         names = [("agent", agent), ("reviewer", reviewer), ("model", model)]
         if prompt:
             names.append(("spec agent", spec_agent))
         for label, value in names:
             if (value or label != "model") and not _NAME.fullmatch(value):
                 raise PilotError(f"Invalid {label} name {value!r}")
-        plugin_root, plugin_is_dah = "", True
-        if plugin or self.plugin_path:
-            from .harness import load_plugin
-
+        if loaded is not None:
             try:
-                loaded = load_plugin(plugin or self.plugin_path)  # type: ignore[arg-type]
                 loaded.agent(agent)
                 if prompt:
                     loaded.agent(spec_agent)
@@ -858,12 +879,6 @@ class SpecRun:
                     loaded.agent(reviewer)
             except HarnessPluginError as error:
                 raise PilotError(str(error)) from error
-            plugin_root, plugin_is_dah = str(loaded.root), loaded.dah
-        harness = harness or (DEFAULT_HARNESS if plugin_is_dah else "generic")
-        try:
-            harness_adapter(harness)
-        except HarnessPluginError as error:
-            raise PilotError(str(error)) from error
         if prompt:
             path, text = generated_spec_target(self.source, prompt, str(spec)), ""
         elif not str(spec).strip():
@@ -874,7 +889,7 @@ class SpecRun:
             text,
             parse_allowed_paths(allowed_paths),
             parse_test_command(test_command),
-            plugin=plugin_root,
+            plugin=str(loaded.root) if loaded else "",
             agent=agent,
             model=model,
             require_code=require_code,
@@ -1501,8 +1516,12 @@ class SpecRun:
                 raise PilotError(f"Change to protected path {path} blocks publication")
             if not any(_matches_path_pattern(path, pattern) for pattern in allowed):
                 raise PilotError(f"Change to {path} is outside the allowed paths")
+        documentation_paths = ("specs/**",)
+        if request.harness == HVE_HARNESS:
+            documentation_paths += (".copilot-tracking/**",)
         if request.require_code and all(
-            path == item.path or _matches_path_pattern(path, "specs/**") for path in changes
+            path == item.path or any(_matches_path_pattern(path, p) for p in documentation_paths)
+            for path in changes
         ):
             raise PilotError(
                 "The agent changed only specification files, but this run requires code. "

@@ -271,8 +271,9 @@ class TestRunLedger:
 
 def test_onboarding_records_restore_and_reject_unknown_stages(tmp_path):
     ledger = RunLedger("onboarding-loop", directory=tmp_path)
+    other_writer = RunLedger("onboarding-loop", directory=tmp_path)
     ledger.record_onboarding({"stage": "onboarding", "cycle": 0, "items": ["license"]})
-    ledger.record_onboarding({"stage": "stop", "cycle": 1, "items": ["max_cycles: done"]})
+    other_writer.record_onboarding({"stage": "stop", "cycle": 1, "items": ["max_cycles: done"]})
     records = RunLedger("onboarding-loop", directory=tmp_path).restore().onboarding
     assert [(r.stage, r.cycle, r.items) for r in records] == [
         ("onboarding", 0, ("license",)),

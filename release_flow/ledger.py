@@ -6,7 +6,9 @@ import json
 import math
 import os
 import re
+import sqlite3
 import threading
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -35,7 +37,10 @@ _EVENT_TYPES = {
     "onboarding",
 }
 SPEC_ACTIVITY_KINDS = frozenset({"step", "requested_model", "model", "agent", "phase", "actor"})
-ONBOARDING_STAGES = frozenset({"onboarding", "backlog", "delivery", "reassessment", "stop"})
+ONBOARDING_STAGES = frozenset(
+    {"assessment", "loop_start", "onboarding", "backlog", "cycle_start",
+     "delivery", "reassessment", "stop"}
+)
 
 
 class LedgerCorruptionError(ValueError):
@@ -49,6 +54,7 @@ class OnboardingRecord:
     stage: str
     cycle: int
     items: tuple[str, ...]
+    invocation: str = ""
 
 
 @dataclass(frozen=True)
@@ -423,8 +429,16 @@ class RunLedger:
             "cycle": event["cycle"],
             "items": list(event["items"]),  # type: ignore[call-overload]
         }
+        if "invocation" in event:
+            payload["invocation"] = event["invocation"]
         _validate_payload("onboarding", payload, self.path, 0)
-        with self._lock:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        # A target's ledger can also be written by a separate read-only assessment.
+        with self._lock, closing(
+            sqlite3.connect(self.path.parent / "onboarding-ledger-lock.sqlite3")
+        ) as lock, lock:
+            lock.execute("BEGIN IMMEDIATE")
+            self._events = self._read_events()
             self._append_locked("onboarding", payload)
 
     def record_checkpoint(self, name: str, value: str) -> None:
@@ -498,6 +512,7 @@ class RunLedger:
                         str(event.payload["stage"]),
                         int(event.payload["cycle"]),  # type: ignore[call-overload]
                         tuple(event.payload["items"]),  # type: ignore[arg-type]
+                        str(event.payload.get("invocation", "")),
                     )
                 )
             elif event.event_type == "spec_activity":
@@ -858,6 +873,8 @@ def _validate_payload(
         "spec_activity": {"kind", "label"},
         "onboarding": {"stage", "cycle", "items"},
     }[event_type]
+    if event_type == "onboarding" and "invocation" in payload:
+        expected_fields.add("invocation")
     if set(payload) != expected_fields:
         raise LedgerCorruptionError(f"{path}:{sequence}: payload fields do not match event")
 
@@ -932,6 +949,7 @@ def _validate_payload(
         or payload["cycle"] < 0  # type: ignore[operator]
         or not isinstance(payload["items"], list)
         or not all(_is_nonempty_text(item) for item in payload["items"])
+        or ("invocation" in payload and not _is_nonempty_text(payload["invocation"]))
     ):
         raise LedgerCorruptionError(f"{path}:{sequence}: invalid onboarding values")
     elif event_type == "checkpoint" and (

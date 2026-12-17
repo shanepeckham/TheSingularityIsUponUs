@@ -11,12 +11,14 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 from .pilot import PilotError
 
@@ -728,6 +730,17 @@ def pilot_targets(
     return [*known.items(), ("third-pilot", environ.get(PILOT_SETTING, "").strip())]
 
 
+def record_assessment(state_dir: Path, source: Path, result: OnboardingResult) -> None:
+    """Keep read-only pilot and CLI observations separate from live loop cycles."""
+    from .ledger import RunLedger
+
+    RunLedger(loop_ledger_id(source), directory=state_dir).record_onboarding({
+        "stage": "assessment",
+        "cycle": 0,
+        "items": [result.profile.contract, result.run_id, *(f.id for f in result.store.findings)],
+    })
+
+
 def onboard_pilots(targets: list[tuple[str, str]], state_dir: Path) -> dict[str, dict]:
     """Assess each pilot, recording skipped pilots instead of failing silently."""
     report: dict[str, dict] = {}
@@ -735,7 +748,9 @@ def onboard_pilots(targets: list[tuple[str, str]], state_dir: Path) -> dict[str,
         if not path:
             report[name] = {"skipped": f"{PILOT_SETTING} is empty"}
             continue
-        result = assess(Path(path), state_dir, run_id=f"pilot-{name}")
+        source = Path(path)
+        result = assess(source, state_dir, run_id=f"pilot-{name}")
+        record_assessment(state_dir, source, result)
         report[name] = {
             "checks": len(result.checks),
             "failed": [check.id for check in result.checks if not check.passed],
@@ -868,22 +883,26 @@ def run_loop(
     max_cycles = min(max_cycles, MAX_CYCLES)
     controls = tuple(controls)
     report = LoopReport()
+    invocation = uuid4().hex
 
     def emit(stage: str, items: list[str]) -> None:
-        event = {"stage": stage, "cycle": report.cycles, "items": items}
+        event = {
+            "stage": stage, "cycle": report.cycles, "items": items, "invocation": invocation,
+        }
         report.events.append(event)
         if record is not None:
             record(event)
 
-    def stop(reason: str) -> LoopReport:
+    def stop(code: str, reason: str) -> LoopReport:
         report.stop_reason = reason
-        emit("stop", [reason])
+        emit("stop", [reason, code])
         return report
 
+    emit("loop_start", [])
     try:
         require_confirmation(state_dir, source, test_command)
     except OnboardingError as error:
-        return stop(f"unconfirmed command: {error}")
+        return stop("unconfirmed_command", f"unconfirmed command: {error}")
     result = assess(source, state_dir, run_id=f"{loop_id}-onboard")
     report.results.append(result)
     emit("onboarding", [finding.id for finding in result.store.findings])
@@ -892,18 +911,19 @@ def run_loop(
             for control in controls:
                 control()
         except BudgetLimitError as error:
-            return stop(f"budget {error.limit_name}: {error}")
+            return stop("budget", f"budget {error.limit_name}: {error}")
         except PilotError as error:
-            return stop(f"control refused: {error}")
+            return stop("control_refused", f"control refused: {error}")
         selected = _next_item(backlog, repo, result)
         emit(
             "backlog",
             [f.id for f in rank_findings(result.store.findings)],
         )
         if selected is None:
-            return stop("backlog empty: no queued onboarding finding remains")
+            return stop("backlog_empty", "backlog empty: no queued onboarding finding remains")
         finding, item = selected
         report.cycles += 1
+        emit("cycle_start", [finding.id])
         try:
             delivery = deliver(finding, item)
         except AwaitingApproval as waiting:
@@ -911,15 +931,15 @@ def run_loop(
                 item.run_id, previous="queued", state=AWAITING, execution_id=waiting.run_id
             )
             emit("delivery", [finding.id, waiting.run_id])
-            return stop(str(waiting))
+            return stop("awaiting_approval", str(waiting))
         except BudgetLimitError as error:
-            return stop(f"budget {error.limit_name}: {error}")
+            return stop("budget", f"budget {error.limit_name}: {error}")
         except PilotError as error:
-            return stop(f"delivery refused: {error}")
+            return stop("delivery_refused", f"delivery refused: {error}")
         if not backlog.transition(
             item.run_id, previous="queued", state=DELIVERED, execution_id=delivery
         ):
-            return stop(f"backlog conflict: {item.run_id} changed during delivery")
+            return stop("backlog_conflict", f"backlog conflict: {item.run_id} changed during delivery")
         report.deliveries.append((finding.id, delivery))
         emit("delivery", [finding.id, delivery])
         result = assess(source, state_dir, run_id=f"{loop_id}-cycle-{report.cycles}")
@@ -927,7 +947,7 @@ def run_loop(
         resolved = record_outcomes(result, [finding.id])[finding.id]
         report.outcomes.append((finding.id, resolved))
         emit("reassessment", [finding.id, "resolved" if resolved else "unresolved"])
-    return stop(f"max_cycles: stopped after {report.cycles} cycles")
+    return stop("max_cycles", f"max_cycles: stopped after {report.cycles} cycles")
 
 
 def spec_delivery(
@@ -936,7 +956,7 @@ def spec_delivery(
     allowed_paths: str,
     test_command: str,
     mode: str,
-    harness: str = "dah",
+    harness: str | None = "dah",
     **options: Any,
 ) -> Deliver:
     """Deliver a finding through SpecRun with its text fenced as untrusted data."""
@@ -998,6 +1018,8 @@ def main(argv: list[str]) -> None:
     import sys
 
     from .backlog import Backlog
+    from .harness import HARNESS_ADAPTERS
+    from .ledger import LedgerCorruptionError
 
     parser = argparse.ArgumentParser(prog="release-flow onboard")
     parser.add_argument("path", type=Path, help="Target checkout to onboard (read-only)")
@@ -1016,7 +1038,9 @@ def main(argv: list[str]) -> None:
     parser.add_argument("--test-command", help="Owner-confirmed validation command for delivery")
     parser.add_argument("--allowed-paths", help="Comma-separated globs delivery may change")
     parser.add_argument("--approval-mode", choices=("human", "autonomous"), default="human")
-    parser.add_argument("--harness", default="dah", help="Delivery harness adapter (default: dah)")
+    parser.add_argument(
+        "--harness", choices=sorted(HARNESS_ADAPTERS), help="Delivery adapter (inferred from plugin)"
+    )
     parser.add_argument("--max-cycles", type=int, default=MAX_CYCLES)
     parser.add_argument("--main-branch", default="main")
     parser.add_argument("--plugin-path", type=Path, default=os.environ.get("DAH_PLUGIN_PATH"))
@@ -1039,13 +1063,14 @@ def main(argv: list[str]) -> None:
             _run_cli_loop(args, source, state)
             return
         result = assess(source, state, run_id="cli")
+        record_assessment(state, source, result)
         print(format_result(result))
         if args.queue:
             if not args.repo:
                 parser.error("--queue needs --repo OWNER/NAME")
             items = enqueue_findings(Backlog(state), args.repo, result)
             print(f"Queued {len(items)} onboarding backlog items for {args.repo}.")
-    except PilotError as error:
+    except (PilotError, LedgerCorruptionError, OSError, sqlite3.Error) as error:
         print(f"❌ {error}", file=sys.stderr)
         raise SystemExit(1) from error
 
