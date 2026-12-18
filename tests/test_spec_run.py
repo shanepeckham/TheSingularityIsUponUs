@@ -514,6 +514,34 @@ def test_human_run_isolates_source_and_waits_for_exact_approval(runner, source):
     runner.repo.merge.assert_not_called()
 
 
+def test_file_gate_names_every_oversized_or_irregular_file_and_saves_the_block(runner):
+    big = "x" * (1024 * 1024 + 1)
+    runner.agent = agent_writing({"src/app.py": "VALUE = 2\n", "src/model.glb": big})
+    item = queue(runner)
+    original = runner.agent
+
+    async def agent_with_symlink(workspace, prompt, budget):
+        result = await original(workspace, prompt, budget)
+        (workspace / "src/link").symlink_to("app.py")
+        return result
+
+    runner.agent = agent_with_symlink
+    with pytest.raises(spec_run.FileSizeError) as raised:
+        runner.run(item.run_id)
+
+    message = str(raised.value)
+    assert "2 changed files cannot be published under the 1 MiB file size limit" in message
+    assert "src/model.glb is 1.0 MiB" in message and "src/link is a symlink" in message
+    block = json.loads(runner.ledger(item).restore().checkpoints["file_block"])
+    assert block == {
+        "limit": 1024 * 1024,
+        "files": [
+            {"path": "src/link", "bytes": None, "type": "symlink"},
+            {"path": "src/model.glb", "bytes": 1024 * 1024 + 1, "type": "file"},
+        ],
+    }
+
+
 def test_out_of_scope_or_protected_change_blocks_publication(runner):
     runner.agent = agent_writing({"src/app.py": "VALUE = 2\n", "README.md": "x\n"})
     with pytest.raises(PilotError, match="README.md is outside"):

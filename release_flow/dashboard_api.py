@@ -35,6 +35,7 @@ from .spec_run import (
     GENERATED_SPEC_NAME,
     LANE,
     SPEC_APPROVAL,
+    FileSizeError,
     SpecRequest,
     _excerpt,
     generated_spec_target,
@@ -95,6 +96,8 @@ def explain_failure(error: BaseException) -> tuple[str, str]:
         return "github", reason + "."
     if isinstance(error, BudgetLimitError):
         return error.limit_name, operator_excerpt(str(error))
+    if isinstance(error, FileSizeError):
+        return "file_size", operator_excerpt(str(error))
     if isinstance(error, (PilotError, HarnessPluginError, ValueError, OSError, sqlite3.Error)):
         reason = operator_excerpt(str(error))
         if reason.startswith("Base branch advanced"):

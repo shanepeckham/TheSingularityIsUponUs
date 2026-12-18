@@ -146,6 +146,49 @@ class SpecCandidate:
     files: tuple[str, ...]
 
 
+_ENTRY_TYPES = {"120000": "symlink", "160000": "submodule"}
+
+
+def format_bytes(size: int) -> str:
+    """Render a byte count the way the dashboard states file size limits."""
+    if size < 1024 * 1024:
+        return f"{size} bytes" if size < 1024 else f"{size / 1024:.1f} KiB"
+    mib = size / (1024 * 1024)
+    return f"{mib:g} MiB" if mib.is_integer() else f"{mib:.1f} MiB"
+
+
+@dataclass(frozen=True)
+class FileBlock:
+    """Changed files that cannot be published under the run's file size limit."""
+
+    limit: int
+    files: tuple[dict[str, object], ...]
+
+    def describe(self) -> str:
+        parts = []
+        for entry in self.files:
+            path, size = entry["path"], entry["bytes"]
+            if entry["type"] != "file":
+                parts.append(f"{path} is a {entry['type']}; only regular files can be published")
+            else:
+                assert isinstance(size, int)
+                parts.append(f"{path} is {format_bytes(size)}")
+        count = len(self.files)
+        noun = "file" if count == 1 else "files"
+        return (
+            f"{count} changed {noun} cannot be published under the "
+            f"{format_bytes(self.limit)} file size limit: " + "; ".join(parts)
+        )
+
+
+class FileSizeError(PilotError):
+    """The candidate contains files the publication gate refuses."""
+
+    def __init__(self, block: FileBlock) -> None:
+        super().__init__(block.describe())
+        self.block = block
+
+
 def spec_slug(spec_path: str) -> str:
     """Derive the DAH spec slug used in Refs trailers."""
     parts = PurePosixPath(spec_path).parts
@@ -1402,7 +1445,7 @@ class SpecRun:
         budget.ledger.record_checkpoint("agent_summary", summary[-4000:])
 
         budget.ledger.record_spec_activity("step", "Checking candidate paths")
-        candidate = self._candidate(item, request, workspace)
+        candidate = self._candidate(item, request, workspace, budget.ledger)
         budget.ledger.record_spec_activity("step", "Running validation command")
         output = _run(
             workspace, request.test_command, env=_test_environment(), timeout=self.test_timeout
@@ -1508,7 +1551,9 @@ class SpecRun:
                 raise PilotError("Spec path in the base commit must not traverse a symlink")
         return workspace
 
-    def _candidate(self, item: WorkItem, request: SpecRequest, workspace: Path) -> SpecCandidate:
+    def _candidate(
+        self, item: WorkItem, request: SpecRequest, workspace: Path, ledger: RunLedger
+    ) -> SpecCandidate:
         tree = self._snapshot_tree(workspace)
         changes = self._git(
             workspace, "diff", "--cached", "-z", "--name-only", "--no-renames", item.base_sha
@@ -1536,11 +1581,23 @@ class SpecRun:
                 "Read the agent summary for its blocker, or queue a spec that can be "
                 "implemented in code"
             )
+        failing = []
         for entry in self._tree_entries(workspace, tree, changes, "-l"):
-            meta, _ = entry.split("\t", 1)
+            meta, path = entry.split("\t", 1)
             mode, kind, _, size = meta.split()
-            if mode not in {"100644", "100755"} or kind != "blob" or int(size) > _MAX_FILE_BYTES:
-                raise PilotError("Changes must be regular files of at most 1 MiB")
+            regular = mode in {"100644", "100755"} and kind == "blob"
+            if not regular or int(size) > _MAX_FILE_BYTES:
+                failing.append(
+                    {
+                        "path": path,
+                        "bytes": int(size) if regular else None,
+                        "type": "file" if regular else _ENTRY_TYPES.get(mode, "special file"),
+                    }
+                )
+        if failing:
+            block = FileBlock(_MAX_FILE_BYTES, tuple(failing))
+            ledger.record_checkpoint("file_block", json.dumps(asdict(block), sort_keys=True))
+            raise FileSizeError(block)
         return SpecCandidate(item.base_sha, tree, tuple(changes))
 
     def _verify_workspace(self, item: WorkItem, candidate: SpecCandidate) -> None:
