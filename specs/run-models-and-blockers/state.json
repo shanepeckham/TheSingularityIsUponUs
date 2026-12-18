@@ -6,7 +6,7 @@
   "owner": "Product owner",
   "created": "2026-12-18",
   "updated": "2026-12-18",
-  "next": "Restart the dashboard, then resume run 8aa2c00a with a 10 MiB limit; product owner reviews DEC-007",
+  "next": "Restart the dashboard, then resume run 8aa2c00a with a 10 MiB limit",
   "decisions": [
     "DEC-001 per-session models",
     "DEC-002 Fusion high default",
@@ -14,7 +14,7 @@
     "DEC-004 targets by 2026-12-31",
     "DEC-005 10 MiB ceiling",
     "DEC-006 raise limit and resume",
-    "DEC-007 adopt pre-change workspace (implementer, flagged)"
+    "DEC-007 adopt pre-change workspace (product owner)"
   ],
   "blockers": [],
   "follow_ups": [

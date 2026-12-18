@@ -34,7 +34,7 @@ None open. Product owner decisions DEC-001 to DEC-006 settle scope, defaults, an
 
 ## Decisions
 
-- DEC-007: Adopt the existing workspace once for runs that blocked before the `implemented` checkpoint existed (F-004). Tests, review, and approval gates still run. Chosen by the implementer to avoid a second paid agent call; flagged for product owner review.
+- DEC-007: Adopt the existing workspace once for runs that blocked before the `implemented` checkpoint existed (F-004). Tests, review, and approval gates still run. Proposed by the implementer to avoid a second paid agent call; approved by the product owner on 2026-12-18, who agreed that run #1 resumes with a raised limit and its saved candidate is re-checked.
 
 ## Ready to plan?
 

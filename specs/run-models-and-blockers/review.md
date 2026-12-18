@@ -22,5 +22,5 @@ Complete. An independent review of commits `b5b4ee0` to `4c7597a` returned Itera
 
 ## Follow-ups
 
-1. (RV-001) Restart the dashboard on port 8766, then resume run `8aa2c00a…` with a 10 MiB limit. It re-tests the saved candidate without a new agent call (DEC-007, which the product owner should review).
+1. (RV-001) Restart the dashboard on port 8766, then resume run `8aa2c00a…` with a 10 MiB limit. It re-tests the saved candidate without a new agent call (DEC-007, approved by the product owner).
 2. (RV-003) Copilot Fusion is experimental in SDK 1.0.35. Recheck `set_fusion_tier` after each SDK upgrade (inherited RSK-001).
