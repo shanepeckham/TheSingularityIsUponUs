@@ -37,7 +37,9 @@ from .spec_run import (
     LANE,
     MIB,
     SPEC_APPROVAL,
+    FUSION_CHOICES,
     FileSizeError,
+    FusionUnavailableError,
     SpecRequest,
     _excerpt,
     generated_spec_target,
@@ -70,6 +72,10 @@ _ADVICE = {
     "github_permissions": "Check the GitHub token's repository access, then resume.",
     "merge_policy": "Review repository rules. If a draft exists, open it in GitHub for review.",
     "paused": "Allow spec runs before resuming.",
+    "fusion_unavailable": (
+        "Copilot Fusion is not available for this session. Prepare a new run that chooses a"
+        " named model for it."
+    ),
     "unknown_usage": "Record verified usage or queue a linked replacement. Raising the budget does not clear this block.",
     "incomplete_call": "Wait if another controller is still running. Otherwise reconcile the call or queue a linked replacement.",
 }
@@ -100,6 +106,8 @@ def explain_failure(error: BaseException) -> tuple[str, str]:
         return error.limit_name, operator_excerpt(str(error))
     if isinstance(error, FileSizeError):
         return "file_size", operator_excerpt(str(error))
+    if isinstance(error, FusionUnavailableError):
+        return "fusion_unavailable", operator_excerpt(str(error))
     if isinstance(error, (PilotError, HarnessPluginError, ValueError, OSError, sqlite3.Error)):
         reason = operator_excerpt(str(error))
         if reason.startswith("Base branch advanced"):
@@ -345,6 +353,20 @@ class MissionControl:
             "agent": request.agent,
             "session_agent": state.spec_activity.get("actor"),
             "configured_model": request.model or board.model,
+            "sessions": [
+                {
+                    "role": role,
+                    "chosen": request.model_for(role) or board.model or "",
+                    "requested": state.spec_activity.get(f"requested_model:{role}"),
+                    "confirmed": state.spec_activity.get(f"model:{role}"),
+                }
+                for role, used in (
+                    ("spec", bool(request.prompt)),
+                    ("implement", True),
+                    ("review", request.auto_review),
+                )
+                if used
+            ],
             "requested_model": state.spec_activity.get("requested_model"),
             "confirmed_model": state.spec_activity.get("model"),
             "subagent": state.spec_activity.get("agent"),
@@ -356,7 +378,7 @@ class MissionControl:
             and not terminal
             and not approval
             and not usage_error
-            and code not in {"stale_base", "file_size"}
+            and code not in {"stale_base", "file_size", "fusion_unavailable"}
             and (enabled or publication_uncertain)
             and (not pr or (request.auto_merge and status not in {"published", "awaiting_merge"})),
             "file_block": (
@@ -376,7 +398,7 @@ class MissionControl:
                 (status == "cancelled" and cancellation_reason is None)
                 or (bool(usage_error) and not terminal)
             ),
-            "new_run": code == "stale_base" or status == "rejected",
+            "new_run": code in {"stale_base", "fusion_unavailable"} or status == "rejected",
             "cancel": not terminal and not busy and cancellation_reason is None,
             "reservations": (
                 list(state.unknown_usage_reasons) if usage_error and not terminal else []
@@ -648,16 +670,25 @@ class MissionControl:
                 else ", ".join(names)
             ),
         )
-        model = fields.get("model") or board.model
-        check(
-            "Model",
-            "detected" if model in board.models else "unverified",
-            (
-                f"{model} appears in the SDK model list."
-                if model in board.models
-                else "Model access is confirmed only when Copilot starts the session."
-            ),
-        )
+        for role, key, used in (
+            ("Spec", "spec_model", authoring),
+            ("Implement", "model", True),
+            ("Review", "review_model", review),
+        ):
+            if not used:
+                continue
+            model = fields.get(key) or fields.get("model") or board.model or ""
+            if model in FUSION_CHOICES:
+                state, detail = "unverified", (
+                    f"Copilot Fusion ({model.partition(':')[2]}) routes each turn; access is"
+                    " confirmed when Copilot starts the session."
+                )
+            elif model in board.models:
+                state, detail = "detected", f"{model} appears in the SDK model list."
+            else:
+                state = "unverified"
+                detail = "Model access is confirmed only when Copilot starts the session."
+            check(f"{role} model", state, detail)
         if authoring:
             try:
                 path = generated_spec_target(

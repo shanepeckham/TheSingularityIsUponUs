@@ -573,7 +573,20 @@ def parse_verdict(text: str) -> str:
     return found[-1].capitalize() if found else "Iterate"
 
 
-def _record_sdk_activity(ledger: RunLedger, event: "SessionEvent") -> None:
+FUSION = "fusion"
+FUSION_TIERS = ("standard", "high", "max")
+FUSION_CHOICES = tuple(f"{FUSION}:{tier}" for tier in FUSION_TIERS)
+# Fusion sessions report these routing labels around the routed model's turns.
+_ROUTING_LABELS = frozenset({FUSION, "auto"})
+
+
+class FusionUnavailableError(PilotError):
+    """Copilot Fusion could not start a session; a named model is needed."""
+
+
+def _record_sdk_activity(
+    ledger: RunLedger, event: "SessionEvent", role: str | None = None
+) -> None:
     # SDK 1.x event data is typed per event, so absent fields must not raise.
     kind, data = event.type.value, event.data
     field = {
@@ -582,8 +595,10 @@ def _record_sdk_activity(ledger: RunLedger, event: "SessionEvent") -> None:
         "assistant.usage": "model",
     }.get(kind)
     model = getattr(data, field, None) if field else None
-    if isinstance(model, str) and model.strip():
+    if isinstance(model, str) and model.strip() and model.strip().lower() not in _ROUTING_LABELS:
         ledger.record_spec_activity("model", model)
+        if role:
+            ledger.record_spec_activity(f"model:{role}", model)
     action = {
         "subagent.started": "Started",
         "subagent.completed": "Completed",
@@ -768,9 +783,11 @@ class CopilotAgent:
         timeout: float = 3600,
         agent: str | None = None,
         activity: str | None = None,
+        role: str = "implement",
     ) -> None:
         self.plugin_path = plugin_path
         self.model = model
+        self.role = role
         self.timeout = timeout
         self.agent = agent
         self.activity = activity or f"Running {agent or 'DAH RPI'} in Copilot"
@@ -781,9 +798,14 @@ class CopilotAgent:
         options: dict[str, object] = {"working_directory": str(workspace)}
         budget.ledger.record_spec_activity("step", "Starting Copilot session")
         budget.ledger.record_spec_activity("actor", self.agent or "Default Copilot agent")
+        tier = None
         if self.model:
             options["model"] = self.model
+            if self.model in FUSION_CHOICES:
+                # Fusion is chosen as a model; its tier is set on the session (SDK 1.0.35).
+                options["model"], tier = FUSION, self.model.partition(":")[2]
             budget.ledger.record_spec_activity("requested_model", self.model)
+            budget.ledger.record_spec_activity(f"requested_model:{self.role}", self.model)
         if self.plugin_path is not None:
             plugin = load_plugin(self.plugin_path)
             options.update(plugin.session_options(self.agent))
@@ -797,14 +819,24 @@ class CopilotAgent:
         client = _copilot_client()
         try:
             await _start(client)
-            session: Any = await client.create_session(**options, **session_permissions())
             try:
+                session: Any = await client.create_session(**options, **session_permissions())
+            except Exception as error:
+                if tier is None:
+                    raise
+                raise _fusion_unavailable(tier, error) from error
+            try:
+                if tier is not None:
+                    try:
+                        await session.set_fusion_tier(tier)
+                    except Exception as error:
+                        raise _fusion_unavailable(tier, error) from error
                 transcript = Transcript(
                     workspace.parent / TRANSCRIPT_NAME, workspace, budget.ledger
                 )
 
                 def observe(event: "SessionEvent") -> None:
-                    _record_sdk_activity(budget.ledger, event)
+                    _record_sdk_activity(budget.ledger, event, self.role)
                     transcript.record(event)
 
                 unsubscribe = session.on(observe)
@@ -821,6 +853,13 @@ class CopilotAgent:
         return str(getattr(data, "content", data) or "")
 
 
+def _fusion_unavailable(tier: str, error: Exception) -> FusionUnavailableError:
+    return FusionUnavailableError(
+        f"Copilot Fusion ({tier}) could not start this session: {_excerpt(str(error), 300)}. "
+        "Choose a named model for this session and queue the spec again."
+    )
+
+
 def copilot_factory(default_plugin: Path | None, default_model: str | None) -> AgentFactory:
     """Build per-run Copilot agents from each request's plugin, agent and model."""
 
@@ -835,6 +874,7 @@ def copilot_factory(default_plugin: Path | None, default_model: str | None) -> A
             model=request.model_for(role) or default_model,
             agent=name,
             activity=activity,
+            role=role,
         )
 
     return build
@@ -987,6 +1027,8 @@ class SpecRun:
         for label, value in models:
             if value and not _NAME.fullmatch(value):
                 raise PilotError(f"Invalid {label} name {value!r}")
+            if value.startswith(FUSION) and value not in FUSION_CHOICES:
+                raise PilotError(f"Choose Copilot Fusion as one of {', '.join(FUSION_CHOICES)}")
         if prompt:
             names.append(("spec agent", spec_agent))
         for label, value in names:

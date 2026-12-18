@@ -170,6 +170,74 @@ def test_sdk_activity_records_model_and_subagent_but_not_message_content(tmp_pat
     assert not ledger.restore().spec_activity
 
 
+def test_fusion_session_records_routed_model_not_routing_label_per_session(tmp_path):
+    ledger = RunLedger("spec", directory=tmp_path)
+
+    def event(kind, **data):
+        return SimpleNamespace(type=SimpleNamespace(value=kind), data=SimpleNamespace(**data))
+
+    for item in (
+        event("session.start", selected_model="fusion"),
+        event("assistant.usage", model="gpt-6-luna"),
+        event("session.model_change", new_model="auto"),
+    ):
+        _record_sdk_activity(ledger, item, "spec")
+    ledger.record_iteration_start()
+    _record_sdk_activity(ledger, event("assistant.usage", model="claude-x"), "implement")
+
+    activity = ledger.restore().spec_activity
+    assert activity == {"model:spec": "gpt-6-luna", "model:implement": "claude-x", "model": "claude-x"}
+
+
+class _FusionSession:
+    def __init__(self, calls, fail=False):
+        self.calls, self.fail = calls, fail
+
+    async def set_fusion_tier(self, tier):
+        self.calls.append(("tier", tier))
+        if self.fail:
+            raise RuntimeError("Fusion is not enabled for this account")
+
+    def on(self, observe):
+        return lambda: None
+
+    async def disconnect(self):
+        self.calls.append(("disconnect",))
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_fusion_choice_starts_on_fusion_and_sets_tier_before_the_first_prompt(
+    tmp_path, monkeypatch, fail
+):
+    from copilot import CopilotClient
+
+    calls = []
+
+    async def create_session(self, **options):
+        calls.append(("create", options["model"]))
+        return _FusionSession(calls, fail)
+
+    monkeypatch.setattr(CopilotClient, "start", AsyncMock())
+    monkeypatch.setattr(CopilotClient, "stop", AsyncMock())
+    monkeypatch.setattr(CopilotClient, "create_session", create_session)
+    budget = AsyncMock()
+    budget.ledger = RunLedger("spec", directory=tmp_path)
+    budget.send_and_wait.side_effect = lambda *args, **kwargs: calls.append(("prompt",)) or "done"
+    agent = CopilotAgent(None, model="fusion:max", role="review")
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+
+    if fail:
+        with pytest.raises(spec_run.FusionUnavailableError, match="Copilot Fusion .max.") as error:
+            asyncio.run(agent(workspace, "go", budget))
+        assert "Choose a named model" in str(error.value)
+        assert calls == [("create", "fusion"), ("tier", "max"), ("disconnect",)]
+    else:
+        asyncio.run(agent(workspace, "go", budget))
+        assert calls == [("create", "fusion"), ("tier", "max"), ("prompt",), ("disconnect",)]
+    assert budget.ledger.restore().spec_activity["requested_model:review"] == "fusion:max"
+
+
 def test_spec_client_honours_cli_override_and_cleans_up_failed_handshake(
     tmp_path, monkeypatch
 ):

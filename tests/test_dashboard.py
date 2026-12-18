@@ -1153,3 +1153,29 @@ def test_given_file_over_the_ceiling_or_irregular_then_no_raise_limit_is_offered
     assert run["raise_limit"] is None and not run["resume"]
     assert "link is a symlink" in run["reason"]
     assert "regular files of at most 10 MiB" in run["next_action"]
+
+
+def test_given_fusion_session_fails_then_run_names_fusion_and_shows_session_models(operator):
+    from release_flow.dashboard_api import explain_failure
+    from release_flow.spec_run import FusionUnavailableError
+
+    dashboard, request = operator
+    item = _queue_spec(dashboard)
+    attempt = dashboard.backlog.start_dashboard_attempt(
+        item.run_id, quota=1, minutes=10, premium=5
+    )
+    ledger = RunLedger(item.run_id, directory=dashboard.backlog.directory)
+    ledger.record_spec_activity("requested_model:implement", "fusion:high")
+    ledger.record_spec_activity("model:implement", "gpt-6-luna")
+    code, message = explain_failure(
+        FusionUnavailableError("Copilot Fusion (high) could not start this session")
+    )
+    dashboard.backlog.finish_dashboard_attempt(item.run_id, attempt, code=code, message=message)
+    assert request("/api/spec/enable", {"csrf": dashboard.token})[0] == 200
+
+    run = json.loads(request(f"/api/runs/{item.run_id}")[1])
+    assert run["status"] == "blocked" and "Copilot Fusion" in run["reason"]
+    assert "named model" in run["next_action"] and run["new_run"] and not run["resume"]
+    assert run["sessions"] == [
+        {"role": "implement", "chosen": "", "requested": "fusion:high", "confirmed": "gpt-6-luna"}
+    ]

@@ -38,7 +38,12 @@ _EVENT_TYPES = {
     "file_check",
 }
 FILE_TYPES = frozenset({"file", "symlink", "submodule", "special file"})
-SPEC_ACTIVITY_KINDS = frozenset({"step", "requested_model", "model", "agent", "phase", "actor"})
+SESSION_ROLES = ("spec", "implement", "review")
+# Role-scoped model kinds ("model:spec") survive iteration starts so every session stays visible.
+SPEC_ACTIVITY_KINDS = frozenset(
+    {"step", "requested_model", "model", "agent", "phase", "actor"}
+    | {f"{kind}:{role}" for kind in ("requested_model", "model") for role in SESSION_ROLES}
+)
 ONBOARDING_STAGES = frozenset(
     {"assessment", "loop_start", "onboarding", "backlog", "cycle_start",
      "delivery", "reassessment", "stop"}
@@ -516,7 +521,7 @@ class RunLedger:
         for event in self._events:
             if event.event_type == "iteration_started":
                 iteration_count += 1
-                spec_activity.clear()
+                spec_activity = {k: v for k, v in spec_activity.items() if ":" in k}
                 recent_spec_activity.clear()
             elif event.event_type == "onboarding":
                 onboarding.append(

@@ -290,6 +290,13 @@ function renderOverview(view) {
 }
 
 const MIB = 1024 * 1024;
+const sessionNames = { spec: "Spec", implement: "Implement", review: "Review" };
+
+function modelName(model) {
+  if (!model) return "Copilot default";
+  const [name, tier] = model.split(":");
+  return name === "fusion" && tier ? `Copilot Fusion (${tier})` : model;
+}
 
 function formatBytes(size) {
   if (size < 1024) return `${size} bytes`;
@@ -484,14 +491,14 @@ function renderWorkspace(run) {
     run.next_action ? node("p", { class: "muted" }, run.next_action) : node("span"),
     runActions(run, true),
   ]);
-  update($("agents"), [run.session_agent, run.step, run.configured_model, run.requested_model,
-    run.confirmed_model, run.subagent, run.activity], () => [
+  update($("agents"), [run.session_agent, run.step, run.sessions, run.subagent, run.activity], () => [
     definitions([
       ["Implementing agent", run.agent], ["Last session agent", run.session_agent],
       ...(run.spec_agent ? [["Spec writer", run.spec_agent]] : []),
       ...(run.reviewer ? [["Review agent", run.reviewer]] : []),
-      ["Configured model", run.configured_model || "Copilot default"], ["Requested model", run.requested_model],
-      ["Latest confirmed model", run.confirmed_model], ["Latest subagent event", run.subagent],
+      ...run.sessions.map((session) => [`${sessionNames[session.role]} model`,
+        `${modelName(session.chosen)} → ${session.confirmed ? `answered by ${session.confirmed}` : "not answered yet"}`]),
+      ["Latest subagent event", run.subagent],
     ]),
     node("details", { class: "section" }, node("summary", {}, "Recent controller activity"),
       node("ul", {}, (run.activity.length ? run.activity : ["No activity recorded."]).map((step) => node("li", {}, step)))),
