@@ -10,3 +10,6 @@
 
 ## 2026-12-18 T-002
 - Change: `BudgetConfig.max_file_mib` (default 1, ceiling 10) drives the file gate; each attempt stores `file_mib`; the ledger records the latest `file_check` (limit and refused files) instead of an immutable checkpoint. Checks: dashboard API test rejects 11 MiB and round-trips 5 MiB; legacy limits read 1 MiB; full suite 342 passed. Deviation: file block moved from checkpoint to a `file_check` ledger event because checkpoints cannot change between attempts.
+
+## 2026-12-18 T-003
+- Change: when the last stop was the file gate (latest `file_check` refused files, or a pre-change attempt message), resume re-checks and re-tests the saved workspace without a new agent call or iteration. Checks: `test_raised_file_limit_rechecks_saved_work_without_calling_the_agent_again` and `test_run_blocked_before_file_checks_were_recorded_reuses_its_saved_work` passed; full suite 344 passed. Run `8aa2c00a…` meets the legacy condition. Deviation: reuse is limited to file-gate stops so test-failure resumes still re-run the agent.

@@ -532,13 +532,51 @@ def test_file_gate_names_every_oversized_or_irregular_file_and_saves_the_block(r
     message = str(raised.value)
     assert "2 changed files cannot be published under the 1 MiB file size limit" in message
     assert "src/model.glb is 1.0 MiB" in message and "src/link is a symlink" in message
-    assert runner.ledger(item).restore().file_check == {
+    check = dict(runner.ledger(item).restore().file_check)
+    assert check.pop("tree")
+    assert check == {
         "limit": 1024 * 1024,
         "files": [
             {"path": "src/link", "bytes": None, "type": "symlink"},
             {"path": "src/model.glb", "bytes": 1024 * 1024 + 1, "type": "file"},
         ],
     }
+
+
+def test_raised_file_limit_rechecks_saved_work_without_calling_the_agent_again(runner):
+    runner.agent = agent_writing({"src/app.py": "VALUE = 2\n", "src/model.glb": "x" * 9656532})
+    item = queue(runner)
+    with pytest.raises(spec_run.FileSizeError, match="9.2 MiB"):
+        runner.run(item.run_id)
+    with pytest.raises(spec_run.FileSizeError):
+        runner.run(item.run_id)
+
+    runner.budget = BudgetConfig(max_issues=0, max_pull_requests=1, max_file_mib=10)
+    assert runner.run(item.run_id) is None
+
+    snapshot = runner.ledger(item).restore()
+    assert len(runner.agent.calls) == 1 and snapshot.iteration_count == 1
+    assert snapshot.file_check["files"] == [] and "approval_pending" in snapshot.checkpoints
+
+
+def test_run_blocked_before_file_checks_were_recorded_reuses_its_saved_work(runner):
+    runner.agent = agent_writing({"src/app.py": "VALUE = 2\n", "src/model.glb": "x" * 9656532})
+    item = queue(runner)
+    with pytest.raises(spec_run.FileSizeError):
+        runner.run(item.run_id)
+    ledger_path = runner.ledger(item).path
+    lines = ledger_path.read_text(encoding="utf-8").splitlines()
+    ledger_path.write_text(
+        "".join(line + "\n" for line in lines if '"file_check"' not in line), encoding="utf-8"
+    )
+    attempt = runner.backlog.start_dashboard_attempt(item.run_id, quota=1, minutes=1, premium=1)
+    runner.backlog.finish_dashboard_attempt(
+        item.run_id, attempt, code="stopped", message="Changes must be regular files of at most 1 MiB"
+    )
+
+    runner.budget = BudgetConfig(max_issues=0, max_pull_requests=1, max_file_mib=10)
+    assert runner.run(item.run_id) is None
+    assert len(runner.agent.calls) == 1
 
 
 def test_out_of_scope_or_protected_change_blocks_publication(runner):

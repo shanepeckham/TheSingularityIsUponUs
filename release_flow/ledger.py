@@ -118,7 +118,7 @@ class LedgerSnapshot:
     recent_spec_activity: tuple[str, ...] = ()
     onboarding: tuple[OnboardingRecord, ...] = ()
     file_check: dict[str, object] | None = None
-    """Latest publication file check: its byte limit and the files it refused."""
+    """Latest publication file check: the tree, its byte limit and the files it refused."""
 
     @property
     def issue_count(self) -> int:
@@ -456,9 +456,9 @@ class RunLedger:
             elif existing != value:
                 raise ValueError(f"Run checkpoint {name!r} cannot change")
 
-    def record_file_check(self, limit: int, files: list[dict[str, object]]) -> None:
+    def record_file_check(self, tree: str, limit: int, files: list[dict[str, object]]) -> None:
         """Record the latest publication file check; an empty list means it passed."""
-        payload = {"limit": limit, "files": files}
+        payload = {"tree": tree, "limit": limit, "files": files}
         if not _is_file_check(payload):
             raise ValueError("Invalid file check")
         self._append("file_check", payload)
@@ -887,7 +887,7 @@ def _validate_payload(
         "harness_load_failed": {"plugin_path", "reason"},
         "spec_activity": {"kind", "label"},
         "onboarding": {"stage", "cycle", "items"},
-        "file_check": {"limit", "files"},
+        "file_check": {"tree", "limit", "files"},
     }[event_type]
     if event_type == "onboarding" and "invocation" in payload:
         expected_fields.add("invocation")
@@ -1099,7 +1099,8 @@ def _payload_bool(payload: dict[str, object], name: str) -> bool:
 def _is_file_check(payload: Mapping[str, object]) -> bool:
     files = payload["files"]
     return (
-        type(payload["limit"]) is int
+        _is_nonempty_text(payload["tree"])
+        and type(payload["limit"]) is int
         and payload["limit"] > 0  # type: ignore[operator]
         and isinstance(files, list)
         and all(

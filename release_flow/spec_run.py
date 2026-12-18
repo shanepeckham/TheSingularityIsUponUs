@@ -51,6 +51,7 @@ _SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\Z")
 _MAX_SPEC_BYTES = 256 * 1024
 _MAX_FILES = 200
 _MIB = 1024 * 1024
+_LEGACY_FILE_BLOCK = "Changes must be regular files of at most"
 TRANSCRIPT_NAME = "transcript.jsonl"
 # Changes here could weaken the review and CI gates that guard every merge.
 DENIED_PATHS = (
@@ -1219,14 +1220,20 @@ class SpecRun:
                     raise PilotError("Base branch advanced; enqueue the spec again")
                 if request.auto_merge:
                     self._require_merge_permitted(ledger)
-                generated = bool(request.prompt)
-                if generated:
-                    if not self._spec_ready(item, request, ledger, budget):
-                        return None
-                    self._require_enabled()
-                budget.begin_iteration()
-                ledger.record_checkpoint("spec", item.path)
-                candidate = self._prepare(item, budget, generated=generated)
+                saved = self._file_blocked_workspace(item, ledger)
+                if saved is not None:
+                    # Only the file gate failed, so re-check the saved work, not the agent.
+                    ledger.record_spec_activity("step", "Re-checking saved implementation")
+                    candidate = self._test_candidate(item, request, saved, budget)
+                else:
+                    generated = bool(request.prompt)
+                    if generated:
+                        if not self._spec_ready(item, request, ledger, budget):
+                            return None
+                        self._require_enabled()
+                    budget.begin_iteration()
+                    ledger.record_checkpoint("spec", item.path)
+                    candidate = self._prepare(item, budget, generated=generated)
                 ledger.record_checkpoint("candidate", json.dumps(asdict(candidate), sort_keys=True))
             if request.auto_review and "review" not in ledger.restore().checkpoints:
                 self._review(item, request, candidate, budget)
@@ -1443,7 +1450,31 @@ class SpecRun:
         prompt = build_prompt(self.repo.full_name, item, request)
         summary = asyncio.run(agent(workspace, prompt, budget))
         budget.ledger.record_checkpoint("agent_summary", summary[-4000:])
+        return self._test_candidate(item, request, workspace, budget)
 
+    def _file_blocked_workspace(self, item: WorkItem, ledger: RunLedger) -> Path | None:
+        """Return the saved workspace when the last attempt stopped only at the file gate."""
+        workspace = self.workspace(item.run_id) / "work"
+        state = ledger.restore()
+        check = state.file_check
+        if check is not None:
+            if not check["files"]:
+                return None
+            if not workspace.is_dir() or self._snapshot_tree(workspace) != check["tree"]:
+                raise PilotError(
+                    "Saved workspace no longer matches the file-blocked candidate; queue the spec"
+                    " again"
+                )
+            return workspace
+        attempt = self.backlog.dashboard_attempt(item.run_id)
+        legacy = attempt is not None and attempt.message.startswith(_LEGACY_FILE_BLOCK)
+        if legacy and "agent_summary" in state.checkpoints and workspace.is_dir():
+            return workspace  # Blocked before file checks were recorded (DEC-007).
+        return None
+
+    def _test_candidate(
+        self, item: WorkItem, request: SpecRequest, workspace: Path, budget: BudgetManager
+    ) -> SpecCandidate:
         budget.ledger.record_spec_activity("step", "Checking candidate paths")
         candidate = self._candidate(item, request, workspace, budget.ledger)
         budget.ledger.record_spec_activity("step", "Running validation command")
@@ -1595,7 +1626,7 @@ class SpecRun:
                         "type": "file" if regular else _ENTRY_TYPES.get(mode, "special file"),
                     }
                 )
-        ledger.record_file_check(limit, failing)
+        ledger.record_file_check(tree, limit, failing)
         if failing:
             raise FileSizeError(FileBlock(limit, tuple(failing)))
         return SpecCandidate(item.base_sha, tree, tuple(changes))
