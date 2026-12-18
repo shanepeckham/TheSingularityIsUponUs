@@ -50,8 +50,8 @@ _SHA = re.compile(r"[0-9a-f]{40}\Z")
 _SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\Z")
 _MAX_SPEC_BYTES = 256 * 1024
 _MAX_FILES = 200
-_MIB = 1024 * 1024
-_LEGACY_FILE_BLOCK = "Changes must be regular files of at most"
+MIB = 1024 * 1024
+LEGACY_FILE_BLOCK = "Changes must be regular files of at most"
 TRANSCRIPT_NAME = "transcript.jsonl"
 # Changes here could weaken the review and CI gates that guard every merge.
 DENIED_PATHS = (
@@ -180,6 +180,50 @@ class FileBlock:
             f"{count} changed {noun} cannot be published under the "
             f"{format_bytes(self.limit)} file size limit: " + "; ".join(parts)
         )
+
+
+def _workspace_git(workspace: Path, *args: str, timeout: float = 60) -> str:
+    env = _isolated_environment(workspace.parent / "home")
+    return _run(
+        workspace, ("git", "-c", f"core.hooksPath={os.devnull}", *args), env=env, timeout=timeout
+    )
+
+
+def _tree_entries(
+    workspace: Path, tree: str, paths: "list[str] | tuple[str, ...]", *flags: str
+) -> list[str]:
+    output = _workspace_git(workspace, "ls-tree", "-r", "-z", *flags, tree, "--", *paths)
+    return [entry for entry in output.split("\0") if entry]
+
+
+def refused_files(
+    workspace: Path, tree: str, paths: "list[str] | tuple[str, ...]", limit: int
+) -> list[dict[str, object]]:
+    """List changed entries that are not regular files or exceed ``limit`` bytes."""
+    failing: list[dict[str, object]] = []
+    for entry in _tree_entries(workspace, tree, paths, "-l"):
+        meta, path = entry.split("\t", 1)
+        mode, kind, _, size = meta.split()
+        regular = mode in {"100644", "100755"} and kind == "blob"
+        if not regular or int(size) > limit:
+            failing.append(
+                {
+                    "path": path,
+                    "bytes": int(size) if regular else None,
+                    "type": "file" if regular else _ENTRY_TYPES.get(mode, "special file"),
+                }
+            )
+    return failing
+
+
+def saved_file_block(workspace: Path, base_sha: str, limit: int) -> FileBlock | None:
+    """Rebuild the file gate's verdict for a saved workspace from its staged index."""
+    tree = _workspace_git(workspace, "write-tree")
+    changes = _workspace_git(
+        workspace, "diff", "-z", "--name-only", "--no-renames", base_sha, tree
+    ).split("\0")
+    failing = refused_files(workspace, tree, [path for path in changes if path], limit)
+    return FileBlock(limit, tuple(failing)) if failing else None
 
 
 class FileSizeError(PilotError):
@@ -1407,19 +1451,12 @@ class SpecRun:
         ledger.record_spec_activity("step", f"PR #{number} merged")
 
     def _git(self, workspace: Path, *args: str, timeout: float = 60) -> str:
-        env = _isolated_environment(workspace.parent / "home")
-        return _run(
-            workspace,
-            ("git", "-c", f"core.hooksPath={os.devnull}", *args),
-            env=env,
-            timeout=timeout,
-        )
+        return _workspace_git(workspace, *args, timeout=timeout)
 
     def _tree_entries(
         self, workspace: Path, tree: str, paths: "list[str] | tuple[str, ...]", *flags: str
     ) -> list[str]:
-        output = self._git(workspace, "ls-tree", "-r", "-z", *flags, tree, "--", *paths)
-        return [entry for entry in output.split("\0") if entry]
+        return _tree_entries(workspace, tree, paths, *flags)
 
     def _snapshot_tree(self, workspace: Path) -> str:
         self._git(workspace, "add", "--all")
@@ -1467,7 +1504,7 @@ class SpecRun:
                 )
             return workspace
         attempt = self.backlog.dashboard_attempt(item.run_id)
-        legacy = attempt is not None and attempt.message.startswith(_LEGACY_FILE_BLOCK)
+        legacy = attempt is not None and attempt.message.startswith(LEGACY_FILE_BLOCK)
         if legacy and "agent_summary" in state.checkpoints and workspace.is_dir():
             return workspace  # Blocked before file checks were recorded (DEC-007).
         return None
@@ -1612,20 +1649,8 @@ class SpecRun:
                 "Read the agent summary for its blocker, or queue a spec that can be "
                 "implemented in code"
             )
-        limit = self.budget.max_file_mib * _MIB
-        failing = []
-        for entry in self._tree_entries(workspace, tree, changes, "-l"):
-            meta, path = entry.split("\t", 1)
-            mode, kind, _, size = meta.split()
-            regular = mode in {"100644", "100755"} and kind == "blob"
-            if not regular or int(size) > limit:
-                failing.append(
-                    {
-                        "path": path,
-                        "bytes": int(size) if regular else None,
-                        "type": "file" if regular else _ENTRY_TYPES.get(mode, "special file"),
-                    }
-                )
+        limit = self.budget.max_file_mib * MIB
+        failing = refused_files(workspace, tree, changes, limit)
         ledger.record_file_check(tree, limit, failing)
         if failing:
             raise FileSizeError(FileBlock(limit, tuple(failing)))

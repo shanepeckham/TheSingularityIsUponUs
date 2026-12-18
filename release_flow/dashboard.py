@@ -34,7 +34,10 @@ from .spec_run import (
     DEFAULT_REVIEWER,
     DEFAULT_SPEC_AGENT,
     GENERATED_SPEC_NAME,
+    LEGACY_FILE_BLOCK,
+    MIB,
     SPEC_APPROVAL,
+    FileBlock,
     SpecRequest,
     SpecRun,
     cancel_spec_run,
@@ -44,6 +47,7 @@ from .spec_run import (
     list_specs,
     read_transcript,
     resolve_spec,
+    saved_file_block,
     spec_cancellation_reason,
     spec_slug,
 )
@@ -389,6 +393,7 @@ class Dashboard:
         self.lock = Lock()
         self.pause_revision = 0
         self.jobs: dict[str, tuple[str, Future[str]]] = {}
+        self.legacy_blocks: dict[tuple[str, int], FileBlock | None] = {}
 
     @contextmanager
     def github(self) -> Iterator[Github]:
@@ -505,6 +510,9 @@ class Dashboard:
                 raise PilotError("This run has been superseded; use its replacement.")
             if item.retry_of and not fields.get("premium", "").strip():
                 raise PilotError("Enter a new premium request budget for the replacement run.")
+            previous = self.backlog.dashboard_attempt(run_id)
+            if not is_docs and previous and not fields.get("file_mib"):
+                fields = {**fields, "file_mib": str(previous.file_mib)}
             budget = self.run_budget(fields)
             if any(not future.done() for _, future in self.jobs.values()):
                 raise PilotError("A run is already active. Pause or wait for it to finish.")
@@ -527,6 +535,13 @@ class Dashboard:
                     )
                     if error:
                         raise error
+                    block = self.file_block(item, snapshot)
+                    if block and budget.max_file_mib * MIB <= block.limit:
+                        raise PilotError(
+                            "This run stopped at the file size limit. Raise the limit above "
+                            f"{block.limit // MIB} MiB to resume, or remove the file and queue"
+                            " the spec again."
+                        )
             attempt_id = self.backlog.start_dashboard_attempt(
                 run_id,
                 quota=budget.max_pull_requests,
@@ -768,6 +783,32 @@ class Dashboard:
             {"name": name, "state": status, "label": _STAGE_LABELS[status]}
             for name, status in zip(stage_names(generated), states, strict=True)
         ], note
+
+    def file_block(self, item: WorkItem, state: LedgerSnapshot) -> FileBlock | None:
+        """Return the file gate block behind the run's latest failed attempt, if any."""
+        attempt = self.backlog.dashboard_attempt(item.run_id)
+        if attempt is None or attempt.state != "failed":
+            return None
+        check = state.file_check
+        if check is not None:
+            files = tuple(dict(entry) for entry in check["files"])
+            return FileBlock(int(check["limit"]), files) if files else None
+        if not attempt.message.startswith(LEGACY_FILE_BLOCK):
+            return None
+        # Blocked before file checks were recorded: rebuild the list from the saved index once.
+        key = (item.run_id, attempt.file_mib)
+        if key not in self.legacy_blocks:
+            workspace = self.backlog.directory / "spec-runs" / item.run_id / "work"
+            try:
+                block = (
+                    saved_file_block(workspace, item.base_sha, attempt.file_mib * MIB)
+                    if workspace.is_dir()
+                    else None
+                )
+            except (OSError, PilotError):
+                block = None
+            self.legacy_blocks[key] = block
+        return self.legacy_blocks[key]
 
     def spec_usage_block(
         self, state: LedgerSnapshot, request: SpecRequest

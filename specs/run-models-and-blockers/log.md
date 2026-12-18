@@ -13,3 +13,6 @@
 
 ## 2026-12-18 T-003
 - Change: when the last stop was the file gate (latest `file_check` refused files, or a pre-change attempt message), resume re-checks and re-tests the saved workspace without a new agent call or iteration. Checks: `test_raised_file_limit_rechecks_saved_work_without_calling_the_agent_again` and `test_run_blocked_before_file_checks_were_recorded_reuses_its_saved_work` passed; full suite 344 passed. Run `8aa2c00a…` meets the legacy condition. Deviation: reuse is limited to file-gate stops so test-failure resumes still re-run the agent.
+
+## 2026-12-18 T-004
+- Change: run summaries return `file_block` (files, sizes, limit) and `raise_limit` (smallest whole MiB that fits, up to 10). Advice says to remove or shrink the files, or raise the limit. `resume` is false for file-size blocks. `schedule` refuses a resume that keeps the blocked limit and carries the previous attempt's limit forward when none is given. Legacy blocks are rebuilt once from the saved index (`saved_file_block`) and cached. Checks: 2 new dashboard tests failed first and then passed; full suite 346 passed. Run `8aa2c00a…` now reports the 9.2 MiB `.glb` and offers 10 MiB.

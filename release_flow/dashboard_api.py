@@ -17,6 +17,7 @@ from github import GithubException
 
 from .backlog import CANCELLED, WorkItem
 from .budget import BudgetLimitError
+from .config import MAX_FILE_MIB
 from .harness import (
     DEFAULT_HARNESS,
     HARNESS_ADAPTERS,
@@ -34,6 +35,7 @@ from .spec_run import (
     DEFAULT_SPEC_AGENT,
     GENERATED_SPEC_NAME,
     LANE,
+    MIB,
     SPEC_APPROVAL,
     FileSizeError,
     SpecRequest,
@@ -281,12 +283,29 @@ class MissionControl:
         elif state.iteration_count or state.spec_activity:
             status, reason = "interrupted", "Execution was recorded, but no worker is active here."
             next_action = "Confirm no other controller is running before resuming."
+        block = board.file_block(item, state) if status == "blocked" else None
+        raise_limit = None
+        if block:
+            code, reason = "file_size", block.describe()
+            regular = all(entry["type"] == "file" for entry in block.files)
+            largest = max((int(entry["bytes"] or 0) for entry in block.files), default=0)
+            if regular and largest <= MAX_FILE_MIB * MIB:
+                raise_limit = max(-(-largest // MIB), block.limit // MIB + 1)
         if code:
             next_action = _ADVICE.get(
                 code, "Inspect the saved evidence, then resolve the issue before resuming."
             )
             if code.startswith("max_"):
                 next_action = "Review consumption and configured limits before resuming."
+            if code == "file_size":
+                next_action = (
+                    "Remove or shrink the listed files and queue the spec again"
+                    + (
+                        f", or raise this run's file size limit to {raise_limit} MiB and resume."
+                        if raise_limit
+                        else f". Files must be regular files of at most {MAX_FILE_MIB} MiB."
+                    )
+                )
         stages, stage_note = board.spec_stages(
             state,
             generated=bool(request.prompt),
@@ -337,9 +356,19 @@ class MissionControl:
             and not terminal
             and not approval
             and not usage_error
-            and code != "stale_base"
+            and code not in {"stale_base", "file_size"}
             and (enabled or publication_uncertain)
             and (not pr or (request.auto_merge and status not in {"published", "awaiting_merge"})),
+            "file_block": (
+                {"limit": block.limit, "files": [dict(entry) for entry in block.files]}
+                if block
+                else None
+            ),
+            "raise_limit": (
+                {"file_mib": raise_limit, "max": MAX_FILE_MIB}
+                if raise_limit and not busy and enabled
+                else None
+            ),
             "reconcile": publication_uncertain,
             "resubmit": not busy
             and not replacement

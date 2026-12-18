@@ -1093,3 +1093,63 @@ def test_given_auto_merge_preflight_when_policy_blocks_then_reports_without_writ
     assert checks["GitHub write access"]["state"] == "unverified"
     runner.enqueue.assert_not_called()
     runner.run.assert_not_called()
+
+
+def _file_blocked(dashboard: Dashboard, files: list[dict[str, object]]) -> WorkItem:
+    item = _queue_spec(dashboard)
+    attempt = dashboard.backlog.start_dashboard_attempt(
+        item.run_id, quota=1, minutes=10, premium=5, file_mib=1
+    )
+    ledger = RunLedger(item.run_id, directory=dashboard.backlog.directory)
+    ledger.record_file_check("a" * 40, 1024 * 1024, files)
+    dashboard.backlog.finish_dashboard_attempt(
+        item.run_id, attempt, code="file_size", message="1 changed file cannot be published"
+    )
+    return item
+
+
+def test_given_size_blocked_run_then_lists_files_and_resumes_only_with_a_raised_limit(
+    operator, monkeypatch
+):
+    dashboard, request = operator
+    asset = "src/assets/model.glb"
+    item = _file_blocked(dashboard, [{"path": asset, "bytes": 9656532, "type": "file"}])
+    limits = []
+    monkeypatch.setattr(
+        dashboard, "run_spec", lambda run_id, budget: limits.append(budget.max_file_mib) or "ok"
+    )
+    assert request("/api/spec/enable", {"csrf": dashboard.token})[0] == 200
+
+    run = json.loads(request(f"/api/runs/{item.run_id}")[1])
+    assert run["status"] == "blocked"
+    assert run["file_block"] == {
+        "limit": 1024 * 1024,
+        "files": [{"path": asset, "bytes": 9656532, "type": "file"}],
+    }
+    assert f"{asset} is 9.2 MiB" in run["reason"] and "1 MiB" in run["reason"]
+    assert "Remove or shrink" in run["next_action"] and "to 10 MiB" in run["next_action"]
+    assert not run["resume"] and run["raise_limit"] == {"file_mib": 10, "max": 10}
+
+    fields = {"csrf": dashboard.token, "run_id": item.run_id, "quota": "1", "minutes": "10",
+              "premium": "5"}
+    status, body, _ = request("/api/spec/run", fields)
+    assert status == 400 and "Raise the limit above 1 MiB" in body
+    assert request("/api/spec/run", {**fields, "file_mib": "10"})[0] == 200
+    dashboard.worker.submit(lambda: None).result(timeout=2)
+    assert limits == [10]
+
+
+def test_given_file_over_the_ceiling_or_irregular_then_no_raise_limit_is_offered(operator):
+    dashboard, request = operator
+    item = _file_blocked(
+        dashboard,
+        [
+            {"path": "big.bin", "bytes": 10 * 1024 * 1024 + 1, "type": "file"},
+            {"path": "link", "bytes": None, "type": "symlink"},
+        ],
+    )
+    assert request("/api/spec/enable", {"csrf": dashboard.token})[0] == 200
+    run = json.loads(request(f"/api/runs/{item.run_id}")[1])
+    assert run["raise_limit"] is None and not run["resume"]
+    assert "link is a symlink" in run["reason"]
+    assert "regular files of at most 10 MiB" in run["next_action"]
