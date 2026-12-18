@@ -19,7 +19,7 @@ The file gate collects every failing entry against a per-attempt limit and saves
 - [x] T-006 (FR-010, US-002, NFR-003, AC-013, AC-020): Spec, implement, and review sessions each start with their own saved model; legacy requests apply their one model to all 3. Files: `release_flow/spec_run.py`, `release_flow/dashboard.py`, `release_flow/pilot_cli.py`, `tests/test_spec_run.py`. Verify: `.venv/bin/python -m pytest tests/test_spec_run.py tests/test_pilot_cli.py -q`.
 - [x] T-007 (FR-012, FR-014, FR-015, FR-016, AC-015, AC-017, AC-018, AC-019): Fusion sessions start on `fusion` with the tier set before the first prompt; each session records its requested and routed model; a Fusion start failure blocks with named-model advice. Files: `release_flow/spec_run.py`, `release_flow/dashboard_api.py`, `release_flow/web/mission-control.js`, `tests/test_spec_run.py`, `tests/test_dashboard.py`. Verify: `.venv/bin/python -m pytest tests/test_spec_run.py tests/test_dashboard.py -q`. Depends: T-006.
 - [x] T-008 (FR-009, FR-011, FR-013, AC-012, AC-014, AC-016): New run offers 3 model lists with the account's models and Fusion standard, high, and max, preselected to Fusion high. Files: `release_flow/web/index.html`, `release_flow/web/mission-control.js`, `release_flow/dashboard_api.py`, `tests/test_dashboard.py`. Verify: `.venv/bin/python -m pytest tests/test_dashboard.py -q` and a browser check of New run. Depends: T-007.
-- [ ] T-009 (FR-011, FR-013): README documents per-session models, Fusion tiers, and the per-run file size limit. Files: `README.md`. Verify: review. Depends: T-008.
+- [x] T-009 (FR-011, FR-013): README documents per-session models, Fusion tiers, and the per-run file size limit. Files: `README.md`. Verify: review. Depends: T-008.
 
 ## Deferred
 

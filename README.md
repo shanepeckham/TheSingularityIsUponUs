@@ -320,11 +320,16 @@ candidate, then:
 1. Rejects changes outside the allowed paths. The spec folder is always
    allowed. Workflows, `CODEOWNERS`, `.git`, and `.release-flow` are always
    denied.
-2. Runs your test command without a shell or `GITHUB_TOKEN` and requires a
+2. Rejects changed files that are not regular files or that exceed the run's
+   file size limit (default 1 MiB, up to 10 MiB). The run view lists each
+   refused file and its size. When every file fits under 10 MiB, it offers to
+   raise the limit and resume; the resume re-checks the saved candidate without
+   another agent call.
+3. Runs your test command without a shell or `GITHUB_TOKEN` and requires a
    zero exit code.
-3. Waits for your approval of the exact candidate tree, or publishes directly
+4. Waits for your approval of the exact candidate tree, or publishes directly
    in autonomous mode.
-4. Opens one draft PR whose commit carries `Refs: <slug>` and `Run-ID:`
+5. Opens one draft PR whose commit carries `Refs: <slug>` and `Run-ID:`
    trailers.
 
 The source checkout is never modified. By default, merge stays human-owned.
@@ -337,8 +342,15 @@ Each run records its own flow, chosen when it is queued:
   pin a session to one agent, so the controller adds the selected agent's
   instructions to the session's system message. DAH agents get the DAH RPI
   workflow prompt; other agents get a generic implementation prompt.
-- **Model.** Any model ID the Copilot CLI accepts; blank uses `--model` or the
-  SDK default. `pilot spec-models` lists the models for your account.
+- **Models.** Each session (spec, implement, and review) has its own model.
+  Choose **Copilot Fusion** at tier `standard`, `high`, or `max` to let Copilot
+  pick a model for each turn, or choose a named model from your account
+  (`pilot spec-models` lists them). New runs default to Copilot Fusion (high),
+  or to the dashboard's `--model` when one is set. Fusion is experimental in
+  the SDK; the run view shows the model that answered each session. If Fusion
+  cannot start a session, the run stops and asks you to prepare a new run with
+  a named model. Runs queued before per-session models use their one model for
+  every session.
 - **Require code** (on by default). Rejects a candidate that changes only files
   under `specs/`. A spec that needs device or manual evidence cannot produce a
   code change and stops here, with the agent summary explaining why.
@@ -400,14 +412,17 @@ Usage the SDK did not report is shown separately. **Runs** filters saved work
 by status or searches by name, spec path, agent or run ID.
 
 1. Select **New run** and choose **Full SDLC from a prompt** or
-   **Implement an existing spec**. Pick a plugin, implementing agent and model.
+   **Implement an existing spec**. Pick a plugin, an implementing agent, and a
+   model for each session: Copilot Fusion (standard, high, or max) or a named
+   model. Each session starts on Copilot Fusion (high).
    The **Guided** preset requires generated-spec and candidate approvals.
    **Supervised** requires candidate approval only, and **Autonomous** can
    publish a draft under repository policy. Auto-review and auto-merge are
    separate controls; auto-merge still requires successful review and GitHub checks.
 2. Expand **Budget, tests and review policy** to confirm detected test commands
    and allowed paths, choose the spec-writing and review agents, or adjust
-   premium requests, runtime and the draft quota. **Run preflight** checks
+   premium requests, runtime, the draft quota, and the maximum file size
+   (1 to 10 MiB, default 1 MiB). **Run preflight** checks
    local setup and reads branch policy. It does not execute tests, start an
    agent or prove write access. Select **Queue run**, or allow spec runs and
    select **Start run** when the worker is free.
@@ -418,11 +433,13 @@ by status or searches by name, spec path, agent or run ID.
    To retry a cancelled run, open it in **Runs** and select **Requeue saved
    request**. This queues a linked replacement with the saved inputs and current
    base. Enter a new premium-request budget before starting it.
-4. Open a run to see its stage timeline, recorded agent and model, budget,
+4. Open a run to see its stage timeline, each session's chosen model and the
+   model that answered, budget,
    filtered conversation, and saved evidence. The artifact viewer displays
    specs, a unified diff, validation output, and harness artifacts when the
    run produced them. Active browser views update every few seconds without
-   a page reload.
+   a page reload. A stopped run shows why beside the stage timeline, at the
+   blocked stage, with the next step.
 
 The dashboard runs one job at a time. **Pause spec runs** prevents new
 steps or publication; work already in flight can finish. **Cancel inactive
@@ -515,7 +532,8 @@ implementation. The name must not match an existing spec in the target.
 The same flow is available from the CLI with `spec-enable`, `spec-enqueue
 --spec … --allowed-paths … --test-command …`, `spec-run RUN_ID`, `spec-decide
 RUN_ID TREE approve`, `spec-cancel RUN_ID`, and `spec-pause`. `spec-enqueue`
-also accepts `--plugin`, `--agent`, `--run-model`, `--no-require-code`,
+also accepts `--plugin`, `--agent`, `--run-model`, `--spec-model`,
+`--review-model` (each a named model or `fusion:standard|high|max`), `--no-require-code`,
 `--auto-review`, `--reviewer`, and `--auto-merge`. Replace `--spec` with
 `--prompt-file FILE` (plus optional `--slug`, `--spec-agent`, and
 `--approve-spec`) to start from a prompt, and decide on a waiting spec with
