@@ -41,7 +41,7 @@ MVP: every requirement below. Later: none. Out of scope: the exclusions listed i
 - FR-013 (BR-007): The dashboard shall preselect Copilot Fusion at tier high for each session of a new run.
 - FR-014 (BR-008): The dashboard shall show, for each session, the chosen model and the model that last answered.
 - FR-015 (BR-008): When a session runs on Copilot Fusion, the controller shall record the routed model, not the routing label.
-- FR-016 (RSK-001): When a session cannot start with Copilot Fusion, the controller shall block the run with a reason that names Copilot Fusion and advises choosing a named model.
+- FR-016 (BR-006, RSK-001): When a session cannot start with Copilot Fusion, the controller shall block the run with a reason that names Copilot Fusion and advises choosing a named model.
 - US-001 (BR-001, BR-002): As an operator, I want to see which file blocked my run and why, so that I can fix it without reading saved state.
 - US-002 (BR-005, BR-006): As an operator, I want to pick a model or Copilot Fusion for each session, so that each stage uses a model suited to it.
 

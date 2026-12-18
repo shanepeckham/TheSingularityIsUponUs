@@ -1,12 +1,12 @@
 {
   "slug": "run-models-and-blockers",
   "title": "Run Models And Blockers",
-  "phase": "implement",
+  "phase": "done",
   "mode": "auto",
   "owner": "Product owner",
   "created": "2026-12-18",
   "updated": "2026-12-18",
-  "next": "T-001 file gate reports every failing path, size, type and limit",
+  "next": "Restart the dashboard, then resume run 8aa2c00a with a 10 MiB limit; product owner reviews DEC-007",
   "decisions": [
     "DEC-001 per-session models",
     "DEC-002 Fusion high default",
@@ -17,7 +17,10 @@
     "DEC-007 adopt pre-change workspace (implementer, flagged)"
   ],
   "blockers": [],
-  "follow_ups": [],
+  "follow_ups": [
+    "RV-001 resume run 8aa2c00a after dashboard restart",
+    "RV-003 recheck Fusion API after SDK upgrades"
+  ],
   "dt": null,
   "guidance": "lean"
 }

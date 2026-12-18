@@ -28,7 +28,7 @@ None.
 
 ## Risks
 
-- RSK-001: Fusion API changes in a later SDK; FR-016 turns a start failure into a blocker with named-model advice.
+- Inherited RSK-001 (Fusion API changes in a later SDK) is handled by FR-016, which turns a start failure into a blocker with named-model advice.
 - RSK-003: Adopting a pre-change workspace (DEC-007) could accept edits made after the block; mitigation: tests, review, and approval gates still run before publication.
 
 ## Critique
