@@ -31,3 +31,7 @@
 
 ## 2026-12-18 T-009
 - Change: README documents per-session models (Fusion standard/high/max or a named model, defaulting to Fusion high), the Fusion start failure path, the file size check (1 MiB default, 10 MiB ceiling, raise-and-resume), the blocker beside the stage timeline, and the `--spec-model`/`--review-model` CLI flags. Checks: review of the rendered sections.
+
+## 2026-12-18 T-010
+- Change: RV-001: `Dashboard.schedule` now writes a `file_check` event built from the saved index (`FileBlock.tree`) before `start_dashboard_attempt` replaces the legacy failure message, so a dashboard resume reuses the saved work instead of re-checking out and calling the agent again. RV-003: model names starting with "fusion" in any case must exactly match `fusion:standard|high|max`. RV-002: `BudgetConfig` tests for 0 and 11 MiB. Checks: the legacy test now resumes through `Dashboard.schedule`; with the dashboard fix stashed it failed (agent called twice), and with the fix it passed. Full suite 354 passed.
+- Deviation (RV-004): T-002, T-003, T-006, T-007 and T-008 recorded only passing runs; their tests were written alongside the code, not run red first. T-010's test was run red first.

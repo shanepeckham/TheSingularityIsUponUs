@@ -642,9 +642,28 @@ def test_run_blocked_before_file_checks_were_recorded_reuses_its_saved_work(runn
         item.run_id, attempt, code="stopped", message="Changes must be regular files of at most 1 MiB"
     )
 
-    runner.budget = BudgetConfig(max_issues=0, max_pull_requests=1, max_file_mib=10)
-    assert runner.run(item.run_id) is None
-    assert len(runner.agent.calls) == 1
+    from release_flow.dashboard import Dashboard
+
+    # Resume through the dashboard, whose new attempt replaces the legacy failure message.
+    board = Dashboard(runner.source, runner.backlog, "owner/repo", "main")
+    results = []
+
+    def run_spec(run_id, budget):
+        runner.budget = budget
+        results.append(runner.run(run_id))
+        return "ok"
+
+    board.run_spec = run_spec
+    fields = {"quota": "1", "minutes": "1", "premium": "1"}
+    try:
+        with pytest.raises(PilotError, match="Raise the limit above 1 MiB"):
+            board.schedule(item.run_id, spec_run.LANE, fields)
+        board.schedule(item.run_id, spec_run.LANE, {**fields, "file_mib": "10"})
+        board.worker.submit(lambda: None).result(timeout=30)
+    finally:
+        board.worker.shutdown()
+    assert results == [None] and len(runner.agent.calls) == 1
+    assert "approval_pending" in runner.ledger(item).restore().checkpoints
 
 
 def test_out_of_scope_or_protected_change_blocks_publication(runner):
@@ -777,6 +796,14 @@ def test_each_session_starts_with_its_own_model_and_old_requests_use_one_model(r
         "implement": "gpt-6-luna",
         "review": "fusion:max",
     }
+    with pytest.raises(PilotError, match="Choose Copilot Fusion as one of"):
+        runner.enqueue(
+            "specs/feature/prd.md",
+            allowed_paths="src/**",
+            test_command=PASS,
+            mode="human",
+            model="Fusion:high",
+        )
     with pytest.raises(PilotError, match="Invalid review model"):
         runner.enqueue(
             "specs/feature/prd.md",

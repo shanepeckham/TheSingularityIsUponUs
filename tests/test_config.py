@@ -169,6 +169,11 @@ class TestBudgetConfig:
         with pytest.raises(ValueError, match="non-negative integer"):
             BudgetConfig(**{limit: -1})
 
+    @pytest.mark.parametrize("mib", [0, 11])
+    def test_file_size_limit_outside_1_to_10_mib_is_rejected(self, mib):
+        with pytest.raises(ValueError, match="1 to 10 MiB"):
+            BudgetConfig(max_file_mib=mib)
+
     def test_cli_budget_defaults(self):
         args = create_parser().parse_args([])
 

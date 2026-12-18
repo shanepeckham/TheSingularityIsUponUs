@@ -184,6 +184,7 @@ class FileBlock:
 
     limit: int
     files: tuple[dict[str, object], ...]
+    tree: str = ""
 
     def describe(self) -> str:
         parts = []
@@ -243,7 +244,7 @@ def saved_file_block(workspace: Path, base_sha: str, limit: int) -> FileBlock | 
         workspace, "diff", "-z", "--name-only", "--no-renames", base_sha, tree
     ).split("\0")
     failing = refused_files(workspace, tree, [path for path in changes if path], limit)
-    return FileBlock(limit, tuple(failing)) if failing else None
+    return FileBlock(limit, tuple(failing), tree) if failing else None
 
 
 class FileSizeError(PilotError):
@@ -1027,7 +1028,7 @@ class SpecRun:
         for label, value in models:
             if value and not _NAME.fullmatch(value):
                 raise PilotError(f"Invalid {label} name {value!r}")
-            if value.startswith(FUSION) and value not in FUSION_CHOICES:
+            if value.lower().startswith(FUSION) and value not in FUSION_CHOICES:
                 raise PilotError(f"Choose Copilot Fusion as one of {', '.join(FUSION_CHOICES)}")
         if prompt:
             names.append(("spec agent", spec_agent))

@@ -542,6 +542,11 @@ class Dashboard:
                             f"{block.limit // MIB} MiB to resume, or remove the file and queue"
                             " the spec again."
                         )
+                    if block and snapshot.file_check is None and block.tree:
+                        # The new attempt replaces the legacy message, so save the block first.
+                        RunLedger(run_id, directory=self.backlog.directory).record_file_check(
+                            block.tree, block.limit, list(block.files)
+                        )
             attempt_id = self.backlog.start_dashboard_attempt(
                 run_id,
                 quota=budget.max_pull_requests,
