@@ -6,6 +6,7 @@ logging setup, and other common operations.
 """
 
 import asyncio
+import inspect
 import logging
 import time
 from functools import wraps
@@ -105,7 +106,7 @@ def retry_with_backoff(
                 raise last_exception
         
         # Return appropriate wrapper based on function type
-        if asyncio.iscoroutinefunction(func):
+        if inspect.iscoroutinefunction(func):
             return async_wrapper
         else:
             return sync_wrapper
