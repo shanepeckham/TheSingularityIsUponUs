@@ -144,3 +144,6 @@ pre.wrap { white-space: pre-wrap; overflow-wrap: anywhere; }
   .workspace-grid { grid-template-columns: 1fr; }
   .target { order: 1; width: 100%; }
 }
+.stages li[data-state="blocked"] { border-color: var(--amber); }
+.blocker { display: grid; gap: .55rem; padding: .75rem .85rem; border: 1px solid var(--amber); border-left-width: 4px; border-radius: .4rem; background: var(--inset); }
+.blocker code { overflow-wrap: anywhere; }

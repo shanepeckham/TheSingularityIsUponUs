@@ -289,19 +289,55 @@ function renderOverview(view) {
   }
 }
 
-function budgetForm(run) {
+const MIB = 1024 * 1024;
+
+function formatBytes(size) {
+  if (size < 1024) return `${size} bytes`;
+  if (size < MIB) return `${(size / 1024).toFixed(1)} KiB`;
+  const mib = size / MIB;
+  return Number.isInteger(mib) ? `${mib} MiB` : `${mib.toFixed(1)} MiB`;
+}
+
+function budgetForm(run, raise = null) {
   const limits = run.budget?.limit;
-  const field = (title, name, value, max) => node("label", {}, title,
-    node("input", { name, type: "number", min: "0", max, value, required: true }));
-  const submit = node("button", { class: "primary" }, run.reconcile ? "Reconcile PR" : "Start / resume");
+  const field = (title, name, value, max, min = "0") => node("label", {}, title,
+    node("input", { name, type: "number", min, max, value, required: true }));
+  const label = raise ? "Raise limit and resume" : run.reconcile ? "Reconcile PR" : "Start / resume";
+  const submit = node("button", { class: "primary" }, label);
   return node("form", { class: "form-stack", onsubmit: (event) => {
     event.preventDefault();
     action("/spec/run", { run_id: run.id, ...formValues(event.currentTarget) }, submit);
   } }, node("div", { class: "fields" },
     field("Draft PR quota", "quota", limits?.quota ?? 1, "1"),
     field("Runtime limit (minutes)", "minutes", limits?.minutes ?? 120),
-    field("Premium requests", "premium", limits?.premium ?? (run.retry_of ? "" : 100))),
+    field("Premium requests", "premium", limits?.premium ?? (run.retry_of ? "" : 100)),
+    raise
+      ? field("Max file size (MiB)", "file_mib", raise.file_mib, String(raise.max),
+        String(run.file_block.limit / MIB + 1))
+      : field("Max file size (MiB)", "file_mib", limits?.file_mib ?? 1, "10", "1")),
   node("div", {}, submit));
+}
+
+function blockerPanel(run) {
+  const stage = run.stages.find((item) => item.state === "blocked") || run.stages.find((item) => item.state === "current");
+  const block = run.file_block;
+  return node("div", { class: "blocker", role: "group", "aria-label": "Why this run stopped" },
+    node("h3", {}, `${labels[run.status] || run.status}${stage ? ` at ${stage.name}` : ""}`),
+    block
+      ? [node("p", {}, `The file size limit for this run is ${formatBytes(block.limit)}. These changed files cannot be published:`),
+        node("div", { class: "table-wrap" }, node("table", {},
+          node("thead", {}, node("tr", {}, ["File", "Size", "Problem"].map((title) => node("th", { scope: "col" }, title)))),
+          node("tbody", {}, block.files.map((file) => node("tr", {},
+            node("td", {}, node("code", {}, file.path)),
+            node("td", {}, file.bytes == null ? "—" : formatBytes(file.bytes)),
+            node("td", {}, file.type === "file"
+              ? (file.bytes > 10 * MIB ? "Over the 10 MiB ceiling" : "Over this run's limit")
+              : `${file.type[0].toUpperCase()}${file.type.slice(1)}; only regular files can be published`)))))) ]
+      : node("p", { class: "break" }, run.reason || "No reason was recorded."),
+    run.next_action ? node("p", { class: "muted" }, node("strong", {}, "Next step: "), run.next_action) : node("span"),
+    run.raise_limit ? node("details", { class: "section", open: true },
+      node("summary", {}, `Raise the file size limit to ${run.raise_limit.file_mib} MiB and resume`),
+      budgetForm(run, run.raise_limit)) : node("span"));
 }
 
 function runActions(run, inWorkspace) {
@@ -427,15 +463,19 @@ function renderWorkspace(run) {
     heading("Run workspace", run.title, `${run.path} · ${run.flow}`),
     badge(run.status),
   ]);
-  update($("stage-body"), [run.stages, run.stage_note, run.status], () => [
+  const stopped = ["blocked", "failed", "interrupted", "reconcile"].includes(run.status);
+  update($("stage-body"), [run.stages, run.stage_note, run.status, run.reason, run.next_action,
+    run.file_block, run.raise_limit, run.budget.limit], () => [
     node("ol", { class: "stages", "aria-label": "Run stages" }, run.stages.map((stage) => {
       const waiting = stage.state === "current" && run.status.startsWith("awaiting");
-      return node("li", { "aria-current": ["current", "blocked"].includes(stage.state) ? "step" : null },
+      return node("li", { "aria-current": ["current", "blocked"].includes(stage.state) ? "step" : null,
+        "data-state": stage.state },
         node("strong", {}, stage.name),
         badge(waiting ? run.status : stage.state, waiting ? "Waiting for decision" :
           stage.state === "current" && !active.has(run.status) ? "Last reported" : stage.label));
     })),
     node("p", { class: "muted" }, run.stage_note),
+    stopped ? blockerPanel(run) : node("span"),
   ]);
   const actionKey = ["status", "reason", "next_action", "approval", "resume", "reconcile",
     "cancel", "resubmit", "reservations", "replacement", "pr_url", "new_run", "retry_of"];

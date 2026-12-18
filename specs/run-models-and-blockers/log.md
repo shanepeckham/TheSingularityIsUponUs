@@ -16,3 +16,6 @@
 
 ## 2026-12-18 T-004
 - Change: run summaries return `file_block` (files, sizes, limit) and `raise_limit` (smallest whole MiB that fits, up to 10). Advice says to remove or shrink the files, or raise the limit. `resume` is false for file-size blocks. `schedule` refuses a resume that keeps the blocked limit and carries the previous attempt's limit forward when none is given. Legacy blocks are rebuilt once from the saved index (`saved_file_block`) and cached. Checks: 2 new dashboard tests failed first and then passed; full suite 346 passed. Run `8aa2c00a…` now reports the 9.2 MiB `.glb` and offers 10 MiB.
+
+## 2026-12-18 T-005
+- Change: a stopped run shows a blocker panel inside the Stage timeline, titled with the blocked stage ("Blocked at Test"). The panel lists each refused file with its size and problem, the next step, and an open "Raise the file size limit to N MiB and resume" form. The blocked stage has an amber outline. The Resume and New run budget forms gain "Max file size (MiB)" (1–10, default 1). Checks: `node --check` passed; dashboard tests 33 passed. A browser check of run `8aa2c00a…` on a temporary dashboard (port 8799, since stopped) showed the panel with `psalidognathus-superbus.glb` at 9.2 MiB and the form preset to 10 MiB; New run showed the field at 1.
