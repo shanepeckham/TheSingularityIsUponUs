@@ -93,6 +93,12 @@ def main(argv: list[str]) -> None:
         "--run-model", default="", help="Model for this run (default: --model)"
     )
     spec_enqueue.add_argument(
+        "--spec-model", default="", help="Model for the spec session (default: --run-model)"
+    )
+    spec_enqueue.add_argument(
+        "--review-model", default="", help="Model for the review session (default: --run-model)"
+    )
+    spec_enqueue.add_argument(
         "--no-require-code",
         dest="require_code",
         action="store_false",
@@ -277,6 +283,8 @@ def main(argv: list[str]) -> None:
                         plugin=args.plugin,
                         agent=args.agent,
                         model=args.run_model,
+                        spec_model=args.spec_model,
+                        review_model=args.review_model,
                         require_code=args.require_code,
                         auto_review=args.auto_review,
                         reviewer=args.reviewer,

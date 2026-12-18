@@ -689,6 +689,44 @@ def test_flow_options_are_validated_and_old_requests_still_load(runner):
     assert (old.agent, old.require_code, old.auto_merge) == ("dah-rpi", True, False)
 
 
+def test_each_session_starts_with_its_own_model_and_old_requests_use_one_model(runner):
+    item = runner.enqueue(
+        "set-value",
+        prompt="Set VALUE to 2.",
+        allowed_paths="src/**",
+        test_command=PASS,
+        mode="human",
+        auto_review=True,
+        model="gpt-6-luna",
+        spec_model="claude-opus-5.5",
+        review_model="fusion:max",
+    )
+    request = spec_run.SpecRequest.load(runner.backlog.get(item.run_id).text)
+    build = spec_run.copilot_factory(None, "default-model")
+    models = {role: build(request, role).model for role in ("spec", "implement", "review")}
+    assert models == {
+        "spec": "claude-opus-5.5",
+        "implement": "gpt-6-luna",
+        "review": "fusion:max",
+    }
+    with pytest.raises(PilotError, match="Invalid review model"):
+        runner.enqueue(
+            "specs/feature/prd.md",
+            allowed_paths="src/**",
+            test_command=PASS,
+            mode="human",
+            auto_review=True,
+            review_model="a b",
+        )
+
+    legacy = json.dumps(
+        {"spec": "x", "allowed_paths": ["src/**"], "test_command": ["true"], "model": "gpt-5"}
+    )
+    old = spec_run.SpecRequest.load(legacy)
+    assert {build(old, role).model for role in ("spec", "implement", "review")} == {"gpt-5"}
+    assert "spec_model" not in old.dumps() and "review_model" not in old.dumps()
+
+
 def github_rules(runner, rules=(), rulesets=None, classic=None, enforce_admins=True):
     """Answer the GitHub rules and protection endpoints the merge policy check reads."""
     rulesets = rulesets or {}

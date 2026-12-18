@@ -91,6 +91,21 @@ class SpecRequest:
     spec_agent: str = DEFAULT_SPEC_AGENT
     approve_spec: bool = False
     harness: str = DEFAULT_HARNESS
+    spec_model: str = ""
+    review_model: str = ""
+
+    def model_for(self, role: str) -> str:
+        """Return the model chosen for ``role``; requests without one use ``model`` (NFR-003)."""
+        chosen = {"spec": self.spec_model, "review": self.review_model}.get(role, "")
+        return chosen or self.model
+
+    def dumps(self) -> str:
+        # Unset session models are omitted so saved JSON, and its dedupe key, stays unchanged.
+        data = asdict(self)
+        for key in ("spec_model", "review_model"):
+            if not data[key]:
+                del data[key]
+        return json.dumps(data, sort_keys=True)
 
     @classmethod
     def load(cls, text: str) -> "SpecRequest":
@@ -115,7 +130,10 @@ class SpecRequest:
         source = ""
         if self.prompt:
             gate = ", spec approval" if self.approve_spec else ""
-            source = f"spec by {self.spec_agent}{gate} → "
+            source = f"spec by {self.spec_agent} on {self.model_for('spec') or 'default model'}"
+            source += f"{gate} → "
+        if self.auto_review and self.model_for("review") != self.model:
+            steps[-1] += f" on {self.model_for('review') or 'default model'}"
         return f"{source}{self.agent} · {self.model or 'default model'} · " + ", ".join(steps)
 
 
@@ -131,6 +149,8 @@ _FLOW_OPTIONS = (
     "spec_agent",
     "approve_spec",
     "harness",
+    "spec_model",
+    "review_model",
 )
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,99}\Z")
 _VERDICT = re.compile(r"^\W*VERDICT\W*:\W*(Complete|Iterate)\b", re.IGNORECASE | re.MULTILINE)
@@ -812,7 +832,7 @@ def copilot_factory(default_plugin: Path | None, default_model: str | None) -> A
         }.get(role)
         return CopilotAgent(
             Path(request.plugin) if request.plugin else default_plugin,
-            model=request.model or default_model,
+            model=request.model_for(role) or default_model,
             agent=name,
             activity=activity,
         )
@@ -926,6 +946,8 @@ class SpecRun:
         spec_agent: str | None = None,
         approve_spec: bool = False,
         harness: str | None = None,
+        spec_model: str = "",
+        review_model: str = "",
     ) -> WorkItem:
         """Snapshot the spec (or the prompt to write one from), run inputs and flow options.
 
@@ -940,7 +962,7 @@ class SpecRun:
             raise PilotError("Auto-merge requires auto-review; enable auto-review first")
         if auto_merge:
             self._require_merge_permitted()
-        model = model.strip()
+        model, spec_model, review_model = model.strip(), spec_model.strip(), review_model.strip()
         prompt = prompt.strip()
         from .harness import load_plugin
 
@@ -960,11 +982,15 @@ class SpecRun:
         agent = agent or (HVE_AGENT if is_hve else DEFAULT_AGENT)
         reviewer = reviewer or (HVE_REVIEWER if is_hve else DEFAULT_REVIEWER)
         spec_agent = spec_agent or (HVE_SPEC_AGENT if is_hve else DEFAULT_SPEC_AGENT)
-        names = [("agent", agent), ("reviewer", reviewer), ("model", model)]
+        names = [("agent", agent), ("reviewer", reviewer)]
+        models = [("model", model), ("spec model", spec_model), ("review model", review_model)]
+        for label, value in models:
+            if value and not _NAME.fullmatch(value):
+                raise PilotError(f"Invalid {label} name {value!r}")
         if prompt:
             names.append(("spec agent", spec_agent))
         for label, value in names:
-            if (value or label != "model") and not _NAME.fullmatch(value):
+            if not _NAME.fullmatch(value):
                 raise PilotError(f"Invalid {label} name {value!r}")
         if loaded is not None:
             try:
@@ -996,13 +1022,15 @@ class SpecRun:
             spec_agent=spec_agent if prompt else DEFAULT_SPEC_AGENT,
             approve_spec=approve_spec and bool(prompt),
             harness=harness,
+            spec_model=spec_model if prompt else "",
+            review_model=review_model if auto_review else "",
         )
         base_sha = self.repo.get_branch(self.base).commit.sha
         if not _SHA.fullmatch(base_sha):
             raise PilotError("GitHub did not return a valid base commit SHA")
         item = self.backlog.enqueue(
             self.repo.full_name,
-            json.dumps(asdict(request), sort_keys=True),
+            request.dumps(),
             lane=LANE,
             path=path,
             mode=mode,

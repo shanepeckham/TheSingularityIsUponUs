@@ -19,3 +19,6 @@
 
 ## 2026-12-18 T-005
 - Change: a stopped run shows a blocker panel inside the Stage timeline, titled with the blocked stage ("Blocked at Test"). The panel lists each refused file with its size and problem, the next step, and an open "Raise the file size limit to N MiB and resume" form. The blocked stage has an amber outline. The Resume and New run budget forms gain "Max file size (MiB)" (1–10, default 1). Checks: `node --check` passed; dashboard tests 33 passed. A browser check of run `8aa2c00a…` on a temporary dashboard (port 8799, since stopped) showed the panel with `psalidognathus-superbus.glb` at 9.2 MiB and the form preset to 10 MiB; New run showed the field at 1.
+
+## 2026-12-18 T-006
+- Change: `SpecRequest` gains `spec_model` and `review_model`. `model_for(role)` falls back to `model`, and `copilot_factory` uses it. `SpecRequest.dumps()` omits unset session models so saved JSON and dedupe keys stay the same for single-model requests. `enqueue`, the dashboard, and `pilot_cli` (`--spec-model`, `--review-model`) accept the new fields and validate them like model names. Checks: `test_each_session_starts_with_its_own_model_and_old_requests_use_one_model` (AC-013, AC-020) passed; full suite 347 passed.

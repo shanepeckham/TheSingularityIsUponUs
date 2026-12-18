@@ -579,6 +579,8 @@ class Dashboard:
                 plugin=plugin or None,
                 agent=agent or None,
                 model=fields.get("model", ""),
+                spec_model=fields.get("spec_model", ""),
+                review_model=fields.get("review_model", ""),
                 require_code=fields.get("require_code") == "1",
                 auto_review=fields.get("auto_review") == "1",
                 reviewer=fields.get("reviewer") or None,
