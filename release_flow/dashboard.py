@@ -475,6 +475,7 @@ class Dashboard:
             max_pull_requests=int(fields["quota"]),
             max_runtime_minutes=int(fields["minutes"]),
             **({"max_premium_requests": int(fields["premium"])} if fields.get("premium") else {}),
+            **({"max_file_mib": int(fields["file_mib"])} if fields.get("file_mib") else {}),
         )
         if budget.max_pull_requests > 1:
             raise PilotError("Each run publishes at most one draft.")
@@ -531,6 +532,7 @@ class Dashboard:
                 quota=budget.max_pull_requests,
                 minutes=budget.max_runtime_minutes,
                 premium=budget.max_premium_requests,
+                file_mib=budget.max_file_mib,
             )
             self.jobs[lane] = (
                 run_id,
@@ -576,6 +578,7 @@ class Dashboard:
                 "quota": fields.get("quota", "1"),
                 "minutes": fields["minutes"],
                 "premium": fields["premium"],
+                "file_mib": fields.get("file_mib", ""),
             }
             try:
                 self.schedule(item.run_id, SPEC_LANE, budget)
@@ -1579,6 +1582,7 @@ def create_server(dashboard: Dashboard, port: int) -> ThreadingHTTPServer:
                     quota=budget.max_pull_requests,
                     minutes=budget.max_runtime_minutes,
                     premium=budget.max_premium_requests,
+                    file_mib=budget.max_file_mib,
                 )
                 self.send_json({"id": item.run_id, "notice": notice or "Run scheduled."})
             elif action in _MISSION_ACTIONS:

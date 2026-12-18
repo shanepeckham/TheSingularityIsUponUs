@@ -53,6 +53,7 @@ class DashboardAttempt:
     quota: int
     minutes: int
     premium: float
+    file_mib: int = 1
 
 
 class Backlog:
@@ -92,6 +93,11 @@ class Backlog:
                     minutes INTEGER NOT NULL, premium REAL NOT NULL
                 )"""
             )
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(dashboard_attempt)")}
+            if "file_mib" not in columns:
+                db.execute(
+                    "ALTER TABLE dashboard_attempt ADD COLUMN file_mib INTEGER NOT NULL DEFAULT 1"
+                )
 
     def _connect(self, *, create: bool = False) -> sqlite3.Connection:
         if not create and (not self.path.is_file() or self.path.stat().st_size == 0):
@@ -166,24 +172,30 @@ class Backlog:
         return self._item(row) if row is not None else None
 
     def start_dashboard_attempt(
-        self, run_id: str, *, quota: int, minutes: int, premium: float
+        self, run_id: str, *, quota: int, minutes: int, premium: float, file_mib: int = 1
     ) -> str:
         """Record admission and the limits before dispatching to the worker."""
         attempt_id = uuid.uuid4().hex
         with closing(self._connect()) as db, db:
             db.execute(
-                "INSERT OR REPLACE INTO dashboard_attempt VALUES (?, ?, 'active', '', '', ?, ?, ?)",
-                (run_id, attempt_id, quota, minutes, premium),
+                """INSERT OR REPLACE INTO dashboard_attempt
+                   (run_id, attempt_id, state, code, message, quota, minutes, premium, file_mib)
+                   VALUES (?, ?, 'active', '', '', ?, ?, ?, ?)""",
+                (run_id, attempt_id, quota, minutes, premium, file_mib),
             )
         return attempt_id
 
-    def save_dashboard_limits(self, run_id: str, *, quota: int, minutes: int, premium: int) -> None:
+    def save_dashboard_limits(
+        self, run_id: str, *, quota: int, minutes: int, premium: int, file_mib: int = 1
+    ) -> None:
         """Store limits for a queued run without replacing a previous attempt."""
         with closing(self._connect()) as db, db:
             db.execute(
-                """INSERT INTO dashboard_attempt VALUES (?, '', 'queued', '', '', ?, ?, ?)
+                """INSERT INTO dashboard_attempt
+                   (run_id, attempt_id, state, code, message, quota, minutes, premium, file_mib)
+                   VALUES (?, '', 'queued', '', '', ?, ?, ?, ?)
                    ON CONFLICT(run_id) DO NOTHING""",
-                (run_id, quota, minutes, premium),
+                (run_id, quota, minutes, premium, file_mib),
             )
 
     def finish_dashboard_attempt(
@@ -201,7 +213,7 @@ class Backlog:
         """Read the last known operator attempt, including its available limits."""
         with closing(self._connect()) as db:
             row = db.execute(
-                "SELECT state, code, message, quota, minutes, premium "
+                "SELECT state, code, message, quota, minutes, premium, file_mib "
                 "FROM dashboard_attempt WHERE run_id=?",
                 (run_id,),
             ).fetchone()

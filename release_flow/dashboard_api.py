@@ -360,7 +360,12 @@ class MissionControl:
                 "unknown": state.usage_unknown,
                 "in_flight": bool(state.pending_reservations),
                 "limit": (
-                    {"quota": attempt.quota, "minutes": attempt.minutes, "premium": attempt.premium}
+                    {
+                        "quota": attempt.quota,
+                        "minutes": attempt.minutes,
+                        "premium": attempt.premium,
+                        "file_mib": attempt.file_mib,
+                    }
                     if attempt
                     else None
                 ),

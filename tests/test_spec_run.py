@@ -532,8 +532,7 @@ def test_file_gate_names_every_oversized_or_irregular_file_and_saves_the_block(r
     message = str(raised.value)
     assert "2 changed files cannot be published under the 1 MiB file size limit" in message
     assert "src/model.glb is 1.0 MiB" in message and "src/link is a symlink" in message
-    block = json.loads(runner.ledger(item).restore().checkpoints["file_block"])
-    assert block == {
+    assert runner.ledger(item).restore().file_check == {
         "limit": 1024 * 1024,
         "files": [
             {"path": "src/link", "bytes": None, "type": "symlink"},

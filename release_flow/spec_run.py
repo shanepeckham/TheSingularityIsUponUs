@@ -50,7 +50,7 @@ _SHA = re.compile(r"[0-9a-f]{40}\Z")
 _SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\Z")
 _MAX_SPEC_BYTES = 256 * 1024
 _MAX_FILES = 200
-_MAX_FILE_BYTES = 1024 * 1024
+_MIB = 1024 * 1024
 TRANSCRIPT_NAME = "transcript.jsonl"
 # Changes here could weaken the review and CI gates that guard every merge.
 DENIED_PATHS = (
@@ -1581,12 +1581,13 @@ class SpecRun:
                 "Read the agent summary for its blocker, or queue a spec that can be "
                 "implemented in code"
             )
+        limit = self.budget.max_file_mib * _MIB
         failing = []
         for entry in self._tree_entries(workspace, tree, changes, "-l"):
             meta, path = entry.split("\t", 1)
             mode, kind, _, size = meta.split()
             regular = mode in {"100644", "100755"} and kind == "blob"
-            if not regular or int(size) > _MAX_FILE_BYTES:
+            if not regular or int(size) > limit:
                 failing.append(
                     {
                         "path": path,
@@ -1594,10 +1595,9 @@ class SpecRun:
                         "type": "file" if regular else _ENTRY_TYPES.get(mode, "special file"),
                     }
                 )
+        ledger.record_file_check(limit, failing)
         if failing:
-            block = FileBlock(_MAX_FILE_BYTES, tuple(failing))
-            ledger.record_checkpoint("file_block", json.dumps(asdict(block), sort_keys=True))
-            raise FileSizeError(block)
+            raise FileSizeError(FileBlock(limit, tuple(failing)))
         return SpecCandidate(item.base_sha, tree, tuple(changes))
 
     def _verify_workspace(self, item: WorkItem, candidate: SpecCandidate) -> None:

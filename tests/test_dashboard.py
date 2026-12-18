@@ -976,7 +976,7 @@ def test_given_failed_attempt_when_dashboard_reopens_then_keeps_reason_and_recov
         run = MissionControl(reopened).run(item.run_id)
         assert run["status"] == "blocked" and run["attention"]
         assert "Base branch advanced" in run["reason"] and run["new_run"] and not run["resume"]
-        assert run["budget"]["limit"] == {"quota": 1, "minutes": 13, "premium": 9}
+        assert run["budget"]["limit"] == {"quota": 1, "minutes": 13, "premium": 9, "file_mib": 1}
     finally:
         reopened.worker.shutdown()
 
@@ -1012,9 +1012,14 @@ def test_given_prompt_and_limits_when_queued_via_api_then_preserves_operator_cho
         "quota": "0",
         "minutes": "12",
         "premium": "8",
+        "file_mib": "11",
         "agent": "/plugins/dah::dah-rpi",
         "model": "chosen-model",
     }
+    status, body, _ = request("/api/spec/enqueue", fields)
+    assert status == 400 and "1 to 10 MiB" in json.loads(body)["error"]
+    runner.enqueue.assert_not_called()
+    fields["file_mib"] = "5"
     status, body, _ = request("/api/spec/enqueue", fields)
     assert status == 200 and json.loads(body)["id"] == item.run_id
     options = runner.enqueue.call_args.kwargs
@@ -1024,6 +1029,7 @@ def test_given_prompt_and_limits_when_queued_via_api_then_preserves_operator_cho
         "quota": 0,
         "minutes": 12,
         "premium": 8,
+        "file_mib": 5,
     }
 
 

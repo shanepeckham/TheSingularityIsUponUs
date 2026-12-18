@@ -98,6 +98,10 @@ class ContinuousConfig:
     """Whether to stop the flow if an iteration fails."""
 
 
+MAX_FILE_MIB = 10
+"""Highest per-run file size limit an operator may set (DEC-005)."""
+
+
 @dataclass
 class BudgetConfig:
     """Configurable spend, execution, and publication limits for one run."""
@@ -108,6 +112,7 @@ class BudgetConfig:
     max_iterations: int = 5
     max_issues: int = 5
     max_pull_requests: int = 3
+    max_file_mib: int = 1
 
     def __post_init__(self) -> None:
         for name in (
@@ -117,10 +122,13 @@ class BudgetConfig:
             "max_iterations",
             "max_issues",
             "max_pull_requests",
+            "max_file_mib",
         ):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                 raise ValueError(f"{name} must be a non-negative integer")
+        if not 1 <= self.max_file_mib <= MAX_FILE_MIB:
+            raise ValueError(f"File size limit must be from 1 to {MAX_FILE_MIB} MiB")
 
 
 @dataclass

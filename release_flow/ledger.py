@@ -35,7 +35,9 @@ _EVENT_TYPES = {
     "harness_load_failed",
     "spec_activity",
     "onboarding",
+    "file_check",
 }
+FILE_TYPES = frozenset({"file", "symlink", "submodule", "special file"})
 SPEC_ACTIVITY_KINDS = frozenset({"step", "requested_model", "model", "agent", "phase", "actor"})
 ONBOARDING_STAGES = frozenset(
     {"assessment", "loop_start", "onboarding", "backlog", "cycle_start",
@@ -115,6 +117,8 @@ class LedgerSnapshot:
     spec_activity: dict[str, str] = field(default_factory=dict)
     recent_spec_activity: tuple[str, ...] = ()
     onboarding: tuple[OnboardingRecord, ...] = ()
+    file_check: dict[str, object] | None = None
+    """Latest publication file check: its byte limit and the files it refused."""
 
     @property
     def issue_count(self) -> int:
@@ -452,6 +456,13 @@ class RunLedger:
             elif existing != value:
                 raise ValueError(f"Run checkpoint {name!r} cannot change")
 
+    def record_file_check(self, limit: int, files: list[dict[str, object]]) -> None:
+        """Record the latest publication file check; an empty list means it passed."""
+        payload = {"limit": limit, "files": files}
+        if not _is_file_check(payload):
+            raise ValueError("Invalid file check")
+        self._append("file_check", payload)
+
     def record_harness_loaded(
         self,
         *,
@@ -500,6 +511,7 @@ class RunLedger:
         spec_activity: dict[str, str] = {}
         recent_spec_activity: list[str] = []
         onboarding: list[OnboardingRecord] = []
+        file_check: dict[str, object] | None = None
 
         for event in self._events:
             if event.event_type == "iteration_started":
@@ -515,6 +527,8 @@ class RunLedger:
                         str(event.payload.get("invocation", "")),
                     )
                 )
+            elif event.event_type == "file_check":
+                file_check = dict(event.payload)
             elif event.event_type == "spec_activity":
                 kind = _payload_text(event.payload, "kind")
                 label = _payload_text(event.payload, "label")
@@ -636,6 +650,7 @@ class RunLedger:
             spec_activity=spec_activity,
             recent_spec_activity=tuple(recent_spec_activity),
             onboarding=tuple(onboarding),
+            file_check=file_check,
         )
 
     def _ensure_pending_publication(self, action: str, reservation_id: str) -> None:
@@ -872,6 +887,7 @@ def _validate_payload(
         "harness_load_failed": {"plugin_path", "reason"},
         "spec_activity": {"kind", "label"},
         "onboarding": {"stage", "cycle", "items"},
+        "file_check": {"limit", "files"},
     }[event_type]
     if event_type == "onboarding" and "invocation" in payload:
         expected_fields.add("invocation")
@@ -937,6 +953,8 @@ def _validate_payload(
         or not _is_nonempty_text(payload["actor"])
     ):
         raise LedgerCorruptionError(f"{path}:{sequence}: invalid approval values")
+    elif event_type == "file_check" and not _is_file_check(payload):
+        raise LedgerCorruptionError(f"{path}:{sequence}: invalid file check values")
     elif event_type == "spec_activity" and (
         not isinstance(payload["kind"], str)
         or payload["kind"] not in SPEC_ACTIVITY_KINDS
@@ -1076,3 +1094,20 @@ def _payload_bool(payload: dict[str, object], name: str) -> bool:
     if type(value) is not bool:
         raise LedgerCorruptionError(f"invalid boolean value for {name}")
     return value
+
+
+def _is_file_check(payload: Mapping[str, object]) -> bool:
+    files = payload["files"]
+    return (
+        type(payload["limit"]) is int
+        and payload["limit"] > 0  # type: ignore[operator]
+        and isinstance(files, list)
+        and all(
+            isinstance(entry, dict)
+            and set(entry) == {"path", "bytes", "type"}
+            and _is_nonempty_text(entry["path"])
+            and entry["type"] in FILE_TYPES
+            and (entry["bytes"] is None if entry["type"] != "file" else _is_nonnegative_int(entry["bytes"]))
+            for entry in files
+        )
+    )
