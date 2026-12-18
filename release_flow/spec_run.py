@@ -743,6 +743,25 @@ def read_transcript(path: Path, limit: int = _TRANSCRIPT_ENTRIES + 1) -> list[di
 _TRANSCRIPT_KEYS = ("time", "phase", "type", "title", "text")
 
 
+def _resume_blocker(checkpoints: dict[str, str]) -> str:
+    """Explain why a generated-spec run cannot resume once its workspace has moved on."""
+    failure = checkpoints.get("implement_failure")
+    if failure:
+        return f"Resuming cannot change this result. {failure}"
+    if "agent_summary" in checkpoints:
+        return (
+            "The implementing agent already ran and its result was refused; read the "
+            "implementation summary for its blocker. Resuming cannot change the result; "
+            "queue the prompt again with a scope the agent can deliver"
+        )
+    if "spec" in checkpoints:
+        return (
+            "The implementation step stopped after changing the saved workspace, so it cannot "
+            "restart from the generated spec; queue the prompt again"
+        )
+    return "Saved workspace no longer matches the generated spec; queue the prompt again"
+
+
 def _copilot_client() -> Any:
     from copilot import CopilotClient
 
@@ -1306,9 +1325,7 @@ class SpecRun:
         else:
             workspace = self.workspace(item.run_id) / "work"
             if not workspace.is_dir() or self._snapshot_tree(workspace) != tree:
-                raise PilotError(
-                    "Saved workspace no longer matches the generated spec; queue the prompt again"
-                )
+                raise PilotError(_resume_blocker(snapshot.checkpoints))
         if not request.approve_spec:
             return True
         if any(a.action == SPEC_APPROVAL for a in ledger.restore().approvals):
@@ -1361,7 +1378,15 @@ class SpecRun:
                         self._require_enabled()
                     budget.begin_iteration()
                     ledger.record_checkpoint("spec", item.path)
-                    candidate = self._prepare(item, budget, generated=generated)
+                    try:
+                        candidate = self._prepare(item, budget, generated=generated)
+                    except PilotError as error:
+                        # A resume reports this instead of a later, less useful check;
+                        # file-size blocks have their own resume path.
+                        checkpoints = ledger.restore().checkpoints
+                        if "agent_summary" in checkpoints and not isinstance(error, FileSizeError):
+                            ledger.record_checkpoint("implement_failure", str(error))
+                        raise
                 ledger.record_checkpoint("candidate", json.dumps(asdict(candidate), sort_keys=True))
             if request.auto_review and "review" not in ledger.restore().checkpoints:
                 self._review(item, request, candidate, budget)

@@ -523,6 +523,17 @@ def test_prompt_run_rejects_missing_spec_and_code_written_by_spec_agent(runner):
     assert order == ["spec"]
 
 
+def test_prompt_run_resume_after_refused_implementation_repeats_the_real_reason(runner):
+    item, agents, order = prompt_run(runner, {"specs/x/prd.md": "# Spec\n"}, slug="x")
+    agents["implement"] = agent_writing({"specs/x/state.json": '{"open": ["Q-001"]}\n'})
+    with pytest.raises(PilotError, match="changed only specification files"):
+        runner.run(item.run_id)
+
+    with pytest.raises(PilotError, match="Resuming cannot change.*only specification files"):
+        runner.run(item.run_id)
+    assert order == ["spec", "implement"]
+
+
 def test_prompt_enqueue_validates_slug_and_existing_spec(runner):
     assert prompt_slug("Add a Dark-Mode toggle, please!") == "add-a-dark-mode-toggle-please"
     for slug, match in (("Bad Slug", "Spec name"), ("feature", "already exists")):
