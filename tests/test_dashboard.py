@@ -1179,3 +1179,18 @@ def test_given_fusion_session_fails_then_run_names_fusion_and_shows_session_mode
     assert run["sessions"] == [
         {"role": "implement", "chosen": "", "requested": "fusion:high", "confirmed": "gpt-6-luna"}
     ]
+
+
+def test_new_run_setup_offers_fusion_tiers_and_account_models_defaulting_to_fusion_high(operator):
+    dashboard, request = operator
+    dashboard.models = [f"model-{index}" for index in range(25)]
+    setup = json.loads(request("/api/setup")[1])
+    assert [choice["value"] for choice in setup["fusion"]] == [
+        "fusion:standard",
+        "fusion:high",
+        "fusion:max",
+    ]
+    assert setup["models"] == dashboard.models and setup["default_model"] == "fusion:high"
+
+    dashboard.model = "gpt-6-luna"
+    assert json.loads(request("/api/setup")[1])["default_model"] == "gpt-6-luna"

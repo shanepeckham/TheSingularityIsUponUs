@@ -67,6 +67,7 @@ _RUN_FILES = {
     "validation": ("Validation output", "validation.txt"),
 }
 _LIMIT = 256 * 1024
+DEFAULT_MODEL_CHOICE = "fusion:high"
 _ADVICE = {
     "stale_base": "Open a new run with the saved input against the current base.",
     "github_permissions": "Check the GitHub token's repository access, then resume.",
@@ -327,6 +328,9 @@ class MissionControl:
         pr = next((n for n in state.pull_request_ids if n.isascii() and n.isdecimal()), None)
         busy = board.busy()
         terminal = status in {"cancelled", "merged", "rejected", "superseded"}
+        scoped = any(":" in kind for kind in state.spec_activity)
+        # Runs recorded before per-session models kept only the latest session's model.
+        legacy_model = None if scoped else state.spec_activity.get("model")
         return {
             "id": run_id,
             "title": self.title(item),
@@ -358,7 +362,8 @@ class MissionControl:
                     "role": role,
                     "chosen": request.model_for(role) or board.model or "",
                     "requested": state.spec_activity.get(f"requested_model:{role}"),
-                    "confirmed": state.spec_activity.get(f"model:{role}"),
+                    "confirmed": state.spec_activity.get(f"model:{role}")
+                    or (legacy_model if role == "implement" else None),
                 }
                 for role, used in (
                     ("spec", bool(request.prompt)),
@@ -596,6 +601,11 @@ class MissionControl:
             "error": profile_error,
             "models": board.models,
             "model": board.model or "",
+            "fusion": [
+                {"value": choice, "label": f"Copilot Fusion ({choice.partition(':')[2]})"}
+                for choice in FUSION_CHOICES
+            ],
+            "default_model": board.model or DEFAULT_MODEL_CHOICE,
             "defaults": {
                 "agent": DEFAULT_AGENT,
                 "spec_agent": DEFAULT_SPEC_AGENT,

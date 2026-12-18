@@ -578,9 +578,12 @@ async function setupCreation(reuse) {
     input("preset").querySelector('[value="guided"]').disabled = !prompt;
     input("prompt").required = prompt;
     input("spec").required = !prompt;
-    for (const key of ["prompt", "slug", "spec", "approve_spec", "spec_agent"]) {
+    for (const key of ["prompt", "slug", "spec", "approve_spec", "spec_agent", "spec_model"]) {
       input(key).disabled = key === "spec" ? prompt : !prompt;
     }
+    $("spec-model-field").hidden = !prompt;
+    $("review-model-field").hidden = !input("auto_review").checked;
+    input("review_model").disabled = !input("auto_review").checked;
     if (!prompt && input("preset").value === "guided") input("preset").value = "supervised";
     policyText(form);
   };
@@ -596,8 +599,9 @@ async function setupCreation(reuse) {
   });
   input("auto_merge").addEventListener("change", () => {
     if (input("auto_merge").checked) input("auto_review").checked = true;
-    policyText(form);
+    template();
   });
+  input("auto_review").addEventListener("change", template);
   form.addEventListener("invalid", (event) => {
     const details = event.target.closest("details");
     if (details) details.open = true;
@@ -641,8 +645,19 @@ async function setupCreation(reuse) {
     if (!form.isConnected) return;
     const option = (value, label = value) => node("option", { value }, label);
     $("available-specs").replaceChildren(...data.specs.map((path) => option(path)));
-    $("available-models").replaceChildren(...data.models.map((model) => option(model)));
-    input("model").value = data.model;
+    const modelInputs = ["spec_model", "model", "review_model"].map(input);
+    const chooseModel = (control, value) => {
+      if (value && ![...control.options].some((item) => item.value === value)) {
+        control.append(option(value, `${value} (not in the account's model list)`));
+      }
+      control.value = value || data.default_model;
+    };
+    for (const control of modelInputs) {
+      control.replaceChildren(
+        node("optgroup", { label: "Copilot Fusion" }, data.fusion.map(({ value, label }) => option(value, label))),
+        node("optgroup", { label: "Named models" }, data.models.map((model) => option(model))));
+      chooseModel(control, data.default_model);
+    }
     input("command").value = data.command;
     input("allowed").value = data.allowed;
     $("detection").textContent = data.error || data.evidence.join(" ");
@@ -668,7 +683,10 @@ async function setupCreation(reuse) {
       if (!form.isConnected) return;
       input("template").value = run.spec_agent ? "prompt" : "spec";
       input("preset").value = run.mode === "autonomous" ? "autonomous" : "supervised";
-      input("model").value = run.configured_model || "";
+      for (const session of run.sessions) {
+        chooseModel(input(session.role === "implement" ? "model" : `${session.role}_model`), session.chosen);
+      }
+      input("auto_review").checked = run.sessions.some(({ role }) => role === "review");
       input("command").value = run.command;
       input("allowed").value = run.allowed;
       if (data.plugins.some(({ root }) => root === run.plugin)) {

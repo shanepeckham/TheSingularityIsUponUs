@@ -428,7 +428,7 @@ class Dashboard:
             )
 
     def load_models(self) -> None:
-        """Fill the model suggestions; a failure leaves the free-text field usable."""
+        """Fill the named-model choices; on failure, Copilot Fusion remains selectable."""
         try:
             self.models = list_models()
         except Exception as error:  # noqa: BLE001 - suggestions are optional

@@ -75,10 +75,15 @@
       <div class="fields">
         <label>Agent plugin <select id="plugin" required></select></label>
         <label>Implementing agent <select id="implementer" required></select></label>
-        <label>Model <input name="model" list="available-models" placeholder="Copilot default">
-          <datalist id="available-models"></datalist>
-        </label>
       </div>
+      <fieldset class="models">
+        <legend>Models <span class="muted">(Copilot Fusion picks a model for each turn)</span></legend>
+        <div class="fields">
+          <label id="spec-model-field">Spec session <select name="spec_model" required></select></label>
+          <label>Implement session <select name="model" required></select></label>
+          <label id="review-model-field">Review session <select name="review_model" required></select></label>
+        </div>
+      </fieldset>
       <details class="section">
         <summary>Budget, tests and review policy</summary>
         <div class="form-stack">
