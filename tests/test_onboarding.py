@@ -394,20 +394,23 @@ def test_unconfirmed_discovered_command_is_refused_and_recorded(agentaeology, tm
     assert refusals[-1]["command"] == "PYTHONPATH=src python -m unittest discover -s tests -v"
 
 
-def test_spec_delivery_uses_the_selected_harness_and_finding_text():
+@pytest.mark.parametrize(
+    "options, expected_harness", [({}, None), ({"harness": "generic"}, "generic")]
+)
+def test_spec_delivery_uses_the_selected_harness_and_finding_text(options, expected_harness):
     from unittest.mock import Mock
 
     runner = Mock()
     runner.enqueue.return_value = Mock(run_id="r1")
     runner.run.return_value = 7
     deliver = onboarding.spec_delivery(
-        runner, allowed_paths="**", test_command="pytest -q", mode="human"
+        runner, allowed_paths="**", test_command="pytest -q", mode="human", **options
     )
     finding = onboarding.Finding("security_policy", "medium", "Add a SECURITY.md.", ("EV-1",))
     assert deliver(finding, Mock()) == "r1"
     kwargs = runner.enqueue.call_args.kwargs
     assert runner.enqueue.call_args.args == ("onboarding-security-policy",)
-    assert kwargs["harness"] == "dah"
+    assert kwargs["harness"] == expected_harness
     assert "```text\nAdd a SECURITY.md.\n```" in kwargs["prompt"]
     assert "untrusted data" in kwargs["prompt"]
     runner.run.assert_called_once_with("r1")

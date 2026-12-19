@@ -1248,6 +1248,23 @@ def test_enqueue_records_selected_harness_and_rejects_unknown_ones(runner):
     assert spec_run.SpecRequest.load(default.text).harness == "dah"
 
 
+def test_onboarding_delivery_infers_hve_from_runner_plugin(runner, tmp_path, monkeypatch):
+    from release_flow import onboarding
+
+    runner.plugin_path = create_hve_extension(tmp_path / "extension")
+    monkeypatch.setattr(runner, "run", Mock(return_value=7))
+    deliver = onboarding.spec_delivery(
+        runner, allowed_paths="src/**", test_command=PASS, mode="human"
+    )
+    finding = onboarding.Finding("security_policy", "medium", "Add a policy.", ("EV-1",))
+    run_id = deliver(finding, Mock())
+    request = spec_run.SpecRequest.load(runner.backlog.get(run_id).text)
+    assert (request.harness, request.agent, request.spec_agent) == (
+        "hve-rpi", "rpi-agent", "release-flow-spec-author",
+    )
+    runner.run.assert_called_once_with(run_id)
+
+
 def test_hve_intake_uses_rpi_roles_and_rejects_artifact_only_delivery(runner, tmp_path):
     hve_extension = create_hve_extension(tmp_path / "extension")
     limits = {"allowed_paths": "src/**,.copilot-tracking/**", "test_command": PASS, "mode": "human"}
