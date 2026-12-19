@@ -477,7 +477,8 @@ class Dashboard:
     def run_budget(fields: dict[str, str]) -> BudgetConfig:
         budget = BudgetConfig(
             max_issues=0,
-            max_pull_requests=int(fields["quota"]),
+            # An unticked "Publish a draft PR" box is omitted from the form, meaning none.
+            max_pull_requests=int(fields.get("quota") or 0),
             max_runtime_minutes=int(fields["minutes"]),
             **({"max_premium_requests": int(fields["premium"])} if fields.get("premium") else {}),
             **({"max_file_mib": int(fields["file_mib"])} if fields.get("file_mib") else {}),
@@ -597,7 +598,7 @@ class Dashboard:
             )
         if start:
             budget = {
-                "quota": fields.get("quota", "1"),
+                "quota": fields.get("quota", "0"),
                 "minutes": fields["minutes"],
                 "premium": fields["premium"],
                 "file_mib": fields.get("file_mib", ""),
@@ -1070,8 +1071,8 @@ class Dashboard:
             )
             run = self.form(
                 f"{prefix}/run",
-                '<div class="actions"><label>Draft quota <input name="quota" type="number"'
-                ' min="0" max="1" value="1" required></label>'
+                '<div class="actions"><label><input name="quota" type="checkbox" value="1"'
+                " checked> Publish a draft PR</label>"
                 '<label>Runtime limit (minutes) <input name="minutes" type="number"'
                 f' min="0" value="120" required></label>{premium}</div>',
                 "Reconcile" if attempted else "Start / resume",

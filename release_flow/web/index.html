@@ -90,7 +90,6 @@
           <div class="fields">
             <label>Premium request limit <input name="premium" type="number" min="0" value="100" required></label>
             <label>Runtime limit (minutes) <input name="minutes" type="number" min="0" value="120" required></label>
-            <label>Draft PR quota <input name="quota" type="number" min="0" max="1" value="1" required></label>
             <label>Max file size (MiB) <input name="file_mib" type="number" min="1" max="10" value="1" required></label>
           </div>
           <div class="fields">
@@ -98,6 +97,7 @@
             <label>Review agent <select name="reviewer"></select></label>
           </div>
           <div class="options">
+            <label title="Each run opens at most one draft PR. Clear this to prepare and test the change without publishing."><input name="quota" type="checkbox" value="1" checked> Publish a draft PR</label>
             <label><input name="require_code" type="checkbox" value="1" checked> Require code changes</label>
             <label id="spec-gate"><input name="approve_spec" type="checkbox" value="1" checked> Pause for spec approval</label>
             <label><input name="auto_review" type="checkbox" value="1"> Run an independent agent review</label>

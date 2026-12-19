@@ -186,7 +186,8 @@ def test_stop_remains_available_during_a_run(operator, monkeypatch):
     monkeypatch.setattr(dashboard, "run", run)
     dashboard.backlog.set_enabled(True, repo=dashboard.repo)
     try:
-        fields = {"csrf": dashboard.token, "run_id": item.run_id, "minutes": "5", "quota": "0"}
+        # An unticked "Publish a draft PR" checkbox omits quota; the run publishes nothing.
+        fields = {"csrf": dashboard.token, "run_id": item.run_id, "minutes": "5"}
         assert request("/run", fields)[0] == 303
         assert ready.wait(2)
         assert "in progress" in request()[1]
