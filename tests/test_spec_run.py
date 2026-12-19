@@ -474,8 +474,10 @@ def test_prompt_run_writes_spec_then_implements_and_commits_both(runner, source)
     spec_prompt = agents["spec"].calls[0][1]
     assert "Set VALUE to 2 and keep it configurable." in spec_prompt
     assert "dah new set-value --with prd" in spec_prompt
+    assert "implementing agent may change only files matching: src/**" in spec_prompt
     workspace, prompt = agents["implement"].calls[0]
     assert workspace == agents["spec"].calls[0][0] and "specs/set-value/prd.md" in prompt
+    assert "follow-up in\n`specs/set-value/state.json`" in prompt
     checkpoints = runner.ledger(item).restore().checkpoints
     assert "generated_spec" in checkpoints and "spec_approval_pending" not in checkpoints
     assert runner.generated_spec_path(item.run_id).read_text().startswith("# Set VALUE")
@@ -526,7 +528,7 @@ def test_prompt_run_rejects_missing_spec_and_code_written_by_spec_agent(runner):
 def test_prompt_run_resume_after_refused_implementation_repeats_the_real_reason(runner):
     item, agents, order = prompt_run(runner, {"specs/x/prd.md": "# Spec\n"}, slug="x")
     agents["implement"] = agent_writing({"specs/x/state.json": '{"open": ["Q-001"]}\n'})
-    with pytest.raises(PilotError, match="changed only specification files"):
+    with pytest.raises(PilotError, match="only specification files.*agent reported: Implemented"):
         runner.run(item.run_id)
 
     with pytest.raises(PilotError, match="Resuming cannot change.*only specification files"):

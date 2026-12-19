@@ -506,12 +506,15 @@ def build_prompt(repo: str, item: WorkItem, request: SpecRequest) -> str:
     slug = spec_slug(item.path)
     workflow = harness_adapter(request.harness).delivery_workflow(request.agent, slug)
     code = (
-        """
+        f"""
 Deliverable: working code. Implement the specification in the product source and tests
 within the allowed paths. Specification, plan, or state documents alone are not a deliverable;
-a change that touches only `specs/**` fails the run. If the specification cannot be delivered
-as code (for example, it needs manual device testing or a missing decision), record the
-blocker and stop; do not edit documents to look complete.
+a change that touches only `specs/**` fails the run. If a requirement needs a file outside the
+allowed paths, deliver every requirement that fits, record the rest as a follow-up in
+`specs/{slug}/state.json`, and say so in your summary; do not stop the whole run for it.
+Record a blocker and stop only when no part of the specification can be delivered as code
+(for example, it needs manual device testing or a missing decision); do not edit documents
+to look complete.
 """
         if request.require_code
         else ""
@@ -549,6 +552,12 @@ Limits enforced by the controller; a change outside them stops the run:
 - Change only files under `specs/{slug}/`. Do not write product code or tests yet.
 - `{item.path}` must exist when you finish.
 - Do not push, open pull requests, or contact GitHub.
+
+The implementing agent may change only files matching: {", ".join(request.allowed_paths)}.
+{"It must deliver working code, not documents alone." if request.require_code else ""}
+Every requirement and acceptance criterion must be deliverable within those paths. When the
+request asks for work elsewhere (for example a root README or a docs folder that is not
+listed), put it under Out of scope as a follow-up instead of making it a requirement.
 
 Finish with a short summary of the spec and its assumptions.
 
@@ -1761,10 +1770,11 @@ class SpecRun:
             path == item.path or any(_matches_path_pattern(path, p) for p in documentation_paths)
             for path in changes
         ):
+            summary = " ".join(ledger.restore().checkpoints.get("agent_summary", "").split())
+            reason = f" The agent reported: {summary[:400]}" if summary else ""
             raise PilotError(
-                "The agent changed only specification files, but this run requires code. "
-                "Read the agent summary for its blocker, or queue a spec that can be "
-                "implemented in code"
+                "The agent changed only specification files, but this run requires code."
+                f"{reason} Queue a spec that can be implemented in code within the allowed paths"
             )
         limit = self.budget.max_file_mib * MIB
         failing = refused_files(workspace, tree, changes, limit)
