@@ -1,0 +1,19 @@
+# DAH eval results, 2026-12-19 (run via dah MCP `dah_run`, equivalent to `python3 -m dah ...`)
+
+$ python3 -m dah eval specs/research-best-in-class-autonomous-agentic/inputs.md
+DAH specs/research-best-in-class-autonomous-agentic/inputs.md 100/100 ready · gates ok
+structure 100 · provenance 100 · concision 100
+fix: none
+
+$ python3 -m dah eval specs/research-best-in-class-autonomous-agentic/prd.md
+DAH specs/research-best-in-class-autonomous-agentic/prd.md 99/100 ready · gates ok
+structure 100 · traceability 100 · clarity 100 · testability 100 · measurability 100 · concision 93
+fix: [1] readability: improve · [2] sentences: 4 sentence(s) over 30 words
+
+$ python3 -m dah trace research-best-in-class-autonomous-agentic
+research-best-in-class-autonomous-agentic: ok (FR/US with AC 8/8)
+
+$ python3 -m dah check
+research-best-in-class-autonomous-agentic | inputs | 100 | ready | draft | ok
+research-best-in-class-autonomous-agentic | prd    |  99 | ready | draft | ok
+Result: PASS
