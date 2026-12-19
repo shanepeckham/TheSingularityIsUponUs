@@ -1,0 +1,22 @@
+{
+  "slug": "research-best-in-class-autonomous-agentic",
+  "title": "Research Best In Class Autonomous Agentic",
+  "phase": "done",
+  "mode": "auto",
+  "guidance": "full",
+  "owner": "",
+  "created": "2026-12-19",
+  "updated": "2026-12-19",
+  "next": "None required; FUT-001 through FUT-003 are deferred",
+  "decisions": [
+    "DEC-001: Select the per-run validation timeout",
+    "DEC-002: Accept integer seconds from 1 through 86400 via CLI and API"
+  ],
+  "blockers": [],
+  "follow_ups": [
+    {"id": "FUT-001", "summary": "Bounded controller repair after test failure"},
+    {"id": "FUT-002", "summary": "Dedicated runtime QA stage"},
+    {"id": "FUT-003", "summary": "Dashboard control for the validation deadline"}
+  ],
+  "dt": null
+}

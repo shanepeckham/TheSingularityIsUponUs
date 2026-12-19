@@ -95,10 +95,10 @@ def _run(
     except subprocess.CalledProcessError as error:
         details = (error.stderr or error.stdout or "").strip()[-2000:]
         raise PilotError(
-            f"{args[0]} {args[1]} failed (exit {error.returncode}): {details}"
+            f"{' '.join(args[:2])} failed (exit {error.returncode}): {details}"
         ) from error
     except (OSError, subprocess.TimeoutExpired) as error:
-        raise PilotError(f"{args[0]} {args[1]} could not complete: {error}") from error
+        raise PilotError(f"{' '.join(args[:2])} could not complete: {error}") from error
     return result.stdout.strip()
 
 

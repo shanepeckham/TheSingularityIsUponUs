@@ -95,9 +95,11 @@ def test_spec_enqueue_from_prompt_file_passes_prompt_and_spec_options(tmp_path, 
             "--repo", "owner/project", "--path", str(tmp_path), "spec-enqueue",
             "--prompt-file", str(prompt), "--slug", "dark-mode", "--spec-agent", "dah-prd-builder",
             "--approve-spec", "--allowed-paths", "src/**", "--test-command", "pytest -q",
+            "--test-timeout-seconds", "600",
         ]
     )  # fmt: skip
 
     args, options = runner.enqueue.call_args
     assert args == ("dark-mode",) and options["prompt"] == "Add dark mode"
     assert options["spec_agent"] == "dah-prd-builder" and options["approve_spec"]
+    assert options["test_timeout_seconds"] == 600
