@@ -6,7 +6,8 @@ import pytest
 
 from release_flow.backlog import Backlog
 from release_flow.pilot_cli import main
-from release_flow.spec_run import LANE
+from release_flow.spec_run import LANE, SpecRequest
+from tests.test_harness import create_hve_extension
 
 
 def test_given_explicit_repo_when_dashboard_starts_then_uses_target_checkout(tmp_path, monkeypatch):
@@ -94,6 +95,7 @@ def test_spec_enqueue_from_prompt_file_passes_prompt_and_spec_options(tmp_path, 
         [
             "--repo", "owner/project", "--path", str(tmp_path), "spec-enqueue",
             "--prompt-file", str(prompt), "--slug", "dark-mode", "--spec-agent", "dah-prd-builder",
+            "--agent", "custom-agent", "--reviewer", "custom-reviewer",
             "--approve-spec", "--allowed-paths", "src/**", "--test-command", "pytest -q",
             "--test-timeout-seconds", "600",
         ]
@@ -103,3 +105,42 @@ def test_spec_enqueue_from_prompt_file_passes_prompt_and_spec_options(tmp_path, 
     assert args == ("dark-mode",) and options["prompt"] == "Add dark mode"
     assert options["spec_agent"] == "dah-prd-builder" and options["approve_spec"]
     assert options["test_timeout_seconds"] == 600
+    assert options["agent"] == "custom-agent" and options["reviewer"] == "custom-reviewer"
+
+
+@pytest.mark.parametrize(
+    ("hve", "agent_override", "expected_roles"),
+    [
+        (False, [], ("dah-rpi", "dah-prd-builder", "dah-reviewer")),
+        (True, [], ("rpi-agent", "release-flow-spec-author", "release-flow-reviewer")),
+        (
+            True,
+            ["--agent", "rpi-agent"],
+            ("rpi-agent", "release-flow-spec-author", "release-flow-reviewer"),
+        ),
+    ],
+)
+def test_spec_enqueue_defaults_roles_for_selected_harness(
+    tmp_path, monkeypatch, hve, agent_override, expected_roles
+):
+    monkeypatch.setenv("GITHUB_TOKEN", "token")
+    github = MagicMock()
+    repo = github.return_value.__enter__.return_value.get_repo.return_value
+    repo.full_name = "owner/project"
+    repo.get_branch.return_value.commit.sha = "a" * 40
+    monkeypatch.setattr("release_flow.pilot_cli.Github", github)
+    prompt = tmp_path / "prompt.txt"
+    prompt.write_text("Add dark mode", encoding="utf-8")
+    plugin = ["--plugin", str(create_hve_extension(tmp_path / "extension"))] if hve else []
+
+    main(
+        [
+            "--repo", "owner/project", "--path", str(tmp_path), "spec-enqueue",
+            "--prompt-file", str(prompt), "--allowed-paths", "src/**",
+            "--test-command", "pytest -q", "--auto-review", *plugin, *agent_override,
+        ]
+    )  # fmt: skip
+
+    item = Backlog(tmp_path / ".release-flow").list("owner/project", LANE)[0]
+    request = SpecRequest.load(item.text)
+    assert (request.agent, request.spec_agent, request.reviewer) == expected_roles

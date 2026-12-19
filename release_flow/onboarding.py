@@ -956,7 +956,7 @@ def spec_delivery(
     allowed_paths: str,
     test_command: str,
     mode: str,
-    harness: str | None = "dah",
+    harness: str | None = None,
     **options: Any,
 ) -> Deliver:
     """Deliver a finding through SpecRun with its text fenced as untrusted data."""
