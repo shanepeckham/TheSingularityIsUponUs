@@ -16,9 +16,6 @@ from .pilot import LANE, DocsPilot, PilotError
 from .pilot_metrics import collect_baseline
 from .spec_run import LANE as SPEC_LANE
 from .spec_run import (
-    DEFAULT_AGENT,
-    DEFAULT_REVIEWER,
-    DEFAULT_SPEC_AGENT,
     SpecRun,
     cancel_spec_run,
     copilot_factory,
@@ -72,9 +69,7 @@ def main(argv: list[str]) -> None:
     spec_enqueue.add_argument(
         "--slug", default="", help="Spec name for --prompt-file (default: from the prompt)"
     )
-    spec_enqueue.add_argument(
-        "--spec-agent", default=DEFAULT_SPEC_AGENT, help="Plugin agent that writes the spec"
-    )
+    spec_enqueue.add_argument("--spec-agent", help="Plugin agent that writes the spec")
     spec_enqueue.add_argument(
         "--approve-spec",
         action="store_true",
@@ -88,7 +83,7 @@ def main(argv: list[str]) -> None:
     spec_enqueue.add_argument(
         "--plugin", type=Path, help="Installed plugin root (default: --harness-plugin-path)"
     )
-    spec_enqueue.add_argument("--agent", default=DEFAULT_AGENT, help="Plugin agent that implements")
+    spec_enqueue.add_argument("--agent", help="Plugin agent that implements")
     spec_enqueue.add_argument(
         "--run-model", default="", help="Model for this run (default: --model)"
     )
@@ -107,7 +102,7 @@ def main(argv: list[str]) -> None:
     spec_enqueue.add_argument(
         "--auto-review", action="store_true", help="Review the candidate with a read-only agent"
     )
-    spec_enqueue.add_argument("--reviewer", default=DEFAULT_REVIEWER, help="Plugin review agent")
+    spec_enqueue.add_argument("--reviewer", help="Plugin review agent")
     spec_enqueue.add_argument(
         "--harness",
         choices=sorted(HARNESS_ADAPTERS),
