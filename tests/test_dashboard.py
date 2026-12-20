@@ -17,7 +17,7 @@ from github import GithubException
 
 from release_flow.backlog import Backlog, WorkItem
 from release_flow.config import BudgetConfig
-from release_flow.dashboard import _STATUS_SCRIPT, Dashboard, _stage_view, create_server
+from release_flow.dashboard import _STATUS_SCRIPT, Dashboard, _generated, _stage_view, create_server
 from release_flow.dashboard_api import MissionControl
 from release_flow.ledger import RunLedger
 from release_flow.pilot import LANE, PilotError
@@ -866,6 +866,43 @@ def test_prompt_run_shows_spec_stage_and_spec_decision(operator, monkeypatch):
 
     ledger.record_approval(action="implement_generated_spec", approved=True, actor="me")
     assert _stage_view(ledger.restore(), generated=True)[0][:2] == ["done", "current"]
+
+
+@pytest.mark.parametrize("timeout", [0, 86401, "60", True])
+def test_invalid_saved_timeout_is_isolated_from_dashboard_overviews(operator, timeout):
+    dashboard, request = operator
+    valid = _queue_spec(dashboard)
+    invalid = dashboard.backlog.enqueue(
+        dashboard.repo,
+        json.dumps(
+            {
+                "spec": "",
+                "prompt": "Make a feature",
+                "allowed_paths": ["src/**"],
+                "test_command": ["pytest"],
+                "test_timeout_seconds": timeout,
+            }
+        ),
+        lane=SPEC_LANE,
+        path="specs/invalid/prd.md",
+        base=dashboard.base,
+    )
+
+    assert not _generated(invalid)
+    status, page, _ = request()
+    assert status == 200
+    assert f"Cannot read run {invalid.run_id}" in page
+    assert "test_timeout_seconds" in page
+    assert valid.run_id in page
+
+    status, body, _ = request("/api/overview")
+    assert status == 200
+    runs = {run["id"]: run for run in json.loads(body)["runs"]}
+    assert set(runs) == {valid.run_id, invalid.run_id}
+    assert runs[invalid.run_id]["status"] == "failed"
+    assert runs[invalid.run_id]["attention"]
+    assert "test_timeout_seconds" in runs[invalid.run_id]["reason"]
+    assert runs[valid.run_id]["status"] == "queued"
 
 
 def test_given_saved_spec_gate_when_opening_mission_control_then_exposes_review_evidence(

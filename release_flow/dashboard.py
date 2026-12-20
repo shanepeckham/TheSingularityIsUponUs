@@ -342,7 +342,7 @@ def _generated(item: WorkItem) -> bool:
     """Report whether a spec run writes its spec from a prompt; unreadable items do not."""
     try:
         return bool(SpecRequest.load(item.text).prompt)
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError, PilotError):
         return False
 
 
@@ -1182,7 +1182,7 @@ class Dashboard:
                 continue
             try:
                 request = SpecRequest.load(item.text)
-            except (KeyError, TypeError, ValueError) as error:
+            except (KeyError, TypeError, ValueError, PilotError) as error:
                 rows.append(
                     f'<p class="notice">Cannot read run {escape(item.run_id)}: {escape(str(error))}</p>'
                 )
