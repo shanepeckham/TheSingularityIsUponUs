@@ -541,6 +541,28 @@ also accepts `--plugin`, `--agent`, `--run-model`, `--spec-model`,
 `spec-models` to list choices. The spec pause
 switch is separate from the docs pilot switch.
 
+Omit `--test-timeout-seconds` to keep the existing validation deadline of
+1800 seconds (30 minutes), including when resuming older saved runs. To use a
+10-minute deadline for just one run, add the flag at enqueue time:
+
+```bash
+uv run release-flow pilot spec-enqueue --spec specs/feature/prd.md \
+  --allowed-paths 'src/**,tests/**' --test-command 'pytest -q' \
+  --test-timeout-seconds 600
+```
+
+Use the same command without the last option for the default path. Supply a
+whole number from 1 through 86400; invalid values name the setting and are
+rejected before any agent session. The saved deadline applies only to
+`--test-command`, not to agent sessions or publication checks. A timeout fails
+validation and blocks candidate approval and publication.
+
+Integrations using `SpecRun.enqueue(...)` can pass `test_timeout_seconds=600`.
+Omit it or pass `None` to inherit the runner's `test_timeout` constructor
+default. The controller, not the harness adapter, enforces this setting;
+new adapters do not need to implement a timeout hook. Dashboard intake
+continues to use the controller default.
+
 Safety notes:
 
 - The target code and spec are sent to the model.

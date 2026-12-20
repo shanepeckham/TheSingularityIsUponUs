@@ -93,6 +93,14 @@ class SpecRequest:
     harness: str = DEFAULT_HARNESS
     spec_model: str = ""
     review_model: str = ""
+    test_timeout_seconds: int | None = None
+
+    def __post_init__(self) -> None:
+        timeout = self.test_timeout_seconds
+        if timeout is not None and (type(timeout) is not int or not 1 <= timeout <= 86400):
+            raise PilotError(
+                "test_timeout_seconds (--test-timeout-seconds) must be an integer from 1 to 86400"
+            )
 
     def model_for(self, role: str) -> str:
         """Return the model chosen for ``role``; requests without one use ``model`` (NFR-003)."""
@@ -100,11 +108,13 @@ class SpecRequest:
         return chosen or self.model
 
     def dumps(self) -> str:
-        # Unset session models are omitted so saved JSON, and its dedupe key, stays unchanged.
+        # Omit unset overrides to preserve saved JSON and its dedupe key.
         data = asdict(self)
         for key in ("spec_model", "review_model"):
             if not data[key]:
                 del data[key]
+        if self.test_timeout_seconds is None:
+            del data["test_timeout_seconds"]
         return json.dumps(data, sort_keys=True)
 
     @classmethod
@@ -151,6 +161,7 @@ _FLOW_OPTIONS = (
     "harness",
     "spec_model",
     "review_model",
+    "test_timeout_seconds",
 )
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,99}\Z")
 _VERDICT = re.compile(r"^\W*VERDICT\W*:\W*(Complete|Iterate)\b", re.IGNORECASE | re.MULTILINE)
@@ -989,6 +1000,7 @@ class SpecRun:
         harness: str | None = None,
         spec_model: str = "",
         review_model: str = "",
+        test_timeout_seconds: int | None = None,
     ) -> WorkItem:
         """Snapshot the spec (or the prompt to write one from), run inputs and flow options.
 
@@ -1067,6 +1079,7 @@ class SpecRun:
             harness=harness,
             spec_model=spec_model if prompt else "",
             review_model=review_model if auto_review else "",
+            test_timeout_seconds=test_timeout_seconds,
         )
         base_sha = self.repo.get_branch(self.base).commit.sha
         if not _SHA.fullmatch(base_sha):
@@ -1586,9 +1599,17 @@ class SpecRun:
         budget.ledger.record_spec_activity("step", "Checking candidate paths")
         candidate = self._candidate(item, request, workspace, budget.ledger)
         budget.ledger.record_spec_activity("step", "Running validation command")
+        timeout = request.test_timeout_seconds
         output = _run(
-            workspace, request.test_command, env=_test_environment(), timeout=self.test_timeout
+            workspace,
+            request.test_command,
+            env=_test_environment(),
+            timeout=min(
+                self.test_timeout if timeout is None else timeout,
+                budget.remaining_runtime_seconds(),
+            ),
         )
+        budget.remaining_runtime_seconds()
         if self._snapshot_tree(workspace) != candidate.tree:
             raise PilotError("The test command changed tracked files; fix it to be read-only")
         self.patch_path(item.run_id).write_text(

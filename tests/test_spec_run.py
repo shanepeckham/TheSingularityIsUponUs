@@ -14,7 +14,7 @@ from copilot.generated.session_events import SessionEvent
 from github import GithubException
 
 from release_flow.backlog import Backlog
-from release_flow.budget import BudgetLimitError
+from release_flow.budget import BudgetLimitError, BudgetManager
 from release_flow.config import BudgetConfig
 from release_flow.ledger import RunLedger
 from release_flow.pilot import PilotError
@@ -684,6 +684,211 @@ def test_failing_test_command_blocks_approval_and_publication(runner):
     snapshot = runner.ledger(item).restore()
     assert "candidate" not in snapshot.checkpoints and not snapshot.approvals
     runner.repo.create_pull.assert_not_called()
+
+
+def test_spec_validation_timeout_applies_reloaded_option(runner, monkeypatch):
+    validation = Mock(wraps=spec_run._run)
+    monkeypatch.setattr(spec_run, "_run", validation)
+    item = runner.enqueue(
+        "specs/feature/prd.md",
+        allowed_paths="src/**",
+        test_command=PASS,
+        mode="human",
+        test_timeout_seconds=30,
+    )
+    saved = runner.backlog.get(item.run_id)
+    assert json.loads(saved.text)["test_timeout_seconds"] == 30
+    assert runner.run(saved.run_id) is None
+    assert [
+        kwargs["timeout"]
+        for args, kwargs in validation.call_args_list
+        if args[1] == tuple(PASS.split())
+    ] == [30]
+    assert "approval_pending" in runner.ledger(item).restore().checkpoints
+
+
+@pytest.mark.parametrize(("timeout", "expected"), [(86400, 40), (None, 40), (10, 10)])
+def test_spec_validation_timeout_respects_remaining_runtime(runner, monkeypatch, timeout, expected):
+    clock = [0.0]
+    monkeypatch.setattr(
+        spec_run,
+        "BudgetManager",
+        lambda config, ledger: BudgetManager(config, ledger, clock=lambda: clock[0]),
+    )
+    runner.budget = BudgetConfig(max_runtime_minutes=1)
+    agent = runner.agent
+
+    async def implement(workspace, prompt, budget):
+        result = await agent(workspace, prompt, budget)
+        clock[0] = 20
+        return result
+
+    runner.agent = implement
+    validation = Mock(wraps=spec_run._run)
+    monkeypatch.setattr(spec_run, "_run", validation)
+    item = runner.enqueue(
+        "specs/feature/prd.md",
+        allowed_paths="src/**",
+        test_command=PASS,
+        mode="human",
+        test_timeout_seconds=timeout,
+    )
+    assert runner.run(item.run_id) is None
+    assert [
+        kwargs["timeout"]
+        for args, kwargs in validation.call_args_list
+        if args[1] == tuple(PASS.split())
+    ] == [expected]
+    assert "approval_pending" in runner.ledger(item).restore().checkpoints
+
+
+@pytest.mark.parametrize("mode", ["human", "autonomous"])
+@pytest.mark.parametrize("exhausted_before_validation", [True, False])
+def test_spec_validation_exhausted_runtime_blocks_candidate(
+    runner, monkeypatch, mode, exhausted_before_validation
+):
+    clock = [0.0]
+    monkeypatch.setattr(
+        spec_run,
+        "BudgetManager",
+        lambda config, ledger: BudgetManager(config, ledger, clock=lambda: clock[0]),
+    )
+    runner.budget = BudgetConfig(max_runtime_minutes=1)
+    agent = runner.agent
+
+    async def implement(workspace, prompt, budget):
+        result = await agent(workspace, prompt, budget)
+        clock[0] = 60 if exhausted_before_validation else 20
+        return result
+
+    runner.agent = implement
+    run = spec_run._run
+    validation_calls = []
+
+    def validate(*args, **kwargs):
+        if args[1] == tuple(PASS.split()):
+            validation_calls.append(kwargs["timeout"])
+            clock[0] = 60
+            return ""
+        return run(*args, **kwargs)
+
+    monkeypatch.setattr(spec_run, "_run", validate)
+    item = runner.enqueue(
+        "specs/feature/prd.md",
+        allowed_paths="src/**",
+        test_command=PASS,
+        mode=mode,
+        test_timeout_seconds=86400,
+    )
+    with pytest.raises(BudgetLimitError, match="max_runtime_minutes"):
+        runner.run(item.run_id)
+    assert validation_calls == ([] if exhausted_before_validation else [40])
+    checkpoints = runner.ledger(item).restore().checkpoints
+    assert "candidate" not in checkpoints and "approval_pending" not in checkpoints
+    assert not runner.patch_path(item.run_id).exists()
+    assert not (runner.workspace(item.run_id) / "validation.txt").exists()
+    runner.repo.create_pull.assert_not_called()
+
+
+def test_spec_validation_timeout_blocks_candidate(runner, tmp_path):
+    command = tmp_path / "slow-validation"
+    command.write_text("#!/bin/sh\nexec sleep 10\n", encoding="utf-8")
+    command.chmod(0o700)
+    item = runner.enqueue(
+        "specs/feature/prd.md",
+        allowed_paths="src/**",
+        test_command=[str(command)],
+        mode="autonomous",
+        test_timeout_seconds=1,
+    )
+    with pytest.raises(PilotError, match="timed out after 1 seconds"):
+        runner.run(item.run_id)
+    checkpoints = runner.ledger(item).restore().checkpoints
+    assert "candidate" not in checkpoints and "approval_pending" not in checkpoints
+    assert not runner.patch_path(item.run_id).exists()
+    runner.repo.create_pull.assert_not_called()
+
+
+@pytest.mark.parametrize("invalid", [0, -1, 86401, 1.5, True, "30"])
+def test_spec_validation_timeout_rejects_invalid_values(runner, invalid):
+    with pytest.raises(PilotError, match="test.timeout.seconds"):
+        runner.enqueue(
+            "specs/feature/prd.md",
+            allowed_paths="src/**",
+            test_command=PASS,
+            mode="human",
+            test_timeout_seconds=invalid,
+        )
+    runner.repo.get_branch.assert_not_called()
+    assert not runner.agent.calls
+
+
+def test_spec_validation_timeout_rejects_invalid_saved_value_before_agent(runner):
+    item = queue(runner)
+    invalid = runner.backlog.enqueue(
+        item.repo,
+        json.dumps({**json.loads(item.text), "test_timeout_seconds": 0}),
+        lane=item.lane,
+        path=item.path,
+        base=item.base,
+        base_sha=item.base_sha,
+        mode=item.mode,
+    )
+    with pytest.raises(PilotError, match="test.timeout.seconds"):
+        runner.run(invalid.run_id)
+    assert not runner.agent.calls
+
+
+def test_spec_validation_timeout_preserves_scope_gate(runner, monkeypatch):
+    validation = Mock(wraps=spec_run._run)
+    monkeypatch.setattr(spec_run, "_run", validation)
+    runner.agent = agent_writing({"src/app.py": "VALUE = 2\n", "README.md": "unallowed\n"})
+    item = runner.enqueue(
+        "specs/feature/prd.md",
+        allowed_paths="src/**",
+        test_command=PASS,
+        mode="autonomous",
+        test_timeout_seconds=86400,
+    )
+    with pytest.raises(PilotError, match="README.md is outside"):
+        runner.run(item.run_id)
+    assert not any(args[1] == tuple(PASS.split()) for args, _ in validation.call_args_list)
+    runner.repo.create_pull.assert_not_called()
+
+
+@pytest.mark.parametrize("controller_timeout", [1800, 43])
+def test_spec_validation_timeout_legacy_request_keeps_default(
+    runner, monkeypatch, controller_timeout
+):
+    runner.test_timeout = controller_timeout
+    default = queue(runner)
+    original = {
+        "spec": "# Feature\n\nSet VALUE to 2.\n",
+        "allowed_paths": ["src/**"],
+        "test_command": PASS.split(),
+        "plugin": "",
+        "agent": "dah-rpi",
+        "model": "",
+        "require_code": True,
+        "auto_review": False,
+        "reviewer": "dah-reviewer",
+        "auto_merge": False,
+        "prompt": "",
+        "spec_agent": "dah-prd-builder",
+        "approve_spec": False,
+        "harness": "dah",
+    }
+    legacy = json.dumps(original, sort_keys=True)
+    assert default.text == legacy
+    validation = Mock(wraps=spec_run._run)
+    monkeypatch.setattr(spec_run, "_run", validation)
+    assert runner.run(default.run_id) is None
+    assert [
+        kwargs["timeout"]
+        for args, kwargs in validation.call_args_list
+        if args[1] == tuple(PASS.split())
+    ] == [controller_timeout]
+    assert "approval_pending" in runner.ledger(default).restore().checkpoints
 
 
 def test_pause_and_quota_stop_before_agent_or_github_writes(runner):

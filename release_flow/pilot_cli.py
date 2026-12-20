@@ -79,6 +79,11 @@ def main(argv: list[str]) -> None:
         "--allowed-paths", required=True, help="Comma-separated globs the run may change"
     )
     spec_enqueue.add_argument("--test-command", required=True, help="Gate run without a shell")
+    spec_enqueue.add_argument(
+        "--test-timeout-seconds",
+        type=int,
+        help="Validation command deadline in seconds (1-86400; default: 1800)",
+    )
     spec_enqueue.add_argument("--approval-mode", choices=("human", "autonomous"), default="human")
     spec_enqueue.add_argument(
         "--plugin", type=Path, help="Installed plugin root (default: --harness-plugin-path)"
@@ -274,6 +279,7 @@ def main(argv: list[str]) -> None:
                         spec,
                         allowed_paths=args.allowed_paths,
                         test_command=args.test_command,
+                        test_timeout_seconds=args.test_timeout_seconds,
                         mode=args.approval_mode,
                         plugin=args.plugin,
                         agent=args.agent,

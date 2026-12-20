@@ -190,7 +190,7 @@ class MissionControl:
             try:
                 state = RunLedger(item.run_id, directory=board.backlog.directory).restore()
                 request = SpecRequest.load(item.text)
-            except (KeyError, TypeError, ValueError) as error:
+            except (KeyError, TypeError, ValueError, PilotError) as error:
                 runs.append(
                     dict(
                         id=item.run_id,
