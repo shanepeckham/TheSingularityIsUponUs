@@ -14,7 +14,7 @@ from copilot.generated.session_events import SessionEvent
 from github import GithubException
 
 from release_flow.backlog import Backlog
-from release_flow.budget import BudgetLimitError
+from release_flow.budget import BudgetLimitError, BudgetManager
 from release_flow.config import BudgetConfig
 from release_flow.ledger import RunLedger
 from release_flow.pilot import PilotError
@@ -705,6 +705,89 @@ def test_spec_validation_timeout_applies_reloaded_option(runner, monkeypatch):
         if args[1] == tuple(PASS.split())
     ] == [30]
     assert "approval_pending" in runner.ledger(item).restore().checkpoints
+
+
+@pytest.mark.parametrize(("timeout", "expected"), [(86400, 40), (None, 40), (10, 10)])
+def test_spec_validation_timeout_respects_remaining_runtime(runner, monkeypatch, timeout, expected):
+    clock = [0.0]
+    monkeypatch.setattr(
+        spec_run,
+        "BudgetManager",
+        lambda config, ledger: BudgetManager(config, ledger, clock=lambda: clock[0]),
+    )
+    runner.budget = BudgetConfig(max_runtime_minutes=1)
+    agent = runner.agent
+
+    async def implement(workspace, prompt, budget):
+        result = await agent(workspace, prompt, budget)
+        clock[0] = 20
+        return result
+
+    runner.agent = implement
+    validation = Mock(wraps=spec_run._run)
+    monkeypatch.setattr(spec_run, "_run", validation)
+    item = runner.enqueue(
+        "specs/feature/prd.md",
+        allowed_paths="src/**",
+        test_command=PASS,
+        mode="human",
+        test_timeout_seconds=timeout,
+    )
+    assert runner.run(item.run_id) is None
+    assert [
+        kwargs["timeout"]
+        for args, kwargs in validation.call_args_list
+        if args[1] == tuple(PASS.split())
+    ] == [expected]
+    assert "approval_pending" in runner.ledger(item).restore().checkpoints
+
+
+@pytest.mark.parametrize("mode", ["human", "autonomous"])
+@pytest.mark.parametrize("exhausted_before_validation", [True, False])
+def test_spec_validation_exhausted_runtime_blocks_candidate(
+    runner, monkeypatch, mode, exhausted_before_validation
+):
+    clock = [0.0]
+    monkeypatch.setattr(
+        spec_run,
+        "BudgetManager",
+        lambda config, ledger: BudgetManager(config, ledger, clock=lambda: clock[0]),
+    )
+    runner.budget = BudgetConfig(max_runtime_minutes=1)
+    agent = runner.agent
+
+    async def implement(workspace, prompt, budget):
+        result = await agent(workspace, prompt, budget)
+        clock[0] = 60 if exhausted_before_validation else 20
+        return result
+
+    runner.agent = implement
+    run = spec_run._run
+    validation_calls = []
+
+    def validate(*args, **kwargs):
+        if args[1] == tuple(PASS.split()):
+            validation_calls.append(kwargs["timeout"])
+            clock[0] = 60
+            return ""
+        return run(*args, **kwargs)
+
+    monkeypatch.setattr(spec_run, "_run", validate)
+    item = runner.enqueue(
+        "specs/feature/prd.md",
+        allowed_paths="src/**",
+        test_command=PASS,
+        mode=mode,
+        test_timeout_seconds=86400,
+    )
+    with pytest.raises(BudgetLimitError, match="max_runtime_minutes"):
+        runner.run(item.run_id)
+    assert validation_calls == ([] if exhausted_before_validation else [40])
+    checkpoints = runner.ledger(item).restore().checkpoints
+    assert "candidate" not in checkpoints and "approval_pending" not in checkpoints
+    assert not runner.patch_path(item.run_id).exists()
+    assert not (runner.workspace(item.run_id) / "validation.txt").exists()
+    runner.repo.create_pull.assert_not_called()
 
 
 def test_spec_validation_timeout_blocks_candidate(runner, tmp_path):

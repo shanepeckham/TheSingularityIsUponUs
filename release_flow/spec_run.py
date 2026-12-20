@@ -1604,8 +1604,12 @@ class SpecRun:
             workspace,
             request.test_command,
             env=_test_environment(),
-            timeout=self.test_timeout if timeout is None else timeout,
+            timeout=min(
+                self.test_timeout if timeout is None else timeout,
+                budget.remaining_runtime_seconds(),
+            ),
         )
+        budget.remaining_runtime_seconds()
         if self._snapshot_tree(workspace) != candidate.tree:
             raise PilotError("The test command changed tracked files; fix it to be read-only")
         self.patch_path(item.run_id).write_text(

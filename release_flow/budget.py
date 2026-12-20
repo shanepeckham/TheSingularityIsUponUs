@@ -166,6 +166,10 @@ class BudgetManager:
         completed = self.ledger.restore().iteration_count
         return max(0, self.config.max_iterations - completed)
 
+    def remaining_runtime_seconds(self) -> float:
+        """Return the remaining active runtime, or raise if it is exhausted."""
+        return self._ensure_runtime(reservation_seconds=0)
+
     def begin_iteration(self) -> None:
         """Persist an iteration start after checking runtime and iteration caps."""
         snapshot = self.ledger.restore()
@@ -345,7 +349,7 @@ class BudgetManager:
             )
         self._ensure_runtime(reservation_seconds=timeout)
 
-    def _ensure_runtime(self, *, reservation_seconds: float) -> None:
+    def _ensure_runtime(self, *, reservation_seconds: float) -> float:
         limit_seconds = self.config.max_runtime_minutes * 60
         elapsed_seconds = max(0.0, self._clock() - self._started_monotonic)
         if (
@@ -360,6 +364,7 @@ class BudgetManager:
                 f"(elapsed {elapsed_seconds:.1f}s, reserved "
                 f"{reservation_seconds:.1f}s, remaining {remaining_seconds:.1f}s).",
             )
+        return limit_seconds - elapsed_seconds
 
     def _settle_call(
         self,
