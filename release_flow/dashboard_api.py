@@ -35,6 +35,7 @@ from .spec_run import (
     DEFAULT_SPEC_AGENT,
     GENERATED_SPEC_NAME,
     LANE,
+    MERGE_APPROVAL,
     MIB,
     SPEC_APPROVAL,
     FUSION_CHOICES,
@@ -228,7 +229,12 @@ class MissionControl:
         replacement = board.backlog.replacement(run_id)
         checkpoints = state.checkpoints
         spec_decision = next((a for a in state.approvals if a.action == SPEC_APPROVAL), None)
-        candidate_decision = next((a for a in state.approvals if a.action != SPEC_APPROVAL), None)
+        candidate_decision = next(
+            (a for a in state.approvals if a.action not in {SPEC_APPROVAL, MERGE_APPROVAL}
+             and a.actor != "autonomous-spec-policy"),
+            None,
+        )
+        merge_decision = next((a for a in state.approvals if a.action == MERGE_APPROVAL), None)
         approval = None
         code = reason = next_action = ""
         status = "queued"
@@ -275,12 +281,16 @@ class MissionControl:
         elif "approval_pending" in checkpoints and not candidate_decision:
             status, reason = "awaiting_candidate", "Review the tested candidate before publication."
             approval = {"stage": "candidate", "tree": checkpoints["approval_pending"]}
+        elif "merge_approval_pending" in checkpoints and not merge_decision:
+            status, reason = "awaiting_merge", "Review the published candidate before merging."
+            approval = {"stage": "merge", "tree": checkpoints["merge_approval_pending"]}
         elif state.pull_request_ids:
             status = "published"
             reason = state.spec_activity.get("step", "Draft PR created.")
-            if request.auto_merge and reason.startswith("Auto-merge skipped"):
-                status = "awaiting_merge"
-                next_action = "Open the draft in GitHub and review the candidate before merging."
+            if merge_decision and not merge_decision.approved:
+                reason = "Merge denied. The pull request remains open."
+            elif merge_decision:
+                status, reason = "ready", "Merge approved. Resume to recheck CI and merge."
         elif attempt and attempt.state == "active":
             status = "interrupted"
             reason = "The last attempt did not finish and no worker for it is active here."
@@ -385,7 +395,11 @@ class MissionControl:
             and not usage_error
             and code not in {"stale_base", "file_size", "fusion_unavailable"}
             and (enabled or publication_uncertain)
-            and (not pr or (request.auto_merge and status not in {"published", "awaiting_merge"})),
+            and (
+                not pr
+                or bool(merge_decision and merge_decision.approved)
+                or ("ci" in checkpoints and not checkpoints["ci"].endswith(":success"))
+            ),
             "file_block": (
                 {"limit": block.limit, "files": [dict(entry) for entry in block.files]}
                 if block
@@ -661,15 +675,14 @@ class MissionControl:
                 "Budget", "passed", "Limits are valid; recorded usage is checked before each call."
             )
         root, _, agent = fields.get("agent", "").rpartition("::")
-        authoring, review = bool(fields.get("prompt", "").strip()), fields.get("auto_review") == "1"
+        authoring = bool(fields.get("prompt", "").strip())
         merge = fields.get("auto_merge") == "1"
         plugins = {str(plugin.root): plugin for plugin in board.plugins()}
         selected = plugins.get(root)
         names = [agent]
         if authoring:
             names.append(fields.get("spec_agent") or DEFAULT_SPEC_AGENT)
-        if review:
-            names.append(fields.get("reviewer") or DEFAULT_REVIEWER)
+        names.append(fields.get("reviewer") or DEFAULT_REVIEWER)
         missing = [name for name in names if selected is None or name not in selected.agent_names]
         check(
             "Agents",
@@ -683,7 +696,7 @@ class MissionControl:
         for role, key, used in (
             ("Spec", "spec_model", authoring),
             ("Implement", "model", True),
-            ("Review", "review_model", review),
+            ("Review", "review_model", True),
         ):
             if not used:
                 continue
@@ -758,8 +771,8 @@ class MissionControl:
                                 "failed",
                                 f"Fetch {board.base} into the configured checkout.",
                             )
-                    if merge and not review:
-                        check("Merge policy", "failed", "Auto-merge requires auto-review.")
+                    if merge and fields.get("mode") == "autonomous":
+                        check("Merge policy", "failed", "Autonomous runs never merge pull requests.")
                     elif merge:
                         blocker = runner.merge_policy_blocker()
                         check(

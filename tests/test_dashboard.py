@@ -562,7 +562,8 @@ def test_stage_view_follows_controller_steps_phase_and_publication(tmp_path):
     assert testing.index("current") == 3
 
     def candidate(ledger, decision=None):
-        ledger.record_checkpoint("candidate", "b" * 40)
+        ledger.record_checkpoint("candidate", json.dumps({"tree": "b" * 40}))
+        ledger.record_checkpoint("review", json.dumps({"tree": "b" * 40}))
         if decision is not None:
             ledger.record_approval(action="publish_spec_draft", approved=decision, actor="owner")
 
@@ -1126,7 +1127,7 @@ def test_given_auto_merge_preflight_when_policy_blocks_then_reports_without_writ
     checks = {check["name"]: check for check in json.loads(body)["checks"]}
     assert status == 200 and checks["Base"]["state"] == "passed"
     assert checks["Test command"]["state"] == "detected"
-    assert checks["Merge policy"]["detail"] == "An approving GitHub review is required."
+    assert checks["Merge policy"]["detail"] == "Autonomous runs never merge pull requests."
     assert checks["Merge policy"]["state"] == "failed"
     assert checks["GitHub write access"]["state"] == "unverified"
     runner.enqueue.assert_not_called()

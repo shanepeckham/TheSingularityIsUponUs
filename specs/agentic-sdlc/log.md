@@ -104,3 +104,16 @@
 
 - Change: Show a stage graph per spec run, from saved controller steps and the DAH-reported phase. Add a phase-grouped conversation from a bounded, redacted session transcript. Pick and preview a target-repo spec, then queue it or queue and start it.
 - Checks: 261 tests, Black, Ruff, mypy, and DAH strict. An in-process HTTP smoke test rendered the picker, preview, stage graph, and conversation, and `node --check` parsed the status script. No live run.
+
+## 2026-12-21 agentic-sdlc/T-026
+
+- Made review mandatory and bound it to the tested candidate tree. Protected changes await human publication approval; autonomous requests cannot merge. A supervised merge needs its own recorded SHA-bound approval and passing CI.
+- Regressions cover failed reviews, protected changes, missing checks, changed PR heads, merge denial, and draft reconciliation without duplicate publication.
+
+## 2026-12-21 agentic-sdlc/T-027
+
+- Added locked base validation, durable SDK plugin load failures, task-level commit trailers, and deduplicated follow-ups from recorded failures.
+- Independent review found five gaps. Fixed custom protected globs, ready-for-review ordering, legacy usage recovery, locked test plugin loading, and SDK load evidence.
+- Tests use local repositories, SDK/GitHub doubles, and a real offline uv fixture. No live external run.
+- Evidence: `python3 -m pytest -q` passed 393 tests (baseline: 383); `git diff --check` and `node --check release_flow/web/mission-control.js` passed.
+- Local code delivered to the controller; task closure awaits the commit/trace gate. Baseline DAH check errors are outside allowed paths.

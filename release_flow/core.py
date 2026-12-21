@@ -962,7 +962,7 @@ Files changed:
         )
         print("✅ Review requested")
     
-    def wait_for_checks(self, pr_number: int) -> bool:
+    def wait_for_checks(self, pr_number: int, *, expected_sha: str | None = None) -> bool:
         """
         Wait for CI checks to complete.
         
@@ -987,6 +987,9 @@ Files changed:
             head_sha = getattr(getattr(pr, "head", None), "sha", None)
             if not isinstance(head_sha, str) or not head_sha:
                 print("❌ Pull request has no verifiable head SHA")
+                return False
+            if expected_sha is not None and head_sha != expected_sha:
+                print("❌ Pull request head is not the expected candidate")
                 return False
 
             commit = self.gh_repo.get_commit(head_sha)
@@ -1086,7 +1089,7 @@ Files changed:
             print("❌ Cannot merge a pull request without a verifiable head SHA")
             return False
 
-        if not self.wait_for_checks(pr_number):
+        if not self.wait_for_checks(pr_number, expected_sha=head_sha):
             print("❌ Pull request cannot be merged without passing CI checks")
             return False
 
@@ -1199,7 +1202,13 @@ Files changed:
             candidate_files = self.get_candidate_changed_files()
             result["files_changed"] = candidate_files
 
-            if self.operator and self.config.operator.judge_after_iteration:
+            if not self.approval_policy.authorize_protected_changes(candidate_files):
+                raise ReleaseFlowError(
+                    "Human approval was rejected; protected changes were not published."
+                )
+            if not self.operator or not self.config.operator.judge_after_iteration:
+                raise ReleaseFlowError("Operator judgement is required before publication.")
+            if candidate_files:
                 test_evidence = self.run_prepublication_tests()
                 judgement = await self.operator.post_iteration_review(
                     {
@@ -1222,11 +1231,6 @@ Files changed:
                         "Operator judgement did not pass; publication is blocked."
                     )
 
-            if not self.approval_policy.authorize_protected_changes(candidate_files):
-                raise ReleaseFlowError(
-                    "Human approval was rejected; protected changes were not published."
-                )
-            
             if self.capture_candidate_diff() != candidate_diff:
                 raise ReleaseFlowError("Candidate changed during review; refusing publication.")
             if self.commit_changes(prompt, candidate_files):

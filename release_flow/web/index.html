@@ -100,8 +100,8 @@
             <label title="Each run opens at most one draft PR. Clear this to prepare and test the change without publishing."><input name="quota" type="checkbox" value="1" checked> Publish a draft PR</label>
             <label><input name="require_code" type="checkbox" value="1" checked> Require code changes</label>
             <label id="spec-gate"><input name="approve_spec" type="checkbox" value="1" checked> Pause for spec approval</label>
-            <label><input name="auto_review" type="checkbox" value="1"> Run an independent agent review</label>
-            <label><input name="auto_merge" type="checkbox" value="1"> Auto-merge only after review and required checks</label>
+            <label><input name="auto_review" type="checkbox" value="1" checked disabled> Independent agent review is required</label>
+            <label><input name="auto_merge" type="checkbox" value="1"> Request separate human approval to merge after passing checks</label>
           </div>
           <p id="detection" class="muted"></p>
           <label>Allowed paths <span class="muted">(one glob per line)</span>

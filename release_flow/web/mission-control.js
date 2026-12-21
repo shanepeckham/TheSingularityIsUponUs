@@ -362,7 +362,7 @@ function runActions(run, inWorkspace) {
       items.push(button(spec ? "View generated spec" : "View candidate diff", () => loadArtifact(run.id, artifact)));
     }
     for (const decision of ["approve", "deny"]) {
-      const title = `${decision === "approve" ? "Approve" : "Deny"} ${spec ? "spec" : "candidate"}`;
+      const title = `${decision === "approve" ? "Approve" : "Deny"} ${run.approval.stage}`;
       const control = button(title, () => {
         if (decision === "deny" && !window.confirm(`${title}? This run cannot be resumed after denial.`)) return;
         action("/spec/decide", { ...fields, ...run.approval, decision }, control);
@@ -563,7 +563,7 @@ function policyText(form) {
   $("policy-summary").textContent = [
     fields.approve_spec ? "Spec approval required." : "No spec approval gate.",
     fields.mode === "human" ? "Candidate publication requires your approval." : "The controller may publish a draft under repository policy.",
-    fields.auto_merge ? "Auto-merge is requested, subject to review, CI and GitHub rules." : "Merge remains human-owned.",
+    fields.auto_merge ? "Merge requires a separate human decision, passing CI and GitHub rules." : "The controller does not merge this run.",
   ].join(" ");
 }
 

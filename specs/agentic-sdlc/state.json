@@ -1,13 +1,13 @@
 {
   "slug": "agentic-sdlc",
   "title": "Agentic SDLC",
-  "phase": "implement",
-  "mode": "manual",
+  "phase": "review",
+  "mode": "auto",
   "owner": "",
   "created": "2026-12-12",
-  "updated": "2026-12-16",
+  "updated": "2026-12-21",
   "guidance": "full",
-  "next": "Run one human-mode spec run against a fetched target checkout, review the patch and draft, then decide whether to allow autonomous spec runs.",
+  "next": "Controller to publish the tested changes. Clear unrelated trace history failures before closing the DAH review.",
   "decisions": [
     "DEC-001: Both spend/usage and execution budgets.",
     "DEC-002: Premium requests per run; defaults 100 requests, 60 calls, 120 min, 5 iterations, 5 issues, 3 PRs.",
@@ -22,11 +22,13 @@
   ],
   "blockers": [
     "Rollout: activate and verify the GitHub ruleset after the workflow and CODEOWNERS land on main.",
-    "Isolated preflight: seed a complete trusted uv cache or run on a host that can reach files.pythonhosted.org; the fresh-environment restore was blocked."
+    "Isolated preflight: seed a complete trusted uv cache or run on a host that can reach files.pythonhosted.org; the fresh-environment restore was blocked.",
+    "RV-001: Repository-wide DAH strict check fails at the unchanged base on missing Refs trailers for research-best-in-class-autonomous-agentic/T-001 through T-003. The owner must reconcile that spec's trace evidence outside this run's allowed paths."
   ],
   "follow_ups": [
     "T-014: Collect the live baseline after an owner-approved deployment; fixture measurements are not a live baseline.",
-    "F-009: Run a live SDK plugin-loading spike after explicit authorization for external model access; mocked session configuration and local plugin loading pass."
+    "F-009: Run a live SDK plugin-loading spike after explicit authorization for external model access; mocked session configuration and local plugin loading pass.",
+    "T-027: Autonomous spec runs require a committed uv lock; add lock-backed preflight adapters before enabling unattended runs for other build systems."
   ],
   "dt": null
 }

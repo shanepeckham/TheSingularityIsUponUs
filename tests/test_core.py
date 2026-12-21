@@ -659,7 +659,10 @@ async def test_given_ci_fails_when_iteration_finishes_then_iteration_is_unsucces
     flow.request_review = Mock()
     flow.wait_for_checks = Mock(return_value=False)
     flow.close_copilot = AsyncMock()
-    flow.operator = None
+    flow.operator = SimpleNamespace(
+        post_iteration_review=AsyncMock(return_value={"verdict": "PASS"})
+    )
+    flow.run_prepublication_tests = Mock(return_value="pytest exit code: 0")
 
     result = await flow.run_single_iteration("prompt")
 

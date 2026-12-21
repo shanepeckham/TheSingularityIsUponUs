@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -303,7 +304,7 @@ def agent_writing(files: dict[str, str]):
 
 
 @pytest.fixture
-def runner(source, tmp_path):
+def runner(source, tmp_path, monkeypatch):
     repo = Mock(full_name="owner/repo", url="https://api.github.com/repos/owner/repo")
     repo.get_branch.return_value = SimpleNamespace(
         commit=SimpleNamespace(sha=git(source, "rev-parse", "HEAD"))
@@ -321,6 +322,19 @@ def runner(source, tmp_path):
         ),
     )
     controller.backlog.set_enabled(True, repo=controller.switch)
+    controller.agent_factory = lambda request, role: (
+        passing_review if role == "review" else controller.agent
+    )
+    controller.check_grace = 0
+    monkeypatch.setattr(controller, "_locked_install", Mock())
+    run = spec_run._run
+
+    def run_with_stubbed_uv(workspace, command, **kwargs):
+        if command[:5] == ("uv", "run", "--locked", "--no-sync", "--"):
+            command = command[5:]
+        return run(workspace, command, **kwargs)
+
+    monkeypatch.setattr(spec_run, "_run", run_with_stubbed_uv)
     return controller
 
 
@@ -438,13 +452,24 @@ def publishing(runner):
         head=SimpleNamespace(sha=sha, ref=kw["head"]),
         base=SimpleNamespace(ref=kw["base"]),
     )
+    runner.repo.get_commit.return_value.get_check_runs.return_value = [
+        SimpleNamespace(status="completed", conclusion="success")
+    ]
+    runner.repo.get_commit.return_value.get_combined_status.return_value = SimpleNamespace(
+        statuses=[], state="pending"
+    )
     return sha
+
+
+async def passing_review(workspace, prompt, budget):
+    return "VERDICT: Complete"
 
 
 def prompt_run(runner, spec_files, *, approve_spec=False, mode="human", slug=""):
     agents = {
         "spec": agent_writing(spec_files),
         "implement": agent_writing({"src/app.py": "VALUE = 2\n"}),
+        "review": passing_review,
     }
     order = []
 
@@ -470,7 +495,7 @@ def test_prompt_run_writes_spec_then_implements_and_commits_both(runner, source)
     assert item.path == "specs/set-value/prd.md"
 
     assert runner.run(item.run_id) is None  # human mode stops at candidate approval
-    assert order == ["spec", "implement"]
+    assert order == ["spec", "implement", "review"]
     spec_prompt = agents["spec"].calls[0][1]
     assert "Set VALUE to 2 and keep it configurable." in spec_prompt
     assert "dah new set-value --with prd" in spec_prompt
@@ -497,10 +522,11 @@ def test_prompt_run_spec_gate_waits_then_implements_only_after_approval(runner):
     with pytest.raises(PilotError, match="generated spec"):
         runner.approve_spec(item.run_id, "0" * 40, approved=True)
     runner.approve_spec(item.run_id, tree, approved=True)
+    approve_candidate(runner, item)
     runner.verify_review_rule = Mock()
     publishing(runner)
     assert runner.run(item.run_id) == 9
-    assert order == ["spec", "implement"] and len(agents["spec"].calls) == 1
+    assert order == ["spec", "implement", "review"] and len(agents["spec"].calls) == 1
 
 
 def test_prompt_run_denied_spec_stops_before_implementation(runner):
@@ -589,7 +615,7 @@ def test_human_run_isolates_source_and_waits_for_exact_approval(runner, source):
         (evidence / "validation.txt").read_text(encoding="utf-8").startswith("Validation passed.")
     )
     message = runner.repo.create_git_commit.call_args.args[0]
-    assert message.endswith(f"Refs: feature\nRun-ID: {item.run_id}")
+    assert message.endswith(f"Run-ID: {item.run_id}\nRefs: feature/T-001")
     pull = runner.repo.create_pull.call_args.kwargs
     assert pull["draft"] is True and item.run_id in pull["body"] and sha in pull["body"]
     runner.repo.merge.assert_not_called()
@@ -779,7 +805,9 @@ def test_spec_validation_exhausted_runtime_blocks_candidate(
     validation_calls = []
 
     def validate(*args, **kwargs):
-        if args[1] == tuple(PASS.split()):
+        if args[1][-3:] == tuple(PASS.split()) and (
+            mode == "human" or (args[0] / "src/app.py").read_text() == "VALUE = 2\n"
+        ):
             validation_calls.append(kwargs["timeout"])
             clock[0] = 60
             return ""
@@ -801,6 +829,104 @@ def test_spec_validation_exhausted_runtime_blocks_candidate(
     assert not runner.patch_path(item.run_id).exists()
     assert not (runner.workspace(item.run_id) / "validation.txt").exists()
     runner.repo.create_pull.assert_not_called()
+
+
+def test_autonomous_failing_base_suite_stops_before_agent_spend(runner):
+    item = queue(runner, mode="autonomous", command=f"{sys.executable} -c 'raise SystemExit(1)'")
+    with pytest.raises(PilotError, match="failed.*exit 1"):
+        runner.run(item.run_id)
+    runner._locked_install.assert_called_once()
+    runner.repo.create_pull.assert_not_called()
+    assert runner.agent.calls == []
+    state = runner.ledger(item).restore()
+    assert state.iteration_count == 0
+    assert state.checkpoints["base_preflight"] == f"{item.base_sha}:failed"
+
+
+def test_autonomous_protected_change_requires_recorded_human_decision(runner):
+    git(runner.source, "add", "specs")
+    git(runner.source, "commit", "-qm", "base spec")
+    runner.repo.get_branch.return_value.commit.sha = git(runner.source, "rev-parse", "HEAD")
+    runner.agent = agent_writing({"src/app.py": "VALUE = 2\n"})
+    runner.protected_paths = (*runner.protected_paths, "src/**")
+    item = queue(runner, mode="autonomous")
+    with pytest.raises(PilotError, match="No matching candidate"):
+        runner.approve(item.run_id, "0" * 40, approved=True)
+    assert runner.run(item.run_id) is None
+    state = runner.ledger(item).restore()
+    assert state.checkpoints["base_preflight"] == f"{item.base_sha}:success"
+    assert state.approvals == ()
+    runner.repo.create_pull.assert_not_called()
+    runner.approve(item.run_id, state.checkpoints["approval_pending"], approved=True)
+    runner.repo.requester.requestJsonAndCheck.return_value = ({}, [APPROVAL_RULE])
+    publishing(runner)
+    assert runner.run(item.run_id) == 9
+
+
+def test_invalid_sdk_plugin_stops_before_client_open_and_records_reason(tmp_path, monkeypatch):
+    create_client = Mock()
+    monkeypatch.setattr(spec_run, "_copilot_client", create_client)
+    ledger = RunLedger("invalid-plugin", directory=tmp_path)
+    budget = BudgetManager(BudgetConfig(), ledger)
+    missing = tmp_path / "missing"
+    agent = CopilotAgent(missing, agent="dah-prd-builder", role="spec")
+    with pytest.raises(PilotError, match="Harness load failed"):
+        asyncio.run(agent(tmp_path, "write PRD", budget))
+    (failure,) = ledger.restore().harness_loads
+    assert failure.plugin_path == str(missing)
+    assert failure.failure_reason
+    create_client.assert_not_called()
+
+
+def test_sdk_session_rejection_never_records_plugin_as_loaded(tmp_path, monkeypatch):
+    plugin = create_hve_extension(tmp_path / "extension")
+    client = Mock(start=AsyncMock(), stop=AsyncMock(),
+                  create_session=AsyncMock(side_effect=RuntimeError("session refused")))
+    monkeypatch.setattr(spec_run, "_copilot_client", lambda: client)
+    ledger = RunLedger("refused-session", directory=tmp_path)
+    agent = CopilotAgent(plugin, agent="rpi-agent")
+    with pytest.raises(RuntimeError, match="session refused"):
+        asyncio.run(agent(tmp_path, "work", BudgetManager(BudgetConfig(), ledger)))
+    (record,) = ledger.restore().harness_loads
+    assert record.failure_reason == "SDK session rejected: RuntimeError"
+    assert not record.agents
+
+
+@pytest.mark.parametrize("old_review", [None, '{"verdict":"Complete"}'])
+def test_usage_recovery_applies_to_legacy_unbound_review(runner, old_review):
+    current = queue(runner)
+    item = runner.backlog.enqueue(
+        current.repo, json.dumps(json.loads(current.text) | {"auto_review": False}),
+        lane=current.lane, path=current.path, mode=current.mode, base=current.base,
+        base_sha=current.base_sha,
+    )
+    ledger = runner.ledger(item)
+    ledger.record_checkpoint("candidate", json.dumps({"tree": "a" * 40}))
+    if old_review:
+        ledger.record_checkpoint("review", old_review)
+    block_usage(runner, item)
+    runner.verify_usage(item.run_id, "call", 1, "verified billing")
+    assert not ledger.restore().usage_unknown
+
+
+def test_locked_validation_executes_a_real_uv_environment(tmp_path):
+    if not shutil.which("uv"):
+        pytest.skip("uv is not installed")
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    (tmp_path / "home").mkdir()
+    (workspace / "pyproject.toml").write_text(
+        '[project]\nname = "fixture-project"\nversion = "1.0"\nrequires-python = ">=3.11"\n',
+        encoding="utf-8",
+    )
+    subprocess.run(["uv", "lock", "--offline"], cwd=workspace, check=True, capture_output=True)
+    controller = SpecRun(workspace, Backlog(tmp_path / "state"), Mock(), "main", BudgetConfig())
+    ledger = RunLedger("locked-fixture", directory=tmp_path)
+    budget = BudgetManager(BudgetConfig(), ledger)
+    controller._locked_install(workspace, budget)
+    command = ("python", "-c", "import sys; assert sys.prefix != sys.base_prefix; print('ok')")
+    request = spec_run.SpecRequest("fixture", ("src/**",), command)
+    assert controller._validate(Mock(mode="autonomous"), request, workspace, budget, timeout=15) == "ok"
 
 
 def test_spec_validation_timeout_blocks_candidate(runner, tmp_path):
@@ -892,7 +1018,8 @@ def test_spec_validation_timeout_legacy_request_keeps_default(
         "harness": "dah",
     }
     legacy = json.dumps(original, sort_keys=True)
-    assert default.text == legacy
+    expected = json.loads(legacy) | {"auto_review": True}
+    assert json.loads(default.text) == expected
     validation = Mock(wraps=spec_run._run)
     monkeypatch.setattr(spec_run, "_run", validation)
     assert runner.run(default.run_id) is None
@@ -905,7 +1032,7 @@ def test_spec_validation_timeout_legacy_request_keeps_default(
 
 
 def test_pause_and_quota_stop_before_agent_or_github_writes(runner):
-    item = queue(runner, mode="autonomous")
+    item = queue(runner)
     runner.backlog.set_enabled(False, repo=runner.switch)
     with pytest.raises(PilotError, match="paused"):
         runner.run(item.run_id)
@@ -917,6 +1044,9 @@ def test_pause_and_quota_stop_before_agent_or_github_writes(runner):
         {},
         [{"type": "pull_request", "parameters": {"required_approving_review_count": 1}}],
     )
+    assert runner.run(item.run_id) is None
+    state = runner.ledger(item).restore()
+    runner.approve(item.run_id, state.checkpoints["approval_pending"], approved=True)
     with pytest.raises(BudgetLimitError, match="max_pull_requests"):
         runner.run(item.run_id)
     runner.repo.create_git_blob.assert_not_called()
@@ -924,6 +1054,10 @@ def test_pause_and_quota_stop_before_agent_or_github_writes(runner):
 
 
 def test_autonomous_run_requires_review_rule_and_reconciles_uncertain_draft(runner):
+    runner.agent = agent_writing({"src/app.py": "VALUE = 2\n"})
+    git(runner.source, "add", "specs")
+    git(runner.source, "commit", "-qm", "base spec")
+    runner.repo.get_branch.return_value.commit.sha = git(runner.source, "rev-parse", "HEAD")
     item = queue(runner, mode="autonomous")
     runner.repo.requester.requestJsonAndCheck.return_value = ({}, [])
     with pytest.raises(PilotError, match="approving review"):
@@ -972,12 +1106,12 @@ def test_spec_only_candidate_is_rejected_when_code_is_required(runner):
 
 
 def test_flow_options_are_validated_and_old_requests_still_load(runner):
-    with pytest.raises(PilotError, match="requires auto-review"):
+    with pytest.raises(PilotError, match="Autonomous runs never merge"):
         runner.enqueue(
             "specs/feature/prd.md",
             allowed_paths="src/**",
             test_command=PASS,
-            mode="human",
+            mode="autonomous",
             auto_merge=True,
         )
     with pytest.raises(PilotError, match="Invalid model"):
@@ -1066,8 +1200,8 @@ APPROVAL_RULE = {
 }
 
 
-def merging(runner, verdict="Complete", checks=(), statuses=()):
-    """Configure an auto-review, auto-merge flow whose reviewer returns the given verdict."""
+def merging(runner, verdict="Complete", checks=None, statuses=()):
+    """Configure a supervised merge flow with an independent reviewer and exact-head CI."""
     implement = runner.agent
     roles = []
     github_rules(runner)
@@ -1089,7 +1223,9 @@ def merging(runner, verdict="Complete", checks=(), statuses=()):
     pull.merge.return_value = SimpleNamespace(merged=True, sha="c" * 40, message="")
     runner.repo.get_pull.return_value = pull
     commit = Mock()
-    commit.get_check_runs.return_value = list(checks)
+    commit.get_check_runs.return_value = (
+        [SimpleNamespace(status="completed", conclusion="success")] if checks is None else list(checks)
+    )
     commit.get_combined_status.return_value = SimpleNamespace(
         statuses=list(statuses), state="success"
     )
@@ -1098,7 +1234,7 @@ def merging(runner, verdict="Complete", checks=(), statuses=()):
         "specs/feature/prd.md",
         allowed_paths="src/**",
         test_command=PASS,
-        mode="autonomous",
+        mode="human",
         model="gpt-5",
         auto_review=True,
         auto_merge=True,
@@ -1106,8 +1242,31 @@ def merging(runner, verdict="Complete", checks=(), statuses=()):
     return item, pull, roles
 
 
-def test_complete_review_and_no_checks_squash_merges_once(runner):
+def approve_candidate(runner, item):
+    assert runner.run(item.run_id) is None
+    state = runner.ledger(item).restore()
+    runner.approve(item.run_id, state.checkpoints["approval_pending"], approved=True)
+
+
+def approve_merge(runner, item):
+    approve_candidate(runner, item)
+    assert runner.run(item.run_id) == 9
+    state = runner.ledger(item).restore()
+    runner.approve_merge(item.run_id, state.checkpoints["candidate_sha"], approved=True)
+
+
+def test_complete_review_passing_ci_and_separate_human_approval_merge_once(runner):
     item, pull, roles = merging(runner)
+    approve_candidate(runner, item)
+    runner.repo.get_commit.side_effect = lambda _: (
+        runner.repo.get_commit.return_value if pull.mark_ready_for_review.called
+        else pytest.fail("CI queried before marking the supervised draft ready")
+    )
+    assert runner.run(item.run_id) == 9
+    pull.merge.assert_not_called()
+    with pytest.raises(PilotError, match="No matching commit"):
+        runner.approve_merge(item.run_id, "0" * 40, approved=True)
+    runner.approve_merge(item.run_id, "a" * 40, approved=True)
     assert runner.run(item.run_id) == 9
     assert roles == [("implement", "dah-rpi"), ("review", "dah-reviewer")]
     pull.mark_ready_for_review.assert_called_once()
@@ -1121,24 +1280,60 @@ def test_complete_review_and_no_checks_squash_merges_once(runner):
     assert pull.merge.call_count == 1
 
 
-def test_iterate_review_opens_pr_but_does_not_merge(runner):
+def test_iterate_review_blocks_publication_and_deduplicates_follow_up(runner):
     item, pull, _ = merging(runner, verdict="Iterate")
-    assert runner.run(item.run_id) == 9
+    for _ in range(2):
+        with pytest.raises(PilotError, match="review did not pass"):
+            runner.run(item.run_id)
+    runner.repo.create_pull.assert_not_called()
     pull.merge.assert_not_called()
     assert "Iterate" in runner.ledger(item).restore().spec_activity["step"]
+    assert len(runner.backlog.list(item.repo, "prompt")) == 1
 
 
 def test_failing_check_blocks_merge(runner):
     failed = SimpleNamespace(status="completed", conclusion="failure")
     item, pull, _ = merging(runner, checks=[failed])
+    approve_candidate(runner, item)
     with pytest.raises(PilotError, match="check failed"):
         runner.run(item.run_id)
+    pull.merge.assert_not_called()
+
+
+def test_missing_checks_fail_iteration_and_prevent_merge_approval(runner):
+    item, pull, _ = merging(runner, checks=[])
+    approve_candidate(runner, item)
+    with pytest.raises(PilotError, match="CI checks are missing"):
+        runner.run(item.run_id)
+    state = runner.ledger(item).restore()
+    assert state.checkpoints["ci"] == f"{state.checkpoints['candidate_sha']}:none"
+    assert "merge_approval_pending" not in state.checkpoints
+    pull.merge.assert_not_called()
+
+
+def test_merge_refuses_a_new_head_even_if_the_reviewed_commit_passed(runner):
+    item, pull, _ = merging(runner)
+    approve_merge(runner, item)
+    pull.head.sha = "b" * 40
+    with pytest.raises(PilotError, match="no longer points"):
+        runner.run(item.run_id)
+    pull.merge.assert_not_called()
+
+
+def test_human_merge_rejection_is_persistent(runner):
+    item, pull, _ = merging(runner)
+    approve_candidate(runner, item)
+    assert runner.run(item.run_id) == 9
+    runner.approve_merge(item.run_id, "a" * 40, approved=False)
+    assert runner.run(item.run_id) == 9
+    assert not runner.ledger(item).restore().approvals[-1].approved
     pull.merge.assert_not_called()
 
 
 def test_daily_merge_cap_blocks_merge(runner):
     runner.daily_merge_cap = 0
     item, pull, _ = merging(runner)
+    approve_merge(runner, item)
     with pytest.raises(PilotError, match="Daily auto-merge cap"):
         runner.run(item.run_id)
     pull.merge.assert_not_called()
@@ -1147,7 +1342,7 @@ def test_daily_merge_cap_blocks_merge(runner):
 def test_required_approval_without_bypass_blocks_auto_merge_before_agent_spend(runner):
     item, pull, _ = merging(runner)
     github_rules(runner, [APPROVAL_RULE], {7: {"name": "main", "current_user_can_bypass": "never"}})
-    with pytest.raises(PilotError, match="bypass actor"):
+    with pytest.raises(PilotError, match="requires an approving review"):
         runner.run(item.run_id)
     assert runner.agent.calls == []
     assert "Auto-merge blocked" in runner.ledger(item).restore().spec_activity["step"]
@@ -1156,7 +1351,7 @@ def test_required_approval_without_bypass_blocks_auto_merge_before_agent_spend(r
             "specs/feature/prd.md",
             allowed_paths="src/**",
             test_command=PASS,
-            mode="autonomous",
+            mode="human",
             auto_review=True,
             auto_merge=True,
         )
@@ -1166,12 +1361,13 @@ def test_required_approval_without_bypass_blocks_auto_merge_before_agent_spend(r
 
 def test_rule_added_after_queueing_leaves_pr_open_without_merging(runner):
     item, pull, _ = merging(runner)
+    approve_merge(runner, item)
     real = runner._require_merge_permitted
     calls = []
 
     def later(ledger=None):
         calls.append(ledger)
-        if len(calls) == 2:  # run start, then just before the merge
+        if len(calls) == 1:
             github_rules(runner, [APPROVAL_RULE], {7: {"current_user_can_bypass": "never"}})
         real(ledger)
 
@@ -1193,6 +1389,7 @@ def test_ruleset_bypass_or_admin_exemption_allows_auto_merge(runner):
         enforce_admins=False,
     )
     runner.repo.permissions = SimpleNamespace(admin=True)
+    approve_merge(runner, item)
     assert runner.run(item.run_id) == 9
     pull.merge.assert_called_once()
 
@@ -1203,6 +1400,7 @@ def test_ruleset_bypass_or_admin_exemption_allows_auto_merge(runner):
 
 def test_github_review_refusal_at_merge_is_reported_as_policy_blocker(runner):
     item, pull, _ = merging(runner)
+    approve_merge(runner, item)
     pull.merge.side_effect = GithubException(
         405, {"message": "At least 1 approving review is required by reviewers with write access."}
     )

@@ -45,6 +45,8 @@ publisher. Verify with the locked command used by the GitHub workflow.
 - [x] T-023 (FR-004, AC-004): Show unresolved usage on spec cards and refuse retries before scheduling. Verify: dashboard, budget, and spec-run tests. Depends: T-022.
 - [x] T-024 (FR-004, FR-009, DEC-012): Record verified spend or queue a linked replacement from a usage-blocked spec run. Verify: spec-run, dashboard, ledger and budget tests. Depends: T-023.
 - [x] T-025 (FR-014, AC-012, DEC-009, DEC-010): Show each spec run's stage graph and a per-phase conversation from a bounded, redacted session transcript; pick and preview a target-repo spec before queuing or starting it. Verify: spec-run and dashboard tests; HTTP render smoke check. Depends: T-024.
+- [ ] T-026 (AC-010, AC-011, AC-012, AC-013, AC-017, AC-018, AC-022, AC-023): Gate draft publication on candidate-bound review and protected-path approval; require separate human merge approval and passing exact-head CI. Verify: `python3 -m pytest -q tests/test_spec_run.py tests/test_dashboard.py tests/test_pilot_cli.py`.
+- [ ] T-027 (AC-014, AC-015, AC-016, AC-019, AC-020): Require autonomous locked base validation, record SDK load failures and deduplicated outcome follow-ups, and put newly completed task IDs in candidate commit trailers. Verify: `python3 -m pytest -q`.
 
 ## Deferred
 
@@ -69,6 +71,8 @@ unknown; DEC-006 explicitly accepts possible single-call overrun. Tasks editing
 protected paths (T-001, T-002, T-009) need human review.
 
 ## Critique
+
+This pass adds resume-path coverage: queue-time checks alone cannot invalidate old unattended merge requests, and publication approval is not merge approval. Preserve existing hard-denied paths. Record pre-existing strict-check errors and live rollout evidence separately.
 
 All 21 FRs, both USs, and all three NFRs map to tasks. Every task has a
 targeted test command. Simplification: budgets, quotas, and approvals share one

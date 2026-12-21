@@ -16,6 +16,7 @@ from .pilot import LANE, DocsPilot, PilotError
 from .pilot_metrics import collect_baseline
 from .spec_run import LANE as SPEC_LANE
 from .spec_run import (
+    MERGE_APPROVAL,
     SpecRun,
     cancel_spec_run,
     copilot_factory,
@@ -27,6 +28,8 @@ def main(argv: list[str]) -> None:
     """Operate the pilot without starting the general-purpose Copilot client."""
     parser = argparse.ArgumentParser(prog="release-flow pilot")
     parser.add_argument("--repo", help="Target GitHub repository in owner/name format")
+    parser.add_argument("--protected-path", action="append", default=[], metavar="GLOB",
+                        help="Require human approval for this additional path glob; repeatable")
     parser.add_argument("--path", type=Path, default=Path.cwd(), help="Trusted local Git checkout")
     parser.add_argument("--state-dir", type=Path, help="Durable owner-controlled state directory")
     parser.add_argument("--main-branch", default="main")
@@ -105,7 +108,7 @@ def main(argv: list[str]) -> None:
         help="Allow a candidate that changes only spec files",
     )
     spec_enqueue.add_argument(
-        "--auto-review", action="store_true", help="Review the candidate with a read-only agent"
+        "--auto-review", action="store_true", help="Compatibility flag; review is always required"
     )
     spec_enqueue.add_argument("--reviewer", help="Plugin review agent")
     spec_enqueue.add_argument(
@@ -116,7 +119,7 @@ def main(argv: list[str]) -> None:
     spec_enqueue.add_argument(
         "--auto-merge",
         action="store_true",
-        help="Squash-merge after a Complete review and passing checks (needs --auto-review)",
+        help="Request a supervised squash merge after review, passing CI and separate approval",
     )
     spec_run = sub.add_parser("spec-run", help="Run, publish, or reconcile one spec run")
     spec_run.add_argument("run_id")
@@ -128,7 +131,7 @@ def main(argv: list[str]) -> None:
     spec_decide.add_argument("tree")
     spec_decide.add_argument("decision", choices=("approve", "deny"))
     spec_decide.add_argument(
-        "--stage", choices=("candidate", "spec"), default="candidate", help="What to decide on"
+        "--stage", choices=("candidate", "spec", "merge"), default="candidate", help="What to decide on"
     )
     sub.add_parser("spec-enable", help="Allow spec runs to start and publish")
     sub.add_parser("spec-pause", help="Prevent new spec run steps")
@@ -150,6 +153,7 @@ def main(argv: list[str]) -> None:
         config = ReleaseFlowConfig(
             repo=args.repo if args.repo is not None else f"{owner}/{name}",
             local_path=args.path.resolve(),
+            protected_paths=args.protected_path,
             budget=BudgetConfig(
                 max_issues=0,
                 max_pull_requests=getattr(args, "max_pull_requests", 1),
@@ -174,6 +178,7 @@ def main(argv: list[str]) -> None:
                 args.port,
                 plugin_path=plugin_path,
                 model=args.model,
+                **({"protected_paths": tuple(config.protected_paths)} if args.protected_path else {}),
             )
             return
         spec_switch = f"{config.repo}#{SPEC_LANE}"
@@ -260,6 +265,7 @@ def main(argv: list[str]) -> None:
                     config.budget,
                     agent_factory=copilot_factory(plugin_path, args.model),
                     plugin_path=plugin_path,
+                    protected_paths=tuple(config.protected_paths),
                 )
                 if args.action == "spec-enqueue":
                     prompt = ""
@@ -314,8 +320,20 @@ def main(argv: list[str]) -> None:
                             )
                     else:
                         print(f"Pull request: https://github.com/{config.repo}/pull/{number}")
+                        state = runner.ledger(runner.backlog.get(args.run_id)).restore()
+                        if (
+                            "merge_approval_pending" in state.checkpoints
+                            and not any(a.action == MERGE_APPROVAL for a in state.approvals)
+                        ):
+                            sha = state.checkpoints["merge_approval_pending"]
+                            print(f"To allow merging: spec-decide {args.run_id} {sha} approve --stage merge")
                 elif args.action == "spec-decide":
-                    decide = runner.approve_spec if args.stage == "spec" else runner.approve
+                    if args.stage == "spec":
+                        decide = runner.approve_spec
+                    elif args.stage == "merge":
+                        decide = runner.approve_merge
+                    else:
+                        decide = runner.approve
                     decide(args.run_id, args.tree, approved=args.decision == "approve")
                     print("Decision recorded.")
                 return

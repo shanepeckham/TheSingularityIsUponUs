@@ -11,6 +11,7 @@ import stat
 import subprocess
 import threading
 import time
+import tomllib
 from collections import deque
 from collections.abc import Callable, Coroutine, Iterator
 from contextlib import contextmanager
@@ -26,7 +27,7 @@ from github.Repository import Repository
 from .approval import _matches_path_pattern
 from .backlog import CANCELLED, Backlog, WorkItem
 from .budget import BudgetManager, unresolved_usage_error
-from .config import BudgetConfig
+from .config import DEFAULT_PROTECTED_PATHS, BudgetConfig
 from .harness import (
     DEFAULT_HARNESS,
     HVE_AGENT,
@@ -46,8 +47,10 @@ if TYPE_CHECKING:
 LANE = "spec-run"
 _APPROVAL = "publish_spec_draft"
 SPEC_APPROVAL = "implement_generated_spec"
+MERGE_APPROVAL = "merge_spec_pull_request"
 _SHA = re.compile(r"[0-9a-f]{40}\Z")
 _SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\Z")
+_DONE_TASK = re.compile(r"^\s*-\s+\[[xX]\]\s+(T-\d{3})(?![\w-])", re.MULTILINE)
 _MAX_SPEC_BYTES = 256 * 1024
 _MAX_FILES = 200
 MIB = 1024 * 1024
@@ -136,7 +139,7 @@ class SpecRequest:
         if self.auto_review:
             steps.append(f"auto-review by {self.reviewer}")
         if self.auto_merge:
-            steps.append("auto-merge (squash)")
+            steps.append("human-approved squash merge")
         source = ""
         if self.prompt:
             gate = ", spec approval" if self.approve_spec else ""
@@ -166,7 +169,6 @@ _FLOW_OPTIONS = (
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,99}\Z")
 _VERDICT = re.compile(r"^\W*VERDICT\W*:\W*(Complete|Iterate)\b", re.IGNORECASE | re.MULTILINE)
 _MAX_REVIEW_DIFF = 200 * 1024
-_PASSING = {"success", "neutral", "skipped"}
 
 
 @dataclass(frozen=True)
@@ -568,7 +570,9 @@ Operator request:
 """
 
 
-def build_review_prompt(item: WorkItem, request: SpecRequest, diff: str) -> str:
+def build_review_prompt(
+    item: WorkItem, request: SpecRequest, diff: str, evidence: str = ""
+) -> str:
     """Ask an independent reviewer for a verdict on the tested candidate."""
     if len(diff.encode()) > _MAX_REVIEW_DIFF:
         diff = diff.encode()[:_MAX_REVIEW_DIFF].decode(errors="ignore") + "\n… [diff truncated]"
@@ -579,8 +583,11 @@ Review the candidate change below against the specification `{item.path}` in thi
 The controller already ran `{shlex.join(request.test_command)}` and it passed. Check that the
 change implements the specification in code, is correct, is tested, and stays in scope.
 
-End your reply with exactly one line `VERDICT: Complete` (ready to merge) or
-`VERDICT: Iterate` (must not merge), followed by a short bulleted list of findings.
+Give a short bulleted list of findings, then end with exactly one line
+`VERDICT: Complete` or `VERDICT: Iterate` (must not publish or merge).
+
+Local validation evidence:
+{evidence}
 
 ```diff
 {diff}
@@ -589,9 +596,15 @@ End your reply with exactly one line `VERDICT: Complete` (ready to merge) or
 
 
 def parse_verdict(text: str) -> str:
-    """Return the last stated verdict; a missing verdict fails closed as Iterate."""
+    """Missing or conflicting verdicts fail closed."""
     found = _VERDICT.findall(text)
-    return found[-1].capitalize() if found else "Iterate"
+    return "Complete" if len(found) == 1 and found[0].lower() == "complete" else "Iterate"
+
+
+def candidate_review_pending(checkpoints: dict[str, str]) -> bool:
+    candidate = json.loads(checkpoints.get("candidate", "{}"))
+    review = json.loads(checkpoints.get("review", "{}"))
+    return bool(candidate.get("tree")) and candidate["tree"] != review.get("tree")
 
 
 FUSION = "fusion"
@@ -846,26 +859,35 @@ class CopilotAgent:
                 options["model"], tier = FUSION, self.model.partition(":")[2]
             budget.ledger.record_spec_activity("requested_model", self.model)
             budget.ledger.record_spec_activity(f"requested_model:{self.role}", self.model)
-        if self.plugin_path is not None:
-            plugin = load_plugin(self.plugin_path)
-            options.update(plugin.session_options(self.agent))
-            budget.ledger.record_harness_loaded(
-                plugin_path=str(plugin.root),
-                agents=plugin.agent_names,
-                skills=plugin.skill_names,
-            )
-        elif self.agent:
-            raise PilotError(f"Agent {self.agent} needs a plugin; configure a plugin path")
+        plugin = None
+        if self.plugin_path is not None or self.agent:
+            path = str(self.plugin_path) if self.plugin_path is not None else "(not configured)"
+            try:
+                if self.plugin_path is None:
+                    raise HarnessPluginError(f"Agent {self.agent} needs a plugin; configure a plugin path")
+                plugin = load_plugin(self.plugin_path)
+                options.update(plugin.session_options(self.agent))
+            except HarnessPluginError as error:
+                budget.ledger.record_harness_load_failed(plugin_path=path, reason=str(error))
+                raise PilotError(f"Harness load failed: {error}") from error
         client = _copilot_client()
         try:
             await _start(client)
             try:
                 session: Any = await client.create_session(**options, **session_permissions())
             except Exception as error:
+                if plugin is not None:
+                    budget.ledger.record_harness_load_failed(
+                        plugin_path=str(plugin.root), reason=f"SDK session rejected: {type(error).__name__}"
+                    )
                 if tier is None:
                     raise
                 raise _fusion_unavailable(tier, error) from error
             try:
+                if plugin is not None:
+                    budget.ledger.record_harness_loaded(
+                        plugin_path=str(plugin.root), agents=plugin.agent_names, skills=plugin.skill_names
+                    )
                 if tier is not None:
                     try:
                         await session.set_fusion_tier(tier)
@@ -981,6 +1003,7 @@ class SpecRun:
         agent: Agent | None = None,
         agent_factory: AgentFactory | None = None,
         plugin_path: Path | None = None,
+        protected_paths: tuple[str, ...] = (),
         test_timeout: float = 1800,
         daily_merge_cap: int = DAILY_MERGE_CAP,
         check_grace: float = 60,
@@ -996,6 +1019,7 @@ class SpecRun:
         self.agent = agent
         self.agent_factory = agent_factory
         self.plugin_path = plugin_path
+        self.protected_paths = (*DEFAULT_PROTECTED_PATHS, *protected_paths)
         self.test_timeout = test_timeout
         self.daily_merge_cap = daily_merge_cap
         self.check_grace = check_grace
@@ -1039,8 +1063,8 @@ class SpecRun:
         """
         if mode not in {"human", "autonomous"}:
             raise ValueError("Approval mode must be human or autonomous")
-        if auto_merge and not auto_review:
-            raise PilotError("Auto-merge requires auto-review; enable auto-review first")
+        if auto_merge and mode == "autonomous":
+            raise PilotError("Autonomous runs never merge pull requests")
         if auto_merge:
             self._require_merge_permitted()
         model, spec_model, review_model = model.strip(), spec_model.strip(), review_model.strip()
@@ -1080,8 +1104,7 @@ class SpecRun:
                 loaded.agent(agent)
                 if prompt:
                     loaded.agent(spec_agent)
-                if auto_review:
-                    loaded.agent(reviewer)
+                loaded.agent(reviewer)
             except HarnessPluginError as error:
                 raise PilotError(str(error)) from error
         if prompt:
@@ -1098,7 +1121,7 @@ class SpecRun:
             agent=agent,
             model=model,
             require_code=require_code,
-            auto_review=auto_review,
+            auto_review=True,
             reviewer=reviewer,
             auto_merge=auto_merge,
             prompt=prompt,
@@ -1106,7 +1129,7 @@ class SpecRun:
             approve_spec=approve_spec and bool(prompt),
             harness=harness,
             spec_model=spec_model if prompt else "",
-            review_model=review_model if auto_review else "",
+            review_model=review_model,
             test_timeout_seconds=test_timeout_seconds,
         )
         base_sha = self.repo.get_branch(self.base).commit.sha
@@ -1131,16 +1154,11 @@ class SpecRun:
     def _blocked_run(self, item: WorkItem) -> RunLedger:
         ledger = self.ledger(item)
         state = ledger.restore()
-        review_pending = (
-            "candidate" in state.checkpoints
-            and "review" not in state.checkpoints
-            and SpecRequest.load(item.text).auto_review
-        )
         if (
             state.pull_request_ids
             or state.pending_publications
             or "pr_attempted" in state.checkpoints
-            or ("candidate" in state.checkpoints and not review_pending)
+            or ("candidate" in state.checkpoints and not candidate_review_pending(state.checkpoints))
             or not unresolved_usage_error(state)
         ):
             raise PilotError(
@@ -1258,11 +1276,7 @@ class SpecRun:
         if blocking:
             return (
                 f"The {self.base} ruleset {', '.join(repr(n) for n in blocking)} requires an "
-                "approving review, and GitHub does not let this token approve its own PR. To "
-                "allow auto-merge, add the token's user or GitHub App as a bypass actor on that "
-                "ruleset (Settings → Rules → Rulesets → Bypass list, 'For pull requests only'), "
-                f"or remove the required approval for {self.base}. Otherwise turn off auto-merge "
-                "and merge after a human review."
+                "approving review. Use draft-only mode and have a human review and merge in GitHub."
             )
         try:
             reviews = self._api(f"branches/{branch}/protection/required_pull_request_reviews")
@@ -1278,11 +1292,8 @@ class SpecRun:
         if not enforced and getattr(permissions, "admin", False) is True:
             return None
         return (
-            f"Classic branch protection on {self.base} requires an approving review, and "
-            "GitHub does not let this token approve its own PR. To allow auto-merge, remove "
-            "the required approval, or use an admin token with 'Do not allow bypassing the "
-            "above settings' turned off. Otherwise turn off auto-merge and merge after a "
-            "human review."
+            f"Classic branch protection on {self.base} requires an approving review. "
+            "Use draft-only mode and have a human review and merge in GitHub."
         )
 
     def _require_merge_permitted(self, ledger: RunLedger | None = None) -> None:
@@ -1298,13 +1309,33 @@ class SpecRun:
             item = self._item(run_id)
             ledger = self.ledger(item)
             snapshot = ledger.restore()
-            if item.mode != "human" or snapshot.checkpoints.get("approval_pending") != tree:
+            if snapshot.checkpoints.get("approval_pending") != tree:
                 raise PilotError("No matching candidate awaits human approval")
-            if any(record.action == _APPROVAL for record in snapshot.approvals):
+            if any(
+                record.action == _APPROVAL and record.actor == "local-operator"
+                for record in snapshot.approvals
+            ):
                 raise PilotError("The candidate already has a recorded decision")
             ledger.record_approval(action=_APPROVAL, approved=approved, actor="local-operator")
             if not approved:
                 shutil.rmtree(self.workspace(run_id) / "work", ignore_errors=True)
+
+    def approve_merge(self, run_id: str, sha: str, *, approved: bool) -> None:
+        """Record a separate human decision for the published candidate commit."""
+        with self._exclusive():
+            item = self._item(run_id)
+            ledger = self.ledger(item)
+            state = ledger.restore()
+            if (
+                item.mode != "human"
+                or not state.pull_request_ids
+                or state.checkpoints.get("merge_approval_pending") != sha
+                or state.checkpoints.get("candidate_sha") != sha
+                or "merged" in state.checkpoints
+                or any(record.action == MERGE_APPROVAL for record in state.approvals)
+            ):
+                raise PilotError("No matching commit awaits human merge approval")
+            ledger.record_approval(action=MERGE_APPROVAL, approved=approved, actor="local-operator")
 
     def approve_spec(self, run_id: str, tree: str, *, approved: bool) -> None:
         """Record a decision on the exact generated spec before implementation starts."""
@@ -1329,9 +1360,9 @@ class SpecRun:
             raise PilotError("Human denied the generated spec; queue a refined prompt")
         tree = snapshot.checkpoints.get("generated_spec")
         if tree is None:
-            budget.begin_iteration()
             tree = self._write_spec(item, budget)
         else:
+            self._require_base_preflight(item, ledger)
             workspace = self.workspace(item.run_id) / "work"
             if not workspace.is_dir() or self._snapshot_tree(workspace) != tree:
                 raise PilotError(_resume_blocker(snapshot.checkpoints))
@@ -1366,16 +1397,18 @@ class SpecRun:
             self._require_enabled()
             budget = BudgetManager(self.budget, ledger)
             if "candidate" in checkpoints:
+                self._require_base_preflight(item, ledger)
                 candidate = SpecCandidate(**json.loads(checkpoints["candidate"]))
                 candidate = SpecCandidate(candidate.base, candidate.tree, tuple(candidate.files))
                 self._verify_workspace(item, candidate)
             else:
                 if self.repo.get_branch(self.base).commit.sha != item.base_sha:
                     raise PilotError("Base branch advanced; enqueue the spec again")
-                if request.auto_merge:
+                if request.auto_merge and item.mode == "human":
                     self._require_merge_permitted(ledger)
                 saved = self._file_blocked_workspace(item, ledger)
                 if saved is not None:
+                    self._require_base_preflight(item, ledger)
                     # Only the file gate failed, so re-check the saved work, not the agent.
                     ledger.record_spec_activity("step", "Re-checking saved implementation")
                     candidate = self._test_candidate(item, request, saved, budget)
@@ -1385,7 +1418,6 @@ class SpecRun:
                         if not self._spec_ready(item, request, ledger, budget):
                             return None
                         self._require_enabled()
-                    budget.begin_iteration()
                     ledger.record_checkpoint("spec", item.path)
                     try:
                         candidate = self._prepare(item, budget, generated=generated)
@@ -1397,15 +1429,18 @@ class SpecRun:
                             ledger.record_checkpoint("implement_failure", str(error))
                         raise
                 ledger.record_checkpoint("candidate", json.dumps(asdict(candidate), sort_keys=True))
-            if request.auto_review and "review" not in ledger.restore().checkpoints:
+            if candidate_review_pending(ledger.restore().checkpoints):
                 self._review(item, request, candidate, budget)
+            review = json.loads(ledger.restore().checkpoints["review"])
+            if review["verdict"] != "Complete":
+                self._follow_up(item, "Improve candidate acceptance evidence after a failed review")
+                raise PilotError("Candidate review did not pass; publication is blocked")
 
             if not self._authorized(item, ledger, candidate):
                 ledger.record_spec_activity("step", "Waiting for candidate approval")
                 return None
             ledger.record_spec_activity("step", "Preparing draft publication")
-            if item.mode == "autonomous" and not request.auto_merge:
-                # With auto-merge, the controller's AI review gate replaces the GitHub rule.
+            if item.mode == "autonomous":
                 self.verify_review_rule()
             pending = ledger.restore().pending_publications
             reservation = (
@@ -1441,35 +1476,73 @@ class SpecRun:
             return self._finish(item, request, ledger, pr.number)
 
     def _finish(self, item: WorkItem, request: SpecRequest, ledger: RunLedger, number: int) -> int:
-        """Merge an existing PR when the run asked for auto-merge and the review passed."""
-        checkpoints = ledger.restore().checkpoints
-        if not request.auto_merge or "merged" in checkpoints:
+        """Evaluate CI for the published candidate, then honor a separate merge decision."""
+        state = ledger.restore()
+        checkpoints = state.checkpoints
+        if "merged" in checkpoints:
             return number
-        verdict = json.loads(checkpoints.get("review", "{}")).get("verdict")
-        if verdict != "Complete":
-            ledger.record_spec_activity(
-                "step", f"Auto-merge skipped: review verdict {verdict or 'missing'}"
-            )
+        sha = checkpoints["candidate_sha"]
+        decision = next((a for a in state.approvals if a.action == MERGE_APPROVAL), None)
+        if decision and not decision.approved:
             return number
+        supervised_merge = item.mode == "human" and request.auto_merge
+        if supervised_merge:
+            review = json.loads(checkpoints.get("review", "{}"))
+            if not review.get("tree") or review.get("verdict") != "Complete" or (
+                "candidate" not in checkpoints or candidate_review_pending(checkpoints)
+            ):
+                raise PilotError("Merge requires a passing review bound to the candidate tree")
+            if checkpoints.get("ready_sha") != sha:
+                self._require_enabled()
+                pr = self._candidate_pull(number, sha)
+                if pr.draft:
+                    pr.mark_ready_for_review()
+                ledger.record_checkpoint("ready_sha", sha)
+        try:
+            self._wait_for_checks(ledger, sha)
+        except PilotError:
+            self._follow_up(item, "Investigate missing or unsuccessful candidate CI")
+            raise
+        if not supervised_merge:
+            return number
+        if not decision:
+            ledger.record_checkpoint("merge_approval_pending", sha)
+            ledger.record_spec_activity("step", "Waiting for human merge approval")
+            return number
+        if checkpoints.get("merge_approval_pending") != sha:
+            raise PilotError("Recorded merge approval is not for the candidate commit")
         self._require_enabled()
-        self._merge(item, ledger, number, checkpoints["candidate_sha"])
+        self._merge(item, ledger, number, sha)
         return number
 
     def _review(
         self, item: WorkItem, request: SpecRequest, candidate: SpecCandidate, budget: BudgetManager
     ) -> None:
         workspace = self.workspace(item.run_id) / "work"
-        diff = self.patch_path(item.run_id).read_text(encoding="utf-8")
+        diff = self._git(workspace, "diff", "--no-renames", candidate.base, candidate.tree)
+        evidence = (workspace.parent / "validation.txt").read_text(encoding="utf-8")
         reviewer = self._agent(request, "review")
         response = asyncio.run(
-            reviewer(workspace, build_review_prompt(item, request, diff), budget)
+            reviewer(workspace, build_review_prompt(item, request, diff, evidence), budget)
         )
         if self._snapshot_tree(workspace) != candidate.tree:
             raise PilotError("The reviewer changed the workspace; reviews must be read-only")
         verdict = parse_verdict(response)
-        review = {"reviewer": request.reviewer, "verdict": verdict, "findings": response[-4000:]}
+        review = {
+            "reviewer": request.reviewer, "verdict": verdict,
+            "tree": candidate.tree, "findings": response[-4000:],
+        }
         budget.ledger.record_checkpoint("review", json.dumps(review, sort_keys=True))
         budget.ledger.record_spec_activity("step", f"Review verdict: {verdict}")
+
+    def _follow_up(self, item: WorkItem, outcome: str) -> None:
+        self.backlog.enqueue(item.repo, f"{outcome} for {item.path}.")
+
+    def _require_base_preflight(self, item: WorkItem, ledger: RunLedger) -> None:
+        if item.mode == "autonomous" and (
+            ledger.restore().checkpoints.get("base_preflight") != f"{item.base_sha}:success"
+        ):
+            raise PilotError("Saved autonomous work has no locked base preflight; requeue the run")
 
     def _merge_log(self) -> Path:
         repository = quote(self.repo.full_name.casefold(), safe="")
@@ -1504,42 +1577,56 @@ class SpecRun:
         combined = commit.get_combined_status()
         if not runs and not combined.statuses:
             return "none"
+        if any(
+            (run.status == "completed" and run.conclusion != "success")
+            or run.status not in {"completed", "queued", "in_progress", "pending", "requested", "waiting"}
+            for run in runs
+        ):
+            return "failure"
         if any(run.status != "completed" for run in runs):
             return "pending"
-        if any(run.conclusion not in _PASSING for run in runs):
-            return "failure"
         if combined.statuses and combined.state != "success":
             return "pending" if combined.state == "pending" else "failure"
         return "success"
 
     def _wait_for_checks(self, ledger: RunLedger, sha: str) -> None:
-        """Require every reported check to pass; allow merge when the repo has none."""
+        """Require positive CI evidence for this SHA and record the result."""
         ledger.record_spec_activity("step", "Waiting for GitHub checks")
         started = time.monotonic()
         while True:
-            state = self._checks(sha)
+            try:
+                state = self._checks(sha)
+            except GithubException as error:
+                ledger.record_checkpoint("ci", f"{sha}:unknown")
+                raise PilotError("GitHub CI status is unknown for the candidate") from error
             elapsed = time.monotonic() - started
-            if state == "success" or (state == "none" and elapsed >= self.check_grace):
+            if state == "success":
+                ledger.record_checkpoint("ci", f"{sha}:success")
                 return
+            if state == "none" and elapsed >= self.check_grace:
+                break
             if state == "failure":
+                ledger.record_checkpoint("ci", f"{sha}:failure")
                 raise PilotError("A GitHub check failed for the candidate; auto-merge stopped")
             if elapsed >= self.check_timeout:
-                raise PilotError("GitHub checks did not finish in time; resume to wait again")
-            self.sleep(self.poll_interval)
+                break
+            self.sleep(min(self.poll_interval, self.check_timeout - elapsed))
+        ledger.record_checkpoint("ci", f"{sha}:{state}")
+        raise PilotError("Passing GitHub CI checks are missing for the candidate")
+
+    def _candidate_pull(self, number: int, sha: str) -> PullRequest:
+        pr = self.repo.get_pull(number)
+        if pr.head.sha != sha or pr.base.ref != self.base:
+            raise PilotError(f"PR #{number} no longer points at the reviewed candidate")
+        return pr
 
     def _merge(self, item: WorkItem, ledger: RunLedger, number: int, sha: str) -> None:
-        pr = self.repo.get_pull(number)
+        pr = self._candidate_pull(number, sha)
         if pr.merged:
             ledger.record_checkpoint("merged", pr.merge_commit_sha or sha)
             return
-        if pr.head.sha != sha or pr.base.ref != self.base:
-            raise PilotError(f"PR #{number} no longer points at the reviewed candidate")
         try:
-            if pr.draft:
-                ledger.record_spec_activity("step", "Marking PR ready for review")
-                pr.mark_ready_for_review()
             self._require_merge_permitted(ledger)
-            self._wait_for_checks(ledger, sha)
             self._require_enabled()
             self._reserve_merge(item, number)
             ledger.record_spec_activity("step", "Squash-merging PR")
@@ -1553,9 +1640,7 @@ class SpecRun:
             if re.search(r"approv|review", str(message), re.IGNORECASE):
                 reason = (
                     f"GitHub requires a human approving review on PR #{number}: {message}. "
-                    "The PR stays open. Add the token's identity as a ruleset bypass actor or "
-                    f"remove the required approval for {self.base}, then resume; or approve "
-                    "and merge it yourself."
+                    "The PR stays open for human review and merge in GitHub."
                 )
                 ledger.record_spec_activity("step", f"Auto-merge blocked: {reason}")
                 raise PilotError(f"Auto-merge blocked: {reason}") from error
@@ -1602,6 +1687,7 @@ class SpecRun:
                 spec_file.parent.mkdir(parents=True, exist_ok=True)
                 spec_file.write_text(request.spec, encoding="utf-8")
 
+        budget.begin_iteration()
         prompt = build_prompt(self.repo.full_name, item, request)
         summary = asyncio.run(agent(workspace, prompt, budget))
         budget.ledger.record_checkpoint("agent_summary", summary[-4000:])
@@ -1633,17 +1719,15 @@ class SpecRun:
         budget.ledger.record_spec_activity("step", "Checking candidate paths")
         candidate = self._candidate(item, request, workspace, budget.ledger)
         budget.ledger.record_spec_activity("step", "Running validation command")
+        if item.mode == "autonomous" and any(
+            path in {"pyproject.toml", "uv.lock"} for path in candidate.files
+        ):
+            self._locked_install(workspace, budget)
         timeout = request.test_timeout_seconds
-        output = _run(
-            workspace,
-            request.test_command,
-            env=_test_environment(),
-            timeout=min(
-                self.test_timeout if timeout is None else timeout,
-                budget.remaining_runtime_seconds(),
-            ),
+        output = self._validate(
+            item, request, workspace, budget,
+            timeout=self.test_timeout if timeout is None else timeout,
         )
-        budget.remaining_runtime_seconds()
         if self._snapshot_tree(workspace) != candidate.tree:
             raise PilotError("The test command changed tracked files; fix it to be read-only")
         self.patch_path(item.run_id).write_text(
@@ -1661,6 +1745,46 @@ class SpecRun:
                 shutil.copyfile(workspace / path, evidence / name)
         return candidate
 
+    def _validate(
+        self, item: WorkItem, request: SpecRequest, workspace: Path, budget: BudgetManager,
+        *, timeout: float,
+    ) -> str:
+        command = request.test_command
+        env = _test_environment()
+        if item.mode == "autonomous":
+            command = ("uv", "run", "--locked", "--no-sync", "--", *command)
+            env = _isolated_environment(workspace.parent / "home")
+            # The locked test environment provides the project's pytest plugins.
+            env.pop("PYTEST_DISABLE_PLUGIN_AUTOLOAD", None)
+            if cache := os.environ.get("UV_CACHE_DIR"):
+                env["UV_CACHE_DIR"] = cache
+        output = _run(
+            workspace, command, env=env, timeout=min(timeout, budget.remaining_runtime_seconds())
+        )
+        budget.remaining_runtime_seconds()
+        return output
+
+    def _locked_install(self, workspace: Path, budget: BudgetManager) -> None:
+        lock = checkout_file(workspace, "uv.lock")
+        project = checkout_file(workspace, "pyproject.toml")
+        if lock is None or project is None:
+            raise PilotError("Autonomous runs require a committed uv.lock and pyproject.toml")
+        try:
+            with project.open("rb") as handle:
+                config = tomllib.load(handle)
+        except (OSError, ValueError) as error:
+            raise PilotError("Cannot read project metadata for the locked install") from error
+        extras = ("--extra", "dev") if "dev" in config.get("project", {}).get(
+            "optional-dependencies", {}
+        ) else ()
+        env = _isolated_environment(workspace.parent / "home")
+        if cache := os.environ.get("UV_CACHE_DIR"):
+            env["UV_CACHE_DIR"] = cache
+        _run(
+            workspace, ("uv", "sync", "--locked", *extras), env=env,
+            timeout=min(self.test_timeout, budget.remaining_runtime_seconds()),
+        )
+
     def generated_spec_path(self, run_id: str) -> Path:
         return self.backlog.directory / "spec-runs" / run_id / GENERATED_SPEC_NAME
 
@@ -1669,6 +1793,7 @@ class SpecRun:
         request = SpecRequest.load(item.text)
         agent = self._agent(request, "spec")
         workspace = self._checkout(item, budget)
+        budget.begin_iteration()
         summary = asyncio.run(
             agent(workspace, build_spec_prompt(self.repo.full_name, item, request), budget)
         )
@@ -1743,6 +1868,20 @@ class SpecRun:
         for component in (Path(item.path), *Path(item.path).parents[:-1]):
             if (workspace / component).is_symlink():
                 raise PilotError("Spec path in the base commit must not traverse a symlink")
+        if item.mode == "autonomous":
+            request = SpecRequest.load(item.text)
+            timeout = request.test_timeout_seconds or self.test_timeout
+            budget.ledger.record_spec_activity("step", "Running locked base preflight")
+            try:
+                self._locked_install(workspace, budget)
+                self._validate(item, request, workspace, budget, timeout=timeout)
+                if self._snapshot_tree(workspace) != self._git(workspace, "rev-parse", "HEAD^{tree}"):
+                    raise PilotError("Locked base preflight changed the checkout")
+            except PilotError:
+                budget.ledger.record_checkpoint("base_preflight", f"{item.base_sha}:failed")
+                self._follow_up(item, "Fix the failing locked base preflight")
+                raise
+            budget.ledger.record_checkpoint("base_preflight", f"{item.base_sha}:success")
         return workspace
 
     def _candidate(
@@ -1789,13 +1928,20 @@ class SpecRun:
             raise PilotError("Saved workspace no longer matches the tested candidate")
 
     def _authorized(self, item: WorkItem, ledger: RunLedger, candidate: SpecCandidate) -> bool:
-        for approval in ledger.restore().approvals:
-            if approval.action == _APPROVAL:
-                return approval.approved
-        if item.mode == "human":
+        state = ledger.restore()
+        protected = any(
+            _matches_path_pattern(path, pattern)
+            for path in candidate.files
+            for pattern in self.protected_paths
+        )
+        if item.mode == "human" or protected:
+            if state.checkpoints.get("approval_pending") == candidate.tree:
+                return any(
+                    a.action == _APPROVAL and a.approved and a.actor == "local-operator"
+                    for a in state.approvals
+                )
             ledger.record_checkpoint("approval_pending", candidate.tree)
             return False
-        ledger.record_approval(action=_APPROVAL, approved=True, actor="autonomous-spec-policy")
         return True
 
     def _create_commit(self, item: WorkItem, candidate: SpecCandidate) -> str:
@@ -1819,9 +1965,16 @@ class SpecRun:
             raise PilotError("Uploaded tree differs from the tested candidate")
         self._require_enabled()
         slug = spec_slug(item.path)
-        message = (
-            f"feat: implement {slug}\n\nSpec: {item.path}\nRefs: {slug}\nRun-ID: {item.run_id}"
-        )
+        plan = f"specs/{slug}/plan.md"
+        refs = []
+        if plan in candidate.files and plan in modes:
+            previous = ""
+            if self._git(workspace, "ls-tree", candidate.base, "--", plan):
+                previous = self._git(workspace, "show", f"{candidate.base}:{plan}")
+            current = self._git(workspace, "show", f"{candidate.tree}:{plan}")
+            refs = sorted(set(_DONE_TASK.findall(current)) - set(_DONE_TASK.findall(previous)))
+        trailers = "".join(f"\nRefs: {slug}/{task}" for task in refs)
+        message = f"feat: implement {slug}\n\nSpec: {item.path}\nRun-ID: {item.run_id}{trailers}"
         commit = self.repo.create_git_commit(message, tree=tree, parents=[base])
         if not _SHA.fullmatch(commit.sha) or commit.tree.sha != candidate.tree:
             raise PilotError("GitHub did not return the tested candidate commit")
@@ -1873,7 +2026,7 @@ class SpecRun:
         files = "".join(f"- `{path}`\n" for path in candidate.files)
         lineage = f"- Replaces run: `{item.retry_of}`\n" if item.retry_of else ""
         merge = (
-            "auto-merge (squash) after review and checks"
+            "squash merge only after separate human approval, review and CI"
             if request.auto_merge
             else "draft only, human-owned merge"
         )
