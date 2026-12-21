@@ -1779,7 +1779,7 @@ class SpecRun:
         ) else ()
         env = _isolated_environment(workspace.parent / "home")
         if cache := os.environ.get("UV_CACHE_DIR"):
-            env["UV_CACHE_DIR"] = cache
+            env["UV_CACHE_DIR"] = str(Path(cache).expanduser().resolve())
         _run(
             workspace, ("uv", "sync", "--locked", *extras), env=env,
             timeout=min(self.test_timeout, budget.remaining_runtime_seconds()),
