@@ -30,8 +30,6 @@ LOCKED_PREFLIGHT = (
     "--locked",
     "--extra",
     "dev",
-    "--default-index",
-    "https://pypi.org/simple",
     "pytest",
     "tests",
     "test_security.py",
@@ -103,16 +101,27 @@ def _run(
 
 
 def _isolated_environment(home: Path) -> dict[str, str]:
-    return {
+    config = os.environ.get("UV_CONFIG_FILE")
+    if config:
+        config_path = Path(config).expanduser().resolve()
+    else:
+        config_home = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+        user_config = config_home.expanduser() / "uv" / "uv.toml"
+        config_path = user_config.resolve() if user_config.is_file() else Path(os.devnull)
+    env = {
         "PATH": os.environ.get("PATH", os.defpath),
         "HOME": str(home),
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": os.devnull,
         "GIT_TERMINAL_PROMPT": "0",
-        "UV_NO_CONFIG": "1",
+        "UV_CONFIG_FILE": str(config_path),
         "UV_PYTHON_DOWNLOADS": "never",
         "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
     }
+    for name in ("UV_DEFAULT_INDEX", "UV_INDEX_URL", "UV_INDEX", "UV_EXTRA_INDEX_URL"):
+        if name in os.environ:
+            env[name] = os.environ[name]
+    return env
 
 
 def locked_preflight(workspace: Path, *, timeout: float) -> None:

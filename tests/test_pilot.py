@@ -1,6 +1,8 @@
 """Verify the publication and recovery boundaries of the docs pilot."""
 
 import json
+import os
+import shutil
 import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -13,12 +15,72 @@ from github import GithubException
 from release_flow.backlog import Backlog
 from release_flow.budget import BudgetLimitError
 from release_flow.config import BudgetConfig
-from release_flow.pilot import DocsPilot, PilotError, prepare_candidate
+from release_flow.pilot import (
+    LOCKED_PREFLIGHT,
+    DocsPilot,
+    PilotError,
+    _isolated_environment,
+    prepare_candidate,
+)
 from release_flow.pilot_metrics import collect_baseline
 
 
 def git(path: Path, *args: str) -> str:
     return subprocess.check_output(["git", "-C", str(path), *args], text=True).strip()
+
+
+def test_given_trusted_uv_config_when_isolated_then_index_settings_are_preserved(tmp_path, monkeypatch):
+    config = tmp_path / "config" / "uv" / "uv.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text('default-index = "https://trusted.invalid/simple"\n', encoding="utf-8")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config.parent.parent))
+    monkeypatch.delenv("UV_CONFIG_FILE", raising=False)
+    monkeypatch.setenv("UV_DEFAULT_INDEX", "https://override.invalid/simple")
+    monkeypatch.setenv("UNRELATED_SECRET", "not forwarded")
+
+    env = _isolated_environment(tmp_path / "home")
+
+    assert env["UV_CONFIG_FILE"] == str(config)
+    assert env["UV_DEFAULT_INDEX"] == "https://override.invalid/simple"
+    assert "UV_NO_CONFIG" not in env and "UNRELATED_SECRET" not in env
+    assert "--default-index" not in LOCKED_PREFLIGHT
+
+
+def test_given_no_user_uv_config_when_isolated_then_project_config_is_not_used(tmp_path, monkeypatch):
+    if not shutil.which("uv"):
+        pytest.skip("uv is not installed")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "missing"))
+    for name in ("UV_CONFIG_FILE", "UV_DEFAULT_INDEX", "UV_INDEX_URL", "UV_INDEX", "UV_EXTRA_INDEX_URL"):
+        monkeypatch.delenv(name, raising=False)
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    (workspace / "uv.toml").write_text('invalid-config-key = true\n', encoding="utf-8")
+    (workspace / "pyproject.toml").write_text(
+        '[project]\nname = "fixture"\nversion = "1.0"\n'
+        '[tool.uv]\ninvalid-project-config-key = true\n',
+        encoding="utf-8",
+    )
+    env = _isolated_environment(tmp_path / "home")
+
+    result = subprocess.run(
+        ["uv", "sync", "--offline", "--dry-run", "--python", os.sys.executable],
+        cwd=workspace, env=env, text=True, capture_output=True, check=True,
+    )
+
+    assert env["UV_CONFIG_FILE"] == os.devnull
+    assert "invalid-config-key" not in result.stderr
+    assert "invalid-project-config-key" not in result.stderr
+
+
+def test_given_explicit_uv_config_when_isolated_then_it_overrides_user_config(tmp_path, monkeypatch):
+    explicit = tmp_path / "trusted.toml"
+    explicit.write_text("", encoding="utf-8")
+    monkeypatch.setenv("UV_CONFIG_FILE", str(explicit))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "other"))
+
+    env = _isolated_environment(tmp_path / "home")
+
+    assert env["UV_CONFIG_FILE"] == str(explicit)
 
 
 @pytest.fixture

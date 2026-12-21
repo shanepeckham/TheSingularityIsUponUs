@@ -227,8 +227,11 @@ base branch, mark a draft ready, or merge.
    rights. Use one persistent, owner-controlled state directory on a POSIX host
    for this repository, and keep it outside agent workspaces. Fetch the trusted
    base into the source checkout before running; the pilot does not fetch into
-   or update that checkout. If PyPI is unreachable, point `UV_CACHE_DIR` at an
-   owner-controlled cache already warmed with the locked dependencies.
+   or update that checkout. Isolated uv installs use the operator's explicit
+   `UV_CONFIG_FILE` or user-level uv configuration, including its package index,
+   rather than configuration from the candidate checkout. Standard uv index
+   environment variables are also honored. If the index is unreachable, point
+   `UV_CACHE_DIR` at an owner-controlled cache warmed with the locked dependencies.
 
 ### Queue, review, and publish
 
