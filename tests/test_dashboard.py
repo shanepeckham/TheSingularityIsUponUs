@@ -974,6 +974,44 @@ def test_given_saved_spec_gate_when_opening_mission_control_then_exposes_review_
     runner.approve_spec.assert_called_once_with(item.run_id, "a" * 40, approved=True)
 
 
+@pytest.mark.parametrize("auto_review", [None, False, True])
+def test_saved_requests_show_mandatory_review_in_mission_control(operator, auto_review):
+    dashboard, request = operator
+    data = {
+        "spec": "Feature",
+        "allowed_paths": ["src/**"],
+        "test_command": ["pytest"],
+        "model": "implementation-model",
+        "review_model": "review-model",
+        "reviewer": "custom-reviewer",
+        "auto_merge": True,
+    }
+    if auto_review is not None:
+        data["auto_review"] = auto_review
+    item = dashboard.backlog.enqueue(
+        dashboard.repo, json.dumps(data), lane=SPEC_LANE,
+        path="specs/feature/prd.md", base=dashboard.base,
+    )
+    ledger = RunLedger(item.run_id, directory=dashboard.backlog.directory)
+    ledger.record_checkpoint("candidate", "{}")
+    ledger.record_spec_activity("step", "Reviewing with custom-reviewer in Copilot")
+    ledger.record_spec_activity("requested_model:review", "review-model")
+    ledger.record_spec_activity("model:review", "actual-review-model")
+
+    summary = json.loads(request("/api/overview")[1])["runs"][0]
+    run = json.loads(request(f"/api/runs/{item.run_id}")[1])
+    for result in (summary, run):
+        stage = next(stage for stage in result["stages"] if stage["name"] == "Review")
+        assert stage["state"] == "current"
+        assert result["sessions"][-1] == {
+            "role": "review", "chosen": "review-model",
+            "requested": "review-model", "confirmed": "actual-review-model",
+        }
+    assert run["reviewer"] == "custom-reviewer"
+    assert "auto-review by custom-reviewer on review-model" in run["flow"]
+    assert "human-approved squash merge" in run["flow"]
+
+
 def test_given_failed_attempt_when_dashboard_reopens_then_keeps_reason_and_recovery(
     operator, monkeypatch
 ):
@@ -1216,7 +1254,8 @@ def test_given_fusion_session_fails_then_run_names_fusion_and_shows_session_mode
     assert run["status"] == "blocked" and "Copilot Fusion" in run["reason"]
     assert "named model" in run["next_action"] and run["new_run"] and not run["resume"]
     assert run["sessions"] == [
-        {"role": "implement", "chosen": "", "requested": "fusion:high", "confirmed": "gpt-6-luna"}
+        {"role": "implement", "chosen": "", "requested": "fusion:high", "confirmed": "gpt-6-luna"},
+        {"role": "review", "chosen": "", "requested": None, "confirmed": None},
     ]
 
 

@@ -331,10 +331,6 @@ class MissionControl:
             failed=status in {"blocked", "failed", "interrupted", "reconcile"},
             cancelled=item.state == CANCELLED,
         )
-        if not request.auto_review:
-            for stage in stages:
-                if stage["name"] == "Review":
-                    stage.update(name="Agent review", state="skipped", label="Not enabled")
         pr = next((n for n in state.pull_request_ids if n.isascii() and n.isdecimal()), None)
         busy = board.busy()
         terminal = status in {"cancelled", "merged", "rejected", "superseded"}
@@ -378,7 +374,7 @@ class MissionControl:
                 for role, used in (
                     ("spec", bool(request.prompt)),
                     ("implement", True),
-                    ("review", request.auto_review),
+                    ("review", True),
                 )
                 if used
             ],
@@ -486,7 +482,7 @@ class MissionControl:
             "flow": request.flow,
             "plugin": request.plugin,
             "spec_agent": request.spec_agent if request.prompt else None,
-            "reviewer": request.reviewer if request.auto_review else None,
+            "reviewer": request.reviewer,
             "command": shlex.join(request.test_command),
             "allowed": "\n".join(request.allowed_paths),
             "events": events[-300:],

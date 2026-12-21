@@ -136,8 +136,10 @@ class SpecRequest:
     def flow(self) -> str:
         """Summarize the selected flow for cards and PR bodies."""
         steps = ["code required" if self.require_code else "code optional"]
-        if self.auto_review:
-            steps.append(f"auto-review by {self.reviewer}")
+        review = f"auto-review by {self.reviewer}"
+        if self.model_for("review") != self.model:
+            review += f" on {self.model_for('review') or 'default model'}"
+        steps.append(review)
         if self.auto_merge:
             steps.append("human-approved squash merge")
         source = ""
@@ -145,8 +147,6 @@ class SpecRequest:
             gate = ", spec approval" if self.approve_spec else ""
             source = f"spec by {self.spec_agent} on {self.model_for('spec') or 'default model'}"
             source += f"{gate} → "
-        if self.auto_review and self.model_for("review") != self.model:
-            steps[-1] += f" on {self.model_for('review') or 'default model'}"
         return f"{source}{self.agent} · {self.model or 'default model'} · " + ", ".join(steps)
 
 

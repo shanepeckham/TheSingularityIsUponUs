@@ -585,8 +585,6 @@ async function setupCreation(reuse) {
       input(key).disabled = key === "spec" ? prompt : !prompt;
     }
     $("spec-model-field").hidden = !prompt;
-    $("review-model-field").hidden = !input("auto_review").checked;
-    input("review_model").disabled = !input("auto_review").checked;
     if (!prompt && input("preset").value === "guided") input("preset").value = "supervised";
     policyText(form);
   };
@@ -600,11 +598,6 @@ async function setupCreation(reuse) {
     input("approve_spec").checked = input("preset").value === "guided";
     template();
   });
-  input("auto_merge").addEventListener("change", () => {
-    if (input("auto_merge").checked) input("auto_review").checked = true;
-    template();
-  });
-  input("auto_review").addEventListener("change", template);
   form.addEventListener("invalid", (event) => {
     const details = event.target.closest("details");
     if (details) details.open = true;
@@ -689,7 +682,6 @@ async function setupCreation(reuse) {
       for (const session of run.sessions) {
         chooseModel(input(session.role === "implement" ? "model" : `${session.role}_model`), session.chosen);
       }
-      input("auto_review").checked = run.sessions.some(({ role }) => role === "review");
       input("command").value = run.command;
       input("allowed").value = run.allowed;
       if (data.plugins.some(({ root }) => root === run.plugin)) {
