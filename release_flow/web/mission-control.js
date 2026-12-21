@@ -314,8 +314,11 @@ function budgetForm(run, raise = null) {
   return node("form", { class: "form-stack", onsubmit: (event) => {
     event.preventDefault();
     action("/spec/run", { run_id: run.id, ...formValues(event.currentTarget) }, submit);
-  } }, node("div", { class: "fields" },
-    field("Draft PR quota", "quota", limits?.quota ?? 1, "1"),
+  } }, node("div", { class: "options" },
+    node("label", { title: "Each run opens at most one draft PR. Clear this to prepare and test without publishing." },
+      node("input", { name: "quota", type: "checkbox", value: "1", checked: (limits?.quota ?? 1) > 0 }),
+      " Publish a draft PR")),
+  node("div", { class: "fields" },
     field("Runtime limit (minutes)", "minutes", limits?.minutes ?? 120),
     field("Premium requests", "premium", limits?.premium ?? (run.retry_of ? "" : 100)),
     raise

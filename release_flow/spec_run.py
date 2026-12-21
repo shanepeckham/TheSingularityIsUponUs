@@ -506,12 +506,15 @@ def build_prompt(repo: str, item: WorkItem, request: SpecRequest) -> str:
     slug = spec_slug(item.path)
     workflow = harness_adapter(request.harness).delivery_workflow(request.agent, slug)
     code = (
-        """
+        f"""
 Deliverable: working code. Implement the specification in the product source and tests
 within the allowed paths. Specification, plan, or state documents alone are not a deliverable;
-a change that touches only `specs/**` fails the run. If the specification cannot be delivered
-as code (for example, it needs manual device testing or a missing decision), record the
-blocker and stop; do not edit documents to look complete.
+a change that touches only `specs/**` fails the run. If a requirement needs a file outside the
+allowed paths, deliver every requirement that fits, record the rest as a follow-up in
+`specs/{slug}/state.json`, and say so in your summary; do not stop the whole run for it.
+Record a blocker and stop only when no part of the specification can be delivered as code
+(for example, it needs manual device testing or a missing decision); do not edit documents
+to look complete.
 """
         if request.require_code
         else ""
@@ -549,6 +552,12 @@ Limits enforced by the controller; a change outside them stops the run:
 - Change only files under `specs/{slug}/`. Do not write product code or tests yet.
 - `{item.path}` must exist when you finish.
 - Do not push, open pull requests, or contact GitHub.
+
+The implementing agent may change only files matching: {", ".join(request.allowed_paths)}.
+{"It must deliver working code, not documents alone." if request.require_code else ""}
+Every requirement and acceptance criterion must be deliverable within those paths. When the
+request asks for work elsewhere (for example a root README or a docs folder that is not
+listed), put it under Out of scope as a follow-up instead of making it a requirement.
 
 Finish with a short summary of the spec and its assumptions.
 
@@ -741,6 +750,25 @@ def read_transcript(path: Path, limit: int = _TRANSCRIPT_ENTRIES + 1) -> list[di
 
 
 _TRANSCRIPT_KEYS = ("time", "phase", "type", "title", "text")
+
+
+def _resume_blocker(checkpoints: dict[str, str]) -> str:
+    """Explain why a generated-spec run cannot resume once its workspace has moved on."""
+    failure = checkpoints.get("implement_failure")
+    if failure:
+        return f"Resuming cannot change this result. {failure}"
+    if "agent_summary" in checkpoints:
+        return (
+            "The implementing agent already ran and its result was refused; read the "
+            "implementation summary for its blocker. Resuming cannot change the result; "
+            "queue the prompt again with a scope the agent can deliver"
+        )
+    if "spec" in checkpoints:
+        return (
+            "The implementation step stopped after changing the saved workspace, so it cannot "
+            "restart from the generated spec; queue the prompt again"
+        )
+    return "Saved workspace no longer matches the generated spec; queue the prompt again"
 
 
 def _copilot_client() -> Any:
@@ -1306,9 +1334,7 @@ class SpecRun:
         else:
             workspace = self.workspace(item.run_id) / "work"
             if not workspace.is_dir() or self._snapshot_tree(workspace) != tree:
-                raise PilotError(
-                    "Saved workspace no longer matches the generated spec; queue the prompt again"
-                )
+                raise PilotError(_resume_blocker(snapshot.checkpoints))
         if not request.approve_spec:
             return True
         if any(a.action == SPEC_APPROVAL for a in ledger.restore().approvals):
@@ -1361,7 +1387,15 @@ class SpecRun:
                         self._require_enabled()
                     budget.begin_iteration()
                     ledger.record_checkpoint("spec", item.path)
-                    candidate = self._prepare(item, budget, generated=generated)
+                    try:
+                        candidate = self._prepare(item, budget, generated=generated)
+                    except PilotError as error:
+                        # A resume reports this instead of a later, less useful check;
+                        # file-size blocks have their own resume path.
+                        checkpoints = ledger.restore().checkpoints
+                        if "agent_summary" in checkpoints and not isinstance(error, FileSizeError):
+                            ledger.record_checkpoint("implement_failure", str(error))
+                        raise
                 ledger.record_checkpoint("candidate", json.dumps(asdict(candidate), sort_keys=True))
             if request.auto_review and "review" not in ledger.restore().checkpoints:
                 self._review(item, request, candidate, budget)
@@ -1736,10 +1770,11 @@ class SpecRun:
             path == item.path or any(_matches_path_pattern(path, p) for p in documentation_paths)
             for path in changes
         ):
+            summary = " ".join(ledger.restore().checkpoints.get("agent_summary", "").split())
+            reason = f" The agent reported: {summary[:400]}" if summary else ""
             raise PilotError(
-                "The agent changed only specification files, but this run requires code. "
-                "Read the agent summary for its blocker, or queue a spec that can be "
-                "implemented in code"
+                "The agent changed only specification files, but this run requires code."
+                f"{reason} Queue a spec that can be implemented in code within the allowed paths"
             )
         limit = self.budget.max_file_mib * MIB
         failing = refused_files(workspace, tree, changes, limit)

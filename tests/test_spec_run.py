@@ -474,8 +474,10 @@ def test_prompt_run_writes_spec_then_implements_and_commits_both(runner, source)
     spec_prompt = agents["spec"].calls[0][1]
     assert "Set VALUE to 2 and keep it configurable." in spec_prompt
     assert "dah new set-value --with prd" in spec_prompt
+    assert "implementing agent may change only files matching: src/**" in spec_prompt
     workspace, prompt = agents["implement"].calls[0]
     assert workspace == agents["spec"].calls[0][0] and "specs/set-value/prd.md" in prompt
+    assert "follow-up in\n`specs/set-value/state.json`" in prompt
     checkpoints = runner.ledger(item).restore().checkpoints
     assert "generated_spec" in checkpoints and "spec_approval_pending" not in checkpoints
     assert runner.generated_spec_path(item.run_id).read_text().startswith("# Set VALUE")
@@ -521,6 +523,17 @@ def test_prompt_run_rejects_missing_spec_and_code_written_by_spec_agent(runner):
     with pytest.raises(PilotError, match="changed src/app.py"):
         runner.run(item.run_id)
     assert order == ["spec"]
+
+
+def test_prompt_run_resume_after_refused_implementation_repeats_the_real_reason(runner):
+    item, agents, order = prompt_run(runner, {"specs/x/prd.md": "# Spec\n"}, slug="x")
+    agents["implement"] = agent_writing({"specs/x/state.json": '{"open": ["Q-001"]}\n'})
+    with pytest.raises(PilotError, match="only specification files.*agent reported: Implemented"):
+        runner.run(item.run_id)
+
+    with pytest.raises(PilotError, match="Resuming cannot change.*only specification files"):
+        runner.run(item.run_id)
+    assert order == ["spec", "implement"]
 
 
 def test_prompt_enqueue_validates_slug_and_existing_spec(runner):
@@ -1233,6 +1246,23 @@ def test_enqueue_records_selected_harness_and_rejects_unknown_ones(runner):
         "specs/feature/prd.md", allowed_paths="docs/**", test_command=PASS, mode="human"
     )
     assert spec_run.SpecRequest.load(default.text).harness == "dah"
+
+
+def test_onboarding_delivery_infers_hve_from_runner_plugin(runner, tmp_path, monkeypatch):
+    from release_flow import onboarding
+
+    runner.plugin_path = create_hve_extension(tmp_path / "extension")
+    monkeypatch.setattr(runner, "run", Mock(return_value=7))
+    deliver = onboarding.spec_delivery(
+        runner, allowed_paths="src/**", test_command=PASS, mode="human"
+    )
+    finding = onboarding.Finding("security_policy", "medium", "Add a policy.", ("EV-1",))
+    run_id = deliver(finding, Mock())
+    request = spec_run.SpecRequest.load(runner.backlog.get(run_id).text)
+    assert (request.harness, request.agent, request.spec_agent) == (
+        "hve-rpi", "rpi-agent", "release-flow-spec-author",
+    )
+    runner.run.assert_called_once_with(run_id)
 
 
 def test_hve_intake_uses_rpi_roles_and_rejects_artifact_only_delivery(runner, tmp_path):
