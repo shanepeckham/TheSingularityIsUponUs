@@ -1311,6 +1311,52 @@ def test_missing_checks_fail_iteration_and_prevent_merge_approval(runner):
     pull.merge.assert_not_called()
 
 
+@pytest.mark.parametrize("initial", ["none", "pending"])
+def test_unfinished_checks_return_and_can_be_resumed(runner, initial):
+    item, pull, _ = merging(runner)
+    runner.check_grace = 60
+    runner.sleep = Mock(side_effect=AssertionError("CI must not sleep under the lock"))
+    checks = Mock(side_effect=[initial, "success"])
+    runner._checks = checks
+    approve_candidate(runner, item)
+
+    assert runner.run(item.run_id) == 9
+    state = runner.ledger(item).restore()
+    assert state.checkpoints["ci"] == f"{state.checkpoints['candidate_sha']}:{initial}"
+    assert "merge_approval_pending" not in state.checkpoints
+    assert not runner.backlog.list(item.repo, "prompt")
+    checks.assert_called_once()
+    with runner._exclusive():
+        pass
+
+    assert runner.run(item.run_id) == 9
+    state = runner.ledger(item).restore()
+    assert state.checkpoints["ci"].endswith(":success")
+    assert state.checkpoints["merge_approval_pending"] == state.checkpoints["candidate_sha"]
+    assert checks.call_count == 2
+    runner.sleep.assert_not_called()
+    pull.merge.assert_not_called()
+
+
+@pytest.mark.parametrize("state", ["none", "pending"])
+def test_unfinished_check_deadlines_persist_across_resumes(runner, state):
+    item, pull, _ = merging(runner)
+    runner.check_grace = 60
+    runner._checks = Mock(return_value=state)
+    approve_candidate(runner, item)
+    assert runner.run(item.run_id) == 9
+    ledger = runner.ledger(item)
+    sha = ledger.restore().checkpoints["candidate_sha"]
+    ledger.record_checkpoint("ci_started", f"{sha}:0")
+
+    with pytest.raises(PilotError, match="CI checks are missing"):
+        runner.run(item.run_id)
+    assert ledger.restore().checkpoints["ci"] == f"{sha}:{state}"
+    assert "merge_approval_pending" not in ledger.restore().checkpoints
+    assert len(runner.backlog.list(item.repo, "prompt")) == 1
+    pull.merge.assert_not_called()
+
+
 def test_merge_refuses_a_new_head_even_if_the_reviewed_commit_passed(runner):
     item, pull, _ = merging(runner)
     approve_merge(runner, item)

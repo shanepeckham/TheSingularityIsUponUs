@@ -1499,7 +1499,8 @@ class SpecRun:
                     pr.mark_ready_for_review()
                 ledger.record_checkpoint("ready_sha", sha)
         try:
-            self._wait_for_checks(ledger, sha)
+            if not self._observe_checks(ledger, sha):
+                return number
         except PilotError:
             self._follow_up(item, "Investigate missing or unsuccessful candidate CI")
             raise
@@ -1589,30 +1590,28 @@ class SpecRun:
             return "pending" if combined.state == "pending" else "failure"
         return "success"
 
-    def _wait_for_checks(self, ledger: RunLedger, sha: str) -> None:
-        """Require positive CI evidence for this SHA and record the result."""
+    def _observe_checks(self, ledger: RunLedger, sha: str) -> bool:
+        """Record one CI observation; a later resume can check again."""
         ledger.record_spec_activity("step", "Waiting for GitHub checks")
-        started = time.monotonic()
-        while True:
-            try:
-                state = self._checks(sha)
-            except GithubException as error:
-                ledger.record_checkpoint("ci", f"{sha}:unknown")
-                raise PilotError("GitHub CI status is unknown for the candidate") from error
-            elapsed = time.monotonic() - started
-            if state == "success":
-                ledger.record_checkpoint("ci", f"{sha}:success")
-                return
-            if state == "none" and elapsed >= self.check_grace:
-                break
-            if state == "failure":
-                ledger.record_checkpoint("ci", f"{sha}:failure")
-                raise PilotError("A GitHub check failed for the candidate; auto-merge stopped")
-            if elapsed >= self.check_timeout:
-                break
-            self.sleep(min(self.poll_interval, self.check_timeout - elapsed))
+        checkpoints = ledger.restore().checkpoints
+        started = checkpoints.get("ci_started", "")
+        if not started.startswith(f"{sha}:") or checkpoints.get("ci") == f"{sha}:success":
+            started = f"{sha}:{time.time()}"
+            ledger.record_checkpoint("ci_started", started)
+        try:
+            state = self._checks(sha)
+        except GithubException as error:
+            ledger.record_checkpoint("ci", f"{sha}:unknown")
+            raise PilotError("GitHub CI status is unknown for the candidate") from error
         ledger.record_checkpoint("ci", f"{sha}:{state}")
-        raise PilotError("Passing GitHub CI checks are missing for the candidate")
+        if state == "success":
+            return True
+        if state == "failure":
+            raise PilotError("A GitHub check failed for the candidate; auto-merge stopped")
+        elapsed = time.time() - float(started.split(":", 1)[1])
+        if elapsed >= self.check_timeout or (state == "none" and elapsed >= self.check_grace):
+            raise PilotError("Passing GitHub CI checks are missing for the candidate")
+        return False
 
     def _candidate_pull(self, number: int, sha: str) -> PullRequest:
         pr = self.repo.get_pull(number)
