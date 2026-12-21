@@ -1433,7 +1433,7 @@ class SpecRun:
                 self._review(item, request, candidate, budget)
             review = json.loads(ledger.restore().checkpoints["review"])
             if review["verdict"] != "Complete":
-                self._follow_up(item, "Improve candidate acceptance evidence after a failed review")
+                self._follow_up(item, f"Address failed candidate review: {review['findings']}")
                 raise PilotError("Candidate review did not pass; publication is blocked")
 
             if not self._authorized(item, ledger, candidate):
