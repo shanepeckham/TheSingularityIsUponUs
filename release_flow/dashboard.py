@@ -35,9 +35,11 @@ from .spec_run import (
     DEFAULT_SPEC_AGENT,
     GENERATED_SPEC_NAME,
     LEGACY_FILE_BLOCK,
+    MERGE_APPROVAL,
     MIB,
     SPEC_APPROVAL,
     FileBlock,
+    candidate_review_pending,
     SpecRequest,
     SpecRun,
     cancel_spec_run,
@@ -161,14 +163,12 @@ textarea { min-height: 10rem } pre { white-space: pre-wrap; overflow-wrap: anywh
 """
 
 
-def _spec_resume_error(
-    state: LedgerSnapshot, *, review_pending: bool = False
-) -> BudgetLimitError | None:
+def _spec_resume_error(state: LedgerSnapshot) -> BudgetLimitError | None:
     if (
         state.pull_request_ids
         or state.pending_publications
         or "pr_attempted" in state.checkpoints
-        or ("candidate" in state.checkpoints and not review_pending)
+        or ("candidate" in state.checkpoints and not candidate_review_pending(state.checkpoints))
     ):
         return None  # Publication and reconciliation don't start an agent call.
     return unresolved_usage_error(state)
@@ -376,10 +376,12 @@ class Dashboard:
         *,
         plugin_path: Path | None = None,
         model: str | None = None,
+        protected_paths: tuple[str, ...] = (),
     ) -> None:
         self.source = source
         self.plugin_path = plugin_path
         self.model = model
+        self.protected_paths = protected_paths
         self.models: list[str] = []
         self.spec_switch = f"{repo}#{SPEC_LANE}"
         self.backlog = backlog
@@ -425,6 +427,7 @@ class Dashboard:
                 budget or BudgetConfig(max_issues=0, max_pull_requests=1),
                 agent_factory=copilot_factory(self.plugin_path, self.model),
                 plugin_path=self.plugin_path,
+                protected_paths=self.protected_paths,
             )
 
     def load_models(self) -> None:
@@ -452,6 +455,10 @@ class Dashboard:
         state = RunLedger(run_id, directory=self.backlog.directory).restore()
         if "merged" in state.checkpoints:
             return f"Spec run {run_id}: PR #{number} merged."
+        if "merge_approval_pending" in state.checkpoints and not any(
+            approval.action == MERGE_APPROVAL for approval in state.approvals
+        ):
+            return f"Spec run {run_id}: PR #{number} is waiting for human merge approval."
         if number:
             return f"Spec run {run_id}: draft #{number} recorded."
         if "spec_approval_pending" in state.checkpoints and not any(
@@ -633,6 +640,12 @@ class Dashboard:
                         "Spec approved. Start the run again to implement it."
                         if approved
                         else "Spec denied. Queue a refined prompt for a new run."
+                    )
+                if fields.get("stage") == "merge":
+                    runner.approve_merge(fields["run_id"], fields["tree"], approved=approved)
+                    return (
+                        "Merge approved. Resume to check CI and merge."
+                        if approved else "Merge denied. The pull request remains open."
                     )
                 runner.approve(fields["run_id"], fields["tree"], approved=approved)
             return "Decision recorded. Resume the run to publish the approved candidate."
@@ -821,9 +834,7 @@ class Dashboard:
     def spec_usage_block(
         self, state: LedgerSnapshot, request: SpecRequest
     ) -> BudgetLimitError | None:
-        return _spec_resume_error(
-            state, review_pending=request.auto_review and "review" not in state.checkpoints
-        )
+        return _spec_resume_error(state)
 
     def transcript(self, run_id: str) -> Path:
         return self.backlog.directory / "spec-runs" / run_id / TRANSCRIPT_NAME
@@ -927,7 +938,13 @@ class Dashboard:
         tree = state.checkpoints.get("approval_pending")
         spec_tree = state.checkpoints.get("spec_approval_pending")
         spec_decisions = [a for a in state.approvals if a.action == SPEC_APPROVAL]
-        approvals = [a for a in state.approvals if a.action != SPEC_APPROVAL]
+        approvals = [
+            a for a in state.approvals
+            if a.action not in {SPEC_APPROVAL, MERGE_APPROVAL}
+            and a.actor != "autonomous-spec-policy"
+        ]
+        merge_sha = state.checkpoints.get("merge_approval_pending")
+        merge_decision = next((a for a in state.approvals if a.action == MERGE_APPROVAL), None)
         review = ""
         if spec_tree and not spec_decisions and not cancelled:
             review = (
@@ -976,6 +993,15 @@ class Dashboard:
                 if approvals[-1].approved
                 else "<p>Publication denied.</p>"
             )
+        if prefix == "/spec":
+            if merge_sha and not merge_decision and not cancelled:
+                for decision in ("approve", "deny"):
+                    review += self.form(
+                        "/spec/decide", "", f"{decision.title()} merge",
+                        hidden={**identity, "tree": merge_sha, "decision": decision, "stage": "merge"},
+                    )
+            elif merge_decision and not merge_decision.approved:
+                review += "<p>Merge denied. The pull request remains open.</p>"
         prs = "".join(
             f'<p><a href="https://github.com/{escape(self.repo)}/pull/{number}">'
             f"Review PR #{number} in GitHub</a></p>"
@@ -1058,7 +1084,26 @@ class Dashboard:
         if (
             (enabled or attempted)
             and not cancelled
-            and not prs
+            and (
+                not prs
+                or (
+                    spec_card and "merged" not in state.checkpoints
+                    and (
+                        bool(merge_decision and merge_decision.approved)
+                        or (
+                            merge_decision is None
+                            and "merge_approval_pending" not in state.checkpoints
+                            and (
+                                not state.checkpoints.get("ci", "").endswith(":success")
+                                or (
+                                    item.mode == "human"
+                                    and SpecRequest.load(item.text).auto_merge
+                                )
+                            )
+                        )
+                    )
+                )
+            )
             and replacement is None
             and (not state.approvals or state.approvals[-1].approved)
         ):
@@ -1163,15 +1208,12 @@ class Dashboard:
                 " checked",
                 "Require code changes (reject a candidate that only edits the spec)",
             )
-            + check.format(
-                "auto_review", "", "Auto-review the candidate with a read-only reviewer agent"
-            )
+            + "<p>Independent candidate review is required.</p>"
             + f'<label>Reviewer agent <select name="reviewer">{reviewer_options}</select></label>'
             + check.format(
                 "auto_merge",
                 "",
-                "Auto-merge: squash-merge after a Complete review and passing checks"
-                " (needs auto-review and no required approval the token cannot bypass)",
+                "Request separate human approval to squash-merge after passing checks",
             )
             + "</fieldset>"
         )
@@ -1387,11 +1429,9 @@ class Dashboard:
 <p>{switch_help}</p>
 <p>Point at a spec in the target checkout. The DAH RPI agent researches, plans, implements and
 reviews in an isolated clone; the controller runs your test command, checks paths, and opens one
-draft PR. Choose the plugin agent and model per run. With auto-review, a read-only reviewer agent
-records a verdict; with auto-merge, the controller squash-merges only after a Complete verdict and
-passing checks, at most {SpecRun.DAILY_MERGE_CAP} times a day. A branch rule requiring an approving
-review blocks auto-merge, because a token cannot approve its own PR: the run stops before any agent
-call unless the token can bypass that rule. Otherwise merge stays human-owned.</p><p>{agent}</p>
+draft PR after an independent passing review. Autonomous runs leave their drafts unmerged.
+A supervised run can request separate human approval to squash-merge the reviewed commit
+after passing CI, subject to GitHub branch rules.</p><p>{agent}</p>
 <div class="actions">{switch}
 <form method="get" action="/classic#spec-runs"><button>Refresh spec run status</button></form></div>
 <div class="grid"><div><h3 id="spec-prompt">Start from a prompt</h3>
@@ -1658,9 +1698,13 @@ def serve(
     *,
     plugin_path: Path | None = None,
     model: str | None = None,
+    protected_paths: tuple[str, ...] = (),
 ) -> None:
     """Run until interrupted; wait for any active operation on shutdown."""
-    dashboard = Dashboard(source, backlog, repo, base, plugin_path=plugin_path, model=model)
+    dashboard = Dashboard(
+        source, backlog, repo, base, plugin_path=plugin_path, model=model,
+        protected_paths=protected_paths,
+    )
     Thread(target=dashboard.load_models, daemon=True).start()
     try:
         with create_server(dashboard, port) as server:
