@@ -398,7 +398,17 @@ class MissionControl:
             and (
                 not pr
                 or bool(merge_decision and merge_decision.approved)
-                or ("ci" in checkpoints and not checkpoints["ci"].endswith(":success"))
+                or (
+                    merge_decision is None
+                    and (
+                        not checkpoints.get("ci", "").endswith(":success")
+                        or (
+                            item.mode == "human"
+                            and request.auto_merge
+                            and "merge_approval_pending" not in checkpoints
+                        )
+                    )
+                )
             ),
             "file_block": (
                 {"limit": block.limit, "files": [dict(entry) for entry in block.files]}
