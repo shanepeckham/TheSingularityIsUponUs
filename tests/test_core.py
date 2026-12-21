@@ -250,6 +250,7 @@ def create_publication_flow(
     flow.approval_policy.authorize.return_value = True
     flow.approval_policy.authorize_protected_changes.return_value = True
     flow.gh_repo = Mock()
+    flow.operator = SimpleNamespace()
     flow.capture_candidate_diff = Mock(return_value="")
     flow.get_candidate_changed_files = Mock(return_value=[])
     return flow
@@ -732,7 +733,6 @@ async def test_given_protected_path_rejected_when_iteration_runs_then_publicatio
     flow.push_branch = Mock()
     flow.create_pull_request = Mock(return_value=17)
     flow.close_copilot = AsyncMock()
-    flow.operator = None
     monkeypatch.setattr("builtins.input", lambda prompt: "no")
 
     result = await flow.run_single_iteration("prompt")
@@ -748,6 +748,40 @@ async def test_given_protected_path_rejected_when_iteration_runs_then_publicatio
         False,
         "human",
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("continuous", [False, True])
+@pytest.mark.parametrize("missing_operator", [False, True])
+async def test_missing_judge_stops_before_work(tmp_path, continuous, missing_operator):
+    flow = create_publication_flow(tmp_path)
+    if missing_operator:
+        flow.operator = None
+    else:
+        flow.config.operator.judge_after_iteration = False
+        flow.operator.run_full_assessment = AsyncMock()
+    flow.config.prompts = []
+    flow.budget_manager.begin_iteration = Mock()
+    flow.initialize_copilot = AsyncMock()
+    flow.ensure_clean_state = Mock()
+    flow.evaluate_and_implement = AsyncMock()
+    flow.close_copilot = AsyncMock()
+
+    if continuous:
+        results = await flow.run_continuous()
+        assert len(results) == 1
+        result = results[0]
+    else:
+        result = await flow.run_single_iteration("prompt")
+
+    assert not result["success"]
+    assert "Operator judgement is required" in result["error"]
+    flow.budget_manager.begin_iteration.assert_not_called()
+    flow.initialize_copilot.assert_not_awaited()
+    flow.ensure_clean_state.assert_not_called()
+    flow.evaluate_and_implement.assert_not_awaited()
+    if not missing_operator:
+        flow.operator.run_full_assessment.assert_not_awaited()
 
 
 @pytest.mark.asyncio

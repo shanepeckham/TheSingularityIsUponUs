@@ -1186,6 +1186,8 @@ Files changed:
         try:
             if self.config.approval_mode != "human":
                 raise ReleaseFlowError("Unattended work must use the isolated internal docs pilot.")
+            if not self.operator or not self.config.operator.judge_after_iteration:
+                raise ReleaseFlowError("Operator judgement is required before publication.")
             self._harness_plugin = None
             self._harness_load_attempted = False
             self._prepare_harness_plugin()
@@ -1315,6 +1317,10 @@ Files changed:
             return results
         if self.config.approval_mode != "human":
             result = await self.run_single_iteration(prompt="")
+            self._print_summary([result])
+            return [result]
+        if not self.operator or not self.config.operator.judge_after_iteration:
+            result = await self.run_single_iteration(prompt=prompts[0] if prompts else "")
             self._print_summary([result])
             return [result]
 

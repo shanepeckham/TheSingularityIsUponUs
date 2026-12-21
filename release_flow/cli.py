@@ -4,13 +4,13 @@ Command-line interface for the Release Flow framework.
 
 Usage:
     # Single prompt mode
-    python -m release_flow --prompt "Add error handling"
+    python -m release_flow --with-operator --prompt "Add error handling"
     
     # Continuous mode (reads from prompts.txt by default)
-    python -m release_flow --continuous --auto-merge
+    python -m release_flow --with-operator --continuous --auto-merge
     
     # With custom prompts file
-    python -m release_flow --prompts-file custom.txt --continuous
+    python -m release_flow --with-operator --prompts-file custom.txt --continuous
     
 Environment Variables (required):
     GITHUB_REPO_OWNER - Repository owner (e.g., 'microsoft')
@@ -46,13 +46,13 @@ def create_parser() -> argparse.ArgumentParser:
         epilog="""
 Examples:
   # Run single improvement
-  %(prog)s --prompt "Add error handling"
+  %(prog)s --with-operator --prompt "Add error handling"
   
   # Run continuous mode (uses prompts.txt by default)
-  %(prog)s --continuous --auto-merge
+  %(prog)s --with-operator --continuous --auto-merge
   
   # Use custom prompts file
-  %(prog)s --prompts-file custom.txt --continuous
+  %(prog)s --with-operator --prompts-file custom.txt --continuous
 
 Environment Variables:
   GITHUB_TOKEN       GitHub personal access token (or use 'gh auth login')
@@ -283,7 +283,7 @@ Environment Variables:
     operator_group.add_argument(
         "--no-operator-judge",
         action="store_true",
-        help="Disable post-iteration judging by the Operator",
+        help="Disable post-iteration judging (only valid with --assess)",
     )
     operator_group.add_argument(
         "--stop-on-fail-verdict",
@@ -385,6 +385,8 @@ def main():
         return
     parser = create_parser()
     args = parser.parse_args()
+    if not args.assess and (not args.with_operator or args.no_operator_judge):
+        parser.error("Implementation requires --with-operator without --no-operator-judge.")
     
     # --- Configure logging early, before any other imports that log ---
     from .logging_setup import setup_logging

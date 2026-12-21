@@ -5,6 +5,7 @@ Unit tests for config.py module.
 import pytest
 import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 from release_flow.config import (
     BudgetConfig,
@@ -212,6 +213,7 @@ class TestBudgetConfig:
                 "release-flow",
                 "--prompt",
                 "test",
+                "--with-operator",
                 "--max-premium-requests",
                 "50",
                 "--max-agent-calls",
@@ -245,6 +247,25 @@ class TestBudgetConfig:
             budget.max_issues,
             budget.max_pull_requests,
         ) == (50, 30, 90, 4, 2, 1)
+
+    @pytest.mark.parametrize("arguments", [
+        [],
+        ["--prompt", "test"],
+        ["--continuous"],
+        ["--prompt", "test", "--with-operator", "--no-operator-judge"],
+    ])
+    def test_cli_rejects_missing_judge_before_flow_initialization(
+        self, arguments, monkeypatch, capsys
+    ):
+        monkeypatch.setattr(sys, "argv", ["release-flow", *arguments])
+        flow = Mock()
+        monkeypatch.setattr("release_flow.core.ReleaseFlow", flow)
+
+        with pytest.raises(SystemExit):
+            main()
+
+        assert "Implementation requires --with-operator" in capsys.readouterr().err
+        flow.assert_not_called()
 
     def test_zero_publication_limits_are_allowed(self):
         config = BudgetConfig(max_issues=0, max_pull_requests=0)
