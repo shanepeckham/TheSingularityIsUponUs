@@ -1087,8 +1087,21 @@ class Dashboard:
             and (
                 not prs
                 or (
-                    spec_card and "merged" not in state.checkpoints and merge_decision
-                    and merge_decision.approved
+                    spec_card and "merged" not in state.checkpoints
+                    and (
+                        bool(merge_decision and merge_decision.approved)
+                        or (
+                            merge_decision is None
+                            and "merge_approval_pending" not in state.checkpoints
+                            and (
+                                not state.checkpoints.get("ci", "").endswith(":success")
+                                or (
+                                    item.mode == "human"
+                                    and SpecRequest.load(item.text).auto_merge
+                                )
+                            )
+                        )
+                    )
                 )
             )
             and replacement is None
