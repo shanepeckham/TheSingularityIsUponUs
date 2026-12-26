@@ -47,6 +47,8 @@ publisher. Verify with the locked command used by the GitHub workflow.
 - [x] T-025 (FR-014, AC-012, DEC-009, DEC-010): Show each spec run's stage graph and a per-phase conversation from a bounded, redacted session transcript; pick and preview a target-repo spec before queuing or starting it. Verify: spec-run and dashboard tests; HTTP render smoke check. Depends: T-024.
 - [ ] T-026 (AC-010, AC-011, AC-012, AC-013, AC-017, AC-018, AC-022, AC-023): Gate draft publication on candidate-bound review and protected-path approval; require separate human merge approval and passing exact-head CI. Verify: `python3 -m pytest -q tests/test_spec_run.py tests/test_dashboard.py tests/test_pilot_cli.py`.
 - [ ] T-027 (AC-014, AC-015, AC-016, AC-019, AC-020): Require autonomous locked base validation, record SDK load failures and deduplicated outcome follow-ups, and put newly completed task IDs in candidate commit trailers. Verify: `python3 -m pytest -q`.
+- [x] T-028 (FR-001, FR-002, FR-008, AC-016, AC-021): Recover the tested repair candidate's immutable budget and deadline safeguards; resolve lazy GitHub fields within the deadline and bound SQLite pause checks. Verify: `.venv/bin/python -m pytest -q tests/test_budget.py tests/test_ledger.py tests/test_pilot.py tests/test_core.py`.
+- [x] T-029 (FR-016, FR-018, FR-019, AC-016, AC-018, AC-019): Separate controller publication checks from code review; verify planned trailers locally before publication, bound repair chains and cumulative usage, and expose escalation and repair progress without overriding failed reviews. Verify: `.venv/bin/python -m pytest -q tests/test_spec_run.py tests/test_dashboard.py`.
 
 ## Deferred
 
@@ -62,6 +64,8 @@ publisher. Verify with the locked command used by the GitHub workflow.
 - DEC-010 (user): Add a spec-run lane: point at a spec document in a local target repository and run full DAH RPI through to a draft PR. Choose human or autonomous approval per run; set allowed paths and the test command per run in the dashboard or CLI; sending target code and spec context to the Copilot SDK model is accepted. Merge stays human-owned.
 - DEC-011 (decided by owner @shanepeckham, 2026-12-16; NFR-003 updated): The runtime cap (NFR-003) counts active time only. That means recorded agent-call time from earlier attempts plus the current attempt. Queueing, approval waits, and restarts do not count, because wall-clock time from the first ledger event exhausted a resumed run.
 - DEC-012 (owner, 2026-12-16): Unblock the same run only with verified usage. If usage cannot be verified, explicitly re-submit as a linked new run with a new budget.
+- DEC-013 (owner-delegated, 2026-12-26): Stop after three linked repair attempts by default; permit an explicit per-request limit from zero to twenty. Stop earlier after two unchanged product candidates. Repairs share the original request/runtime ceilings; unknown ancestor usage requires reconciliation, not a new allowance.
+- DEC-014 (owner-delegated, 2026-12-26): Code review must not require a not-yet-created publication commit or reject unrelated historical trace gaps. Tasks marked complete mean implementation and tests are complete. The controller independently derives and verifies the intended trailers before creating any GitHub object, then verifies the returned commit message.
 
 ## Risks
 

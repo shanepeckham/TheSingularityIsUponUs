@@ -412,7 +412,8 @@ uv run release-flow pilot --repo OWNER/TARGET --path /path/to/target dashboard -
 The dashboard opens in **Mission Control**. It shows the configured
 repository and branch, open runs, recent history and measured premium requests.
 Usage the SDK did not report is shown separately. **Runs** filters saved work
-by status or searches by name, spec path, agent or run ID.
+by status or searches by name, spec path, agent or run ID. Run names include
+the full run ID so repeated runs of the same spec remain distinct.
 
 1. Select **New run** and choose **Full SDLC from a prompt** or
    **Implement an existing spec**. Pick a plugin, an implementing agent, and a
@@ -436,11 +437,35 @@ by status or searches by name, spec path, agent or run ID.
    To retry a cancelled run, open it in **Runs** and select **Requeue saved
    request**. This queues a linked replacement with the saved inputs and current
    base. Enter a new premium-request budget before starting it.
+   When a candidate review requests changes, the blocker displays its findings.
+   Select **Prepare repair run** to queue a linked run using the reviewed tree
+   and findings, then choose an attempt budget and start it. Repairs share the
+   original premium-request and active-runtime ceilings: a new attempt or dashboard
+   restart cannot replenish the chain. **Maximum linked repairs** defaults to three
+   (zero disables repairs; the maximum is twenty). Two consecutive repairs without
+   product-code or test progress stop earlier. Unknown ancestor usage must be reconciled.
+   Mission Control shows the root run, attempts and cumulative consumption; exhausted
+   chains show an escalation reason instead of another repair button.
+   The original evidence is
+   retained, and the repair must pass validation and independent review before
+   publication. This is not a human approval request: approve and deny controls
+   appear only after the candidate passes review. You can instead reject and
+   cancel the failed run. The base must still match the original run.
+   Code review checks current defects, regressions and prior findings, not unrelated
+   historical trace gaps or a future publication commit. The controller independently
+   verifies the proposed commit trailers before publication; **Verified publication
+   message** appears under the Approval stage. One follow-up backlog item is retained
+   per failed-review chain, rather than one new item for every repair.
 4. Open a run to see its stage timeline, each session's chosen model and the
    model that answered, budget,
    filtered conversation, and saved evidence. The artifact viewer displays
    specs, a unified diff, validation output, and harness artifacts when the
-   run produced them. Active browser views update every few seconds without
+   run produced them. Open saved artifacts from their associated timeline stage
+   or the artifact viewer. Research, plan, implementation, and harness-review
+   working copies can also appear before validation; they may still change.
+   Markdown artifacts open formatted; select **View source** to inspect the raw text.
+   Embedded HTML and images are not rendered.
+   Active browser views update every few seconds without
    a page reload. A stopped run shows why beside the stage timeline, at the
    blocked stage, with the next step.
 

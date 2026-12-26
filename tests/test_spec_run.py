@@ -386,6 +386,171 @@ def test_resubmission_queues_one_replacement_and_preserves_original(runner):
     assert not runner.agent.calls
 
 
+def test_given_failed_review_when_repaired_then_saved_tree_is_retested_and_reviewed(runner):
+    async def failing_review(workspace, prompt, budget):
+        return "RV-001: Fix VALUE.\nVERDICT: Iterate"
+
+    item = queue(runner)
+    runner.agent_factory = lambda request, role: (
+        failing_review if role == "review" else runner.agent
+    )
+    with pytest.raises(PilotError, match="review did not pass"):
+        runner.run(item.run_id)
+    old_state = runner.ledger(item).restore()
+    old_patch = runner.patch_path(item.run_id).read_bytes()
+    original_workspace = runner.workspace(item.run_id) / "work"
+
+    repaired_agent = agent_writing({"src/app.py": "VALUE = 3\n"})
+    runner.agent_factory = lambda request, role: (
+        passing_review if role == "review" else repaired_agent
+    )
+    replacement = runner.repair_review(item.run_id)
+    assert runner.repair_review(item.run_id) == replacement
+    assert replacement.retry_of == item.run_id
+    assert runner.run(replacement.run_id) is None
+
+    workspace, prompt = repaired_agent.calls[0]
+    assert "RV-001: Fix VALUE." in prompt
+    assert (workspace / "src/app.py").read_text() == "VALUE = 3\n"
+    assert (workspace / "specs/feature/plan.md").read_text() == "- [x] T-001\n"
+    assert (original_workspace / "src/app.py").read_text() == "VALUE = 2\n"
+    assert runner.patch_path(item.run_id).read_bytes() == old_patch
+    assert runner.ledger(item).restore().checkpoints == old_state.checkpoints
+    repaired = runner.ledger(replacement).restore()
+    assert json.loads(repaired.checkpoints["review"])["verdict"] == "Complete"
+    assert "approval_pending" in repaired.checkpoints
+    runner.repo.create_pull.assert_not_called()
+
+
+def test_given_reviewed_candidate_when_repair_is_unsafe_then_it_is_refused(runner):
+    async def failing_review(workspace, prompt, budget):
+        return "Fix it.\nVERDICT: Iterate"
+
+    item = queue(runner)
+    runner.agent_factory = lambda request, role: (
+        failing_review if role == "review" else runner.agent
+    )
+    with pytest.raises(PilotError, match="review did not pass"):
+        runner.run(item.run_id)
+    runner.repo.get_branch.return_value.commit.sha = "b" * 40
+    with pytest.raises(PilotError, match="Base branch advanced"):
+        runner.repair_review(item.run_id)
+    runner.repo.get_branch.return_value.commit.sha = item.base_sha
+    runner.ledger(item).record_checkpoint("pr_attempted", "reservation")
+    with pytest.raises(PilotError, match="unpublished"):
+        runner.repair_review(item.run_id)
+    assert runner.backlog.replacement(item.run_id) is None
+
+
+def test_given_cancelled_repair_when_requeued_then_it_uses_the_original_review(runner):
+    async def failing_review(workspace, prompt, budget):
+        return "RV-001: Fix VALUE.\nVERDICT: Iterate"
+
+    item = queue(runner)
+    runner.agent_factory = lambda request, role: (
+        failing_review if role == "review" else runner.agent
+    )
+    with pytest.raises(PilotError, match="review did not pass"):
+        runner.run(item.run_id)
+    repair = runner.repair_review(item.run_id)
+    cancel_spec_run(runner.backlog, runner.repo.full_name, runner.base, repair.run_id)
+    replacement = runner.resubmit(repair.run_id)
+    runner.agent_factory = lambda request, role: (
+        passing_review if role == "review" else runner.agent
+    )
+
+    assert runner.run(replacement.run_id) is None
+    assert "RV-001: Fix VALUE." in runner.agent.calls[-1][1]
+    assert json.loads(runner.ledger(replacement).restore().checkpoints["review"])["verdict"] == "Complete"
+
+
+def test_given_repair_limit_when_reached_then_new_repair_and_bypass_are_refused(runner):
+    async def failing_review(workspace, prompt, budget):
+        return "RV-001: Fix VALUE.\nVERDICT: Iterate"
+
+    item = runner.enqueue(
+        "specs/feature/prd.md", allowed_paths="src/**", test_command=PASS,
+        mode="human", max_repair_attempts=1,
+    )
+    runner.agent_factory = lambda request, role: (
+        failing_review if role == "review" else runner.agent
+    )
+    with pytest.raises(PilotError, match="review did not pass"):
+        runner.run(item.run_id)
+    repair = runner.repair_review(item.run_id)
+    runner.agent = agent_writing({"src/app.py": "VALUE = 3\n"})
+    with pytest.raises(PilotError, match="review did not pass"):
+        runner.run(repair.run_id)
+    with pytest.raises(PilotError, match="repair limit"):
+        runner.repair_review(repair.run_id)
+    cancel_spec_run(runner.backlog, runner.repo.full_name, runner.base, repair.run_id)
+    with pytest.raises(PilotError, match="repair limit"):
+        runner.resubmit(repair.run_id)
+
+
+def test_given_two_unchanged_repairs_when_repair_requested_then_escalates(runner):
+    async def failing_review(workspace, prompt, budget):
+        return "RV-001: Fix VALUE.\nVERDICT: Iterate"
+
+    item = queue(runner)
+    runner.agent_factory = lambda request, role: (
+        failing_review if role == "review" else runner.agent
+    )
+    for attempt in range(3):
+        with pytest.raises(PilotError, match="review did not pass"):
+            runner.run(item.run_id)
+        if attempt < 2:
+            item = runner.repair_review(item.run_id)
+    with pytest.raises(PilotError, match="no product progress"):
+        runner.repair_review(item.run_id)
+    assert len(runner.backlog.list(item.repo, "prompt")) == 1
+
+
+def test_given_pending_task_when_reviewing_then_controller_checks_are_not_review_blockers(runner):
+    item = queue(runner)
+    prompt = spec_run.build_review_prompt(item, spec_run.SpecRequest.load(item.text), "diff")
+    assert "publication commit does not exist yet" in prompt
+    assert "historical" in prompt
+    assert "prior review" in prompt
+
+
+def test_given_unknown_ancestor_usage_when_repair_admitted_then_no_agent_is_called(runner):
+    item = queue(runner)
+    repair = runner.backlog.enqueue(
+        item.repo,
+        spec_run.SpecRequest(
+            **{**json.loads(item.text), "repair_of": item.run_id}
+        ).dumps(),
+        lane=item.lane, path=item.path, base=item.base, base_sha=item.base_sha,
+        retry_of=item.run_id,
+    )
+    block_usage(runner, item)
+    with pytest.raises(PilotError, match="ancestor usage"):
+        runner.run(repair.run_id)
+    assert not runner.agent.calls
+
+
+def test_given_repair_history_when_usage_accumulates_then_root_limits_remain(runner):
+    item = queue(runner)
+    runner.ledger(item).record_checkpoint("repair_policy", json.dumps({
+        "max_attempts": 3, "premium": 10, "runtime": 60,
+    }))
+    block_usage(runner, item)
+    runner.verify_usage(item.run_id, "call", 10, "Measured ancestor SDK call")
+    child = runner.backlog.enqueue(
+        item.repo, spec_run.SpecRequest(
+            **{**json.loads(item.text), "repair_of": item.run_id}
+        ).dumps(),
+        lane=item.lane, path=item.path, base=item.base, base_sha=item.base_sha,
+        retry_of=item.run_id,
+    )
+    history = spec_run.repair_history(runner.backlog, child)
+    assert history.max_attempts == 3 and history.premium_limit == 10
+    assert history.runtime_limit == 60
+    assert history.prior_premium == 10
+    assert "cumulative premium-request" in history.blocker()
+
+
 def test_given_blocked_run_when_cancelled_then_evidence_is_kept_and_intake_can_start_fresh(runner):
     item = queue(runner)
     block_usage(runner, item)
@@ -511,6 +676,27 @@ def test_prompt_run_writes_spec_then_implements_and_commits_both(runner, source)
     assert not (source / "specs/set-value").exists()
 
 
+def test_given_generated_spec_when_repairing_then_original_spec_is_reused(runner):
+    async def failing_review(workspace, prompt, budget):
+        return "RV-001: Improve VALUE.\nVERDICT: Iterate"
+
+    item, agents, order = prompt_run(
+        runner, {"specs/set-value/prd.md": "# Set VALUE\n"}, slug="set-value"
+    )
+    agents["review"] = failing_review
+    with pytest.raises(PilotError, match="review did not pass"):
+        runner.run(item.run_id)
+    agents["implement"] = agent_writing({"src/app.py": "VALUE = 3\n"})
+    agents["review"] = passing_review
+
+    repair = runner.repair_review(item.run_id)
+    assert runner.run(repair.run_id) is None
+    assert order == ["spec", "implement", "review", "implement", "review"]
+    workspace = runner.workspace(repair.run_id) / "work"
+    assert (workspace / "specs/set-value/prd.md").read_text() == "# Set VALUE\n"
+    assert "approval_pending" in runner.ledger(repair).restore().checkpoints
+
+
 def test_prompt_run_spec_gate_waits_then_implements_only_after_approval(runner):
     spec = {"specs/set-value-to-2-and-keep/prd.md": "# Spec\n"}
     item, agents, order = prompt_run(runner, spec, approve_spec=True, mode="autonomous")
@@ -615,10 +801,28 @@ def test_human_run_isolates_source_and_waits_for_exact_approval(runner, source):
         (evidence / "validation.txt").read_text(encoding="utf-8").startswith("Validation passed.")
     )
     message = runner.repo.create_git_commit.call_args.args[0]
-    assert message.endswith(f"Run-ID: {item.run_id}\nRefs: feature/T-001")
+    assert f"Run-ID: {item.run_id}\nRefs: feature/T-001\nCo-authored-by:" in message
+    preview = json.loads(runner.ledger(item).restore().checkpoints["commit_preview"])
+    assert preview["message"] == message and preview["verified"]
+    assert preview["refs"] == ["T-001"]
     pull = runner.repo.create_pull.call_args.kwargs
     assert pull["draft"] is True and item.run_id in pull["body"] and sha in pull["body"]
     runner.repo.merge.assert_not_called()
+
+
+def test_given_changed_remote_commit_message_when_publishing_then_no_branch_or_pr(runner):
+    item = queue(runner)
+    assert runner.run(item.run_id) is None
+    tree = runner.ledger(item).restore().checkpoints["approval_pending"]
+    runner.approve(item.run_id, tree, approved=True)
+    sha = publishing(runner)
+    runner.repo.create_git_commit.side_effect = lambda message, tree, parents: SimpleNamespace(
+        sha=sha, tree=tree, message=message + "\nRefs: unrelated/T-999",
+    )
+    with pytest.raises(PilotError, match="tested candidate commit"):
+        runner.run(item.run_id)
+    runner.repo.create_git_ref.assert_not_called()
+    runner.repo.create_pull.assert_not_called()
 
 
 def test_file_gate_names_every_oversized_or_irregular_file_and_saves_the_block(runner):

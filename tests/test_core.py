@@ -346,7 +346,7 @@ class TestPublicationQuotas:
             flow.create_issue("title", "body")
 
         flow.gh_repo.create_issue.assert_not_called()
-        refusal = json.loads(flow.ledger.path.read_text(encoding="utf-8").splitlines()[0])
+        refusal = json.loads(flow.ledger.path.read_text(encoding="utf-8").splitlines()[-1])
         assert refusal["event_type"] == "publication_refused"
         assert refusal["payload"]["action"] == "issue"
 

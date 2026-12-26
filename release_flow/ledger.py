@@ -17,6 +17,7 @@ from typing import Mapping
 SCHEMA_VERSION = 1
 _RUN_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z")
 _EVENT_TYPES = {
+    "budget_limits",
     "iteration_started",
     "usage",
     "reservation",
@@ -31,12 +32,23 @@ _EVENT_TYPES = {
     "publication_refused",
     "approval",
     "checkpoint",
+    "pr_attempt_not_sent",
     "harness_loaded",
     "harness_load_failed",
     "spec_activity",
     "onboarding",
     "file_check",
 }
+BUDGET_LIMIT_FIELDS = frozenset(
+    {
+        "max_premium_requests",
+        "max_agent_calls",
+        "max_runtime_minutes",
+        "max_iterations",
+        "max_issues",
+        "max_pull_requests",
+    }
+)
 FILE_TYPES = frozenset({"file", "symlink", "submodule", "special file"})
 SESSION_ROLES = ("spec", "implement", "review")
 # Role-scoped model kinds ("model:spec") survive iteration starts so every session stays visible.
@@ -124,6 +136,8 @@ class LedgerSnapshot:
     onboarding: tuple[OnboardingRecord, ...] = ()
     file_check: dict[str, object] | None = None
     """Latest publication file check: the tree, its byte limit and the files it refused."""
+    budget_limits: dict[str, int] | None = None
+    """Lowest recorded limit per budget field, or None for a legacy ledger."""
 
     @property
     def issue_count(self) -> int:
@@ -170,6 +184,18 @@ class RunLedger:
         self._lock = threading.Lock()
         self._write_failed = False
         self._events = self._read_events()
+
+    def record_budget_limits(self, limits: Mapping[str, int]) -> None:
+        """Record effective limits on start or when configuration changes on resume."""
+        payload: dict[str, object] = dict(limits)
+        _validate_payload("budget_limits", payload, self.path, len(self._events) + 1)
+        with self._lock:
+            previous = next(
+                (event for event in reversed(self._events) if event.event_type == "budget_limits"),
+                None,
+            )
+            if previous is None or previous.payload != payload:
+                self._append_locked("budget_limits", payload)
 
     def record_usage(
         self,
@@ -461,6 +487,13 @@ class RunLedger:
             elif existing != value:
                 raise ValueError(f"Run checkpoint {name!r} cannot change")
 
+    def record_pr_attempt_not_sent(self, reservation_id: str) -> None:
+        """Close a write-ahead PR marker only when the request was never invoked."""
+        with self._lock:
+            if self.restore().checkpoints.get("pr_attempted") != reservation_id:
+                raise ValueError("No matching PR attempt to mark as not sent")
+            self._append_locked("pr_attempt_not_sent", {"reservation_id": reservation_id})
+
     def record_file_check(self, tree: str, limit: int, files: list[dict[str, object]]) -> None:
         """Record the latest publication file check; an empty list means it passed."""
         payload = {"tree": tree, "limit": limit, "files": files}
@@ -517,9 +550,18 @@ class RunLedger:
         recent_spec_activity: list[str] = []
         onboarding: list[OnboardingRecord] = []
         file_check: dict[str, object] | None = None
+        budget_limits: dict[str, int] | None = None
 
         for event in self._events:
-            if event.event_type == "iteration_started":
+            if event.event_type == "budget_limits":
+                limits = {name: _payload_int(event.payload, name) for name in event.payload}
+                if budget_limits is None:
+                    budget_limits = limits
+                else:
+                    budget_limits = {
+                        name: min(budget_limits[name], limit) for name, limit in limits.items()
+                    }
+            elif event.event_type == "iteration_started":
                 iteration_count += 1
                 spec_activity = {k: v for k, v in spec_activity.items() if ":" in k}
                 recent_spec_activity.clear()
@@ -636,6 +678,11 @@ class RunLedger:
                 if name in checkpoints:
                     raise LedgerCorruptionError(f"{self.path}: checkpoint {name!r} is duplicated")
                 checkpoints[name] = _payload_text(event.payload, "value")
+            elif event.event_type == "pr_attempt_not_sent":
+                reservation_id = _payload_text(event.payload, "reservation_id")
+                if checkpoints.get("pr_attempted") != reservation_id:
+                    raise LedgerCorruptionError(f"{self.path}: no matching unsent PR attempt")
+                del checkpoints["pr_attempted"]
 
         return LedgerSnapshot(
             premium_requests=premium_requests,
@@ -656,6 +703,7 @@ class RunLedger:
             recent_spec_activity=tuple(recent_spec_activity),
             onboarding=tuple(onboarding),
             file_check=file_check,
+            budget_limits=budget_limits,
         )
 
     def _ensure_pending_publication(self, action: str, reservation_id: str) -> None:
@@ -864,6 +912,7 @@ def _validate_payload(
     sequence: int,
 ) -> None:
     expected_fields = {
+        "budget_limits": BUDGET_LIMIT_FIELDS,
         "iteration_started": set(),
         "usage": {"premium_requests", "agent_calls", "runtime_seconds"},
         "reservation": {
@@ -888,6 +937,7 @@ def _validate_payload(
         "publication_refused": {"action", "configured_limit", "observed_count"},
         "approval": {"action", "approved", "actor"},
         "checkpoint": {"name", "value"},
+        "pr_attempt_not_sent": {"reservation_id"},
         "harness_loaded": {"plugin_path", "agents", "skills"},
         "harness_load_failed": {"plugin_path", "reason"},
         "spec_activity": {"kind", "label"},
@@ -895,11 +945,14 @@ def _validate_payload(
         "file_check": {"tree", "limit", "files"},
     }[event_type]
     if event_type == "onboarding" and "invocation" in payload:
-        expected_fields.add("invocation")
+        expected_fields = expected_fields | {"invocation"}
     if set(payload) != expected_fields:
         raise LedgerCorruptionError(f"{path}:{sequence}: payload fields do not match event")
 
-    if event_type == "usage":
+    if event_type == "budget_limits":
+        if not all(_is_nonnegative_int(value) for value in payload.values()):
+            raise LedgerCorruptionError(f"{path}:{sequence}: invalid budget limits")
+    elif event_type == "usage":
         if (
             not _is_nonnegative_number(payload["premium_requests"])
             or not _is_nonnegative_int(payload["agent_calls"])
@@ -979,6 +1032,8 @@ def _validate_payload(
         not _is_nonempty_text(payload["name"]) or not _is_nonempty_text(payload["value"])
     ):
         raise LedgerCorruptionError(f"{path}:{sequence}: invalid checkpoint values")
+    elif event_type == "pr_attempt_not_sent" and not _is_nonempty_text(payload["reservation_id"]):
+        raise LedgerCorruptionError(f"{path}:{sequence}: invalid PR attempt reservation")
     elif event_type == "harness_loaded" and (
         not _is_nonempty_text(payload["plugin_path"])
         or not _is_nonempty_text_list(payload["agents"])

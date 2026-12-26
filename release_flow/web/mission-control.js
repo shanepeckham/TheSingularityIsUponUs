@@ -344,6 +344,7 @@ function blockerPanel(run) {
               ? (file.bytes > 10 * MIB ? "Over the 10 MiB ceiling" : "Over this run's limit")
               : `${file.type[0].toUpperCase()}${file.type.slice(1)}; only regular files can be published`)))))) ]
       : node("p", { class: "break" }, run.reason || "No reason was recorded."),
+    run.review_findings ? [node("h4", {}, "Reviewer findings"), output(run.review_findings)] : null,
     run.next_action ? node("p", { class: "muted" }, node("strong", {}, "Next step: "), run.next_action) : node("span"),
     run.raise_limit ? node("details", { class: "section", open: true },
       node("summary", {}, `Raise the file size limit to ${run.raise_limit.file_mib} MiB and resume`),
@@ -372,6 +373,15 @@ function runActions(run, inWorkspace) {
   }
   if (run.pr_url) items.push(link("Open PR in GitHub", run.pr_url, { rel: "noreferrer" }));
   if (run.replacement) items.push(runLink({ id: run.replacement }, "Open replacement"));
+  if (run.repair_review) {
+    const control = button("Prepare repair run", () => {
+      if (window.confirm("Prepare a linked repair using this candidate and its review findings? "
+        + "You can set a smaller attempt budget, but repairs share the original chain allowance.")) {
+        action("/spec/repair-review", fields, control, true);
+      }
+    });
+    items.push(control);
+  }
   if (run.new_run) items.push(link("Prepare a new run", `#new/${run.id}`));
   if (run.resubmit) {
     const label = run.status === "cancelled" ? "Requeue saved request" : "Queue linked replacement";
@@ -379,8 +389,12 @@ function runActions(run, inWorkspace) {
     items.push(control);
   }
   if (run.cancel && inWorkspace) {
-    const control = button("Cancel inactive run", () => {
-      if (window.confirm("Cancel this run? Saved evidence will be retained.")) action("/spec/cancel", fields, control);
+    const reject = Boolean(run.review_findings);
+    const control = button(reject ? "Reject and cancel run" : "Cancel inactive run", () => {
+      const message = reject
+        ? "Reject and cancel this run? Its evidence will be retained, but this candidate cannot be repaired after cancellation."
+        : "Cancel this run? Saved evidence will be retained.";
+      if (window.confirm(message)) action("/spec/cancel", fields, control);
     }, { class: "danger" });
     items.push(control);
   }
@@ -444,22 +458,46 @@ function renderEvents(run) {
     : `${run.events.length} event(s) in the saved transcript.`;
 }
 
-async function loadArtifact(id, key) {
+async function loadArtifact(id, key, focus = false) {
   const panel = $("artifact-body");
   if (!panel) return;
   selectedArtifact = key;
+  for (const control of document.querySelectorAll("[data-artifact-key]")) {
+    control.setAttribute("aria-pressed", control.dataset.artifactKey === key);
+  }
   for (const control of $("artifact-picker").querySelectorAll("button")) {
     control.setAttribute("aria-pressed", control.dataset.key === key);
   }
   panel.textContent = "Loading saved evidence.";
+  if (focus) {
+    panel.scrollIntoView({ block: "start" });
+    panel.focus({ preventScroll: true });
+  }
   try {
     const data = await request(`/runs/${encodeURIComponent(id)}/artifacts/${encodeURIComponent(key)}`);
     if (!panel.isConnected || selectedArtifact !== key) return;
-    const text = key === "diff" ? node("pre", { class: "diff", tabindex: "0" },
-      data.text.split("\n").map((line) => node("span", { class: line.startsWith("@@") ? "hunk"
-        : line.startsWith("+") ? "addition" : line.startsWith("-") ? "deletion" : "" }, line)))
-      : output(data.text);
-    panel.replaceChildren(node("h3", {}, data.label), text,
+    let text;
+    let toggle = null;
+    if (typeof data.rendered === "string") {
+      const rendered = node("div", { class: "markdown" });
+      rendered.innerHTML = data.rendered;
+      const source = output(data.text);
+      source.hidden = true;
+      toggle = button("View source", () => {
+        source.hidden = !source.hidden;
+        rendered.hidden = !source.hidden;
+        toggle.textContent = source.hidden ? "View source" : "View rendered";
+        toggle.setAttribute("aria-pressed", String(!source.hidden));
+      }, { "aria-pressed": "false" });
+      text = [rendered, source];
+    } else {
+      text = key === "diff" ? node("pre", { class: "diff", tabindex: "0" },
+        data.text.split("\n").map((line) => node("span", { class: line.startsWith("@@") ? "hunk"
+          : line.startsWith("+") ? "addition" : line.startsWith("-") ? "deletion" : "" }, line)))
+        : output(data.text);
+    }
+    panel.replaceChildren(node("h3", {}, data.label), ...(toggle ? [toggle] : []),
+      ...[text].flat(),
       ...(data.truncated ? [node("p", { class: "muted" }, "Preview limited to 256 KiB. The full artifact is in the saved run directory.")] : []));
   } catch (error) {
     if (panel.isConnected && selectedArtifact === key) panel.textContent = error.message;
@@ -475,20 +513,35 @@ function renderWorkspace(run) {
   ]);
   const stopped = ["blocked", "failed", "interrupted", "reconcile"].includes(run.status);
   update($("stage-body"), [run.stages, run.stage_note, run.status, run.reason, run.next_action,
-    run.file_block, run.raise_limit, run.budget.limit], () => [
+    run.review_findings, run.file_block, run.raise_limit, run.budget.limit, run.artifacts, run.repair], () => [
     node("ol", { class: "stages", "aria-label": "Run stages" }, run.stages.map((stage) => {
       const waiting = stage.state === "current" && run.status.startsWith("awaiting");
+      const name = stage.name === "Agent review" ? "Review" : stage.name;
+      const artifacts = run.artifacts.filter((artifact) => artifact.stage === name);
       return node("li", { "aria-current": ["current", "blocked"].includes(stage.state) ? "step" : null,
         "data-state": stage.state },
         node("strong", {}, stage.name),
         badge(waiting ? run.status : stage.state, waiting ? "Waiting for decision" :
-          stage.state === "current" && !active.has(run.status) ? "Last reported" : stage.label));
+          stage.state === "current" && !active.has(run.status) ? "Last reported" : stage.label),
+        artifacts.length ? node("div", { class: "stage-artifacts", role: "group",
+          "aria-label": `${stage.name} artifacts` }, artifacts.map(({ id, label }) =>
+          button(label, () => loadArtifact(run.id, id, true), {
+            "data-artifact-key": id, "aria-pressed": String(selectedArtifact === id),
+          }))) : null);
     })),
     node("p", { class: "muted" }, run.stage_note),
+    run.repair && run.repair.root ? definitions([
+      ["Repair chain", run.repair.root],
+      ["Repair attempts", `${run.repair.attempts} / ${run.repair.max_attempts}`],
+      ["Cumulative premium requests", `${run.repair.premium} / ${run.repair.premium_limit}`],
+      ["Cumulative runtime", `${(run.repair.runtime / 60).toFixed(1)} / ${(run.repair.runtime_limit / 60).toFixed(1)} minutes`],
+    ]) : null,
+    run.repair && run.repair.root
+      ? link("Open root run", `#run/${run.repair.root}`) : null,
     stopped ? blockerPanel(run) : node("span"),
   ]);
   const actionKey = ["status", "reason", "next_action", "approval", "resume", "reconcile",
-    "cancel", "resubmit", "reservations", "replacement", "pr_url", "new_run", "retry_of"];
+    "cancel", "resubmit", "repair_review", "review_findings", "reservations", "replacement", "pr_url", "new_run", "retry_of"];
   update($("action-body"), [...actionKey.map((key) => run[key]), run.budget.limit], () => [
     node("p", { class: "break" }, run.reason || run.step || "No execution recorded."),
     run.next_action ? node("p", { class: "muted" }, run.next_action) : node("span"),
@@ -542,7 +595,7 @@ function workspaceShell() {
       node("div", {},
         node("section", { class: "panel" }, node("h2", {}, "Artifacts and changes"),
           node("div", { id: "artifact-picker", class: "artifact-picker" }),
-          node("div", { id: "artifact-body" }, "Select an artifact to inspect it.")),
+          node("div", { id: "artifact-body", tabindex: "-1" }, "Select an artifact to inspect it.")),
         node("section", { class: "panel" }, node("h2", {}, "Conversation"), filters,
           node("p", { id: "events-note", class: "muted" }),
           node("div", { id: "events", class: "events" }))),

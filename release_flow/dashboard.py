@@ -360,6 +360,7 @@ _MISSION_ACTIONS = {
     "/spec/decide",
     "/spec/verify-usage",
     "/spec/resubmit",
+    "/spec/repair-review",
     "/spec/cancel",
 }
 
@@ -536,6 +537,9 @@ class Dashboard:
                         raise PilotError("Docs pilot is paused. Verify rules and enable it first.")
                     raise PilotError("Spec runs are paused. Choose Allow spec runs first.")
                 if not is_docs:
+                    if SpecRequest.load(item.text).repair_of:
+                        with self.spec_runner() as runner:
+                            runner.guard_repair(item)
                     error = (
                         self.spec_usage_block(snapshot, SpecRequest.load(item.text))
                         if "candidate" in snapshot.checkpoints
@@ -602,6 +606,7 @@ class Dashboard:
                 spec_agent=fields.get("spec_agent") or None,
                 approve_spec=fields.get("approve_spec") == "1",
                 harness=fields.get("harness") or None,
+                max_repair_attempts=int(fields.get("max_repair_attempts", "3")),
             )
         if start:
             budget = {
@@ -664,6 +669,12 @@ class Dashboard:
             with self.spec_runner() as runner:
                 item = runner.resubmit(fields["run_id"])
             return f"Queued replacement {item.run_id}. Enter a new budget to start it."
+        if action == "/spec/repair-review":
+            if self.busy():
+                raise PilotError("Wait for the active run to stop before preparing a repair.")
+            with self.spec_runner() as runner:
+                item = runner.repair_review(fields["run_id"])
+            return f"Queued repair {item.run_id}. Enter a new budget to start it."
         if action == "/spec/cancel":
             run_id = fields["run_id"]
             with self.lock:
@@ -812,8 +823,14 @@ class Dashboard:
             return None
         check = state.file_check
         if check is not None:
-            files = tuple(dict(entry) for entry in check["files"])
-            return FileBlock(int(check["limit"]), files) if files else None
+            entries, limit = check["files"], check["limit"]
+            if (
+                not isinstance(entries, list) or type(limit) is not int
+                or any(not isinstance(entry, dict) for entry in entries)
+            ):
+                raise PilotError("Saved file-check evidence has an invalid shape.")
+            files = tuple(dict(entry) for entry in entries if isinstance(entry, dict))
+            return FileBlock(limit, files) if files else None
         if not attempt.message.startswith(LEGACY_FILE_BLOCK):
             return None
         # Blocked before file checks were recorded: rebuild the list from the saved index once.
@@ -1677,7 +1694,7 @@ def create_server(dashboard: Dashboard, port: int) -> ThreadingHTTPServer:
             elif action in _MISSION_ACTIONS:
                 notice = dashboard.perform(action, fields)
                 run_id = fields.get("run_id")
-                if action == "/spec/resubmit" and run_id:
+                if action in {"/spec/resubmit", "/spec/repair-review"} and run_id:
                     replacement = dashboard.backlog.replacement(run_id)
                     if replacement:
                         run_id = replacement.run_id

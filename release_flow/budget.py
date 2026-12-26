@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import threading
 import time
 import uuid
-from typing import Awaitable, Callable, Literal, NoReturn, Protocol
+from types import MappingProxyType
+from typing import Awaitable, Callable, Literal, Mapping, NoReturn, Protocol
 
 from .config import BudgetConfig
-from .ledger import LedgerSnapshot, RunLedger
+from .ledger import BUDGET_LIMIT_FIELDS, LedgerSnapshot, RunLedger
 
 PublicationAction = Literal["issue", "pull_request"]
+PRIOR_BUDGET_CHECKPOINT = "prior_budget_baseline"
+_UNSPECIFIED_BASELINE = float(0)
 
 
 class BudgetLimitError(RuntimeError):
@@ -103,6 +107,9 @@ class BudgetManager:
         config: Per-run limits for usage, calls, runtime, and iterations.
         ledger: Durable ledger shared by all agents in the run.
         clock: Monotonic clock used for elapsed runtime checks.
+        attempt_started: Start time on ``clock`` if the caller began setup already.
+        prior_premium_requests: Settled premium usage from earlier repair runs.
+        prior_runtime_seconds: Active runtime from earlier repair runs.
     """
 
     PREMIUM_REQUEST_RESERVATION = 1.0
@@ -113,35 +120,88 @@ class BudgetManager:
         ledger: RunLedger,
         *,
         clock: Callable[[], float] = time.monotonic,
+        attempt_started: float | None = None,
+        prior_premium_requests: float = _UNSPECIFIED_BASELINE,
+        prior_runtime_seconds: float = _UNSPECIFIED_BASELINE,
     ) -> None:
         """Create a manager and restore the run's elapsed-time baseline."""
-        self.config = config
+        started = clock() if attempt_started is None else attempt_started
+        snapshot = ledger.restore()
+        requested = {name: getattr(config, name) for name in BUDGET_LIMIT_FIELDS}
+        if snapshot.budget_limits is not None:
+            requested = {
+                name: min(value, snapshot.budget_limits[name]) for name, value in requested.items()
+            }
+        self._limits: Mapping[str, int] = MappingProxyType(requested)
+        self._runtime_limit_seconds = self._limits["max_runtime_minutes"] * 60
         self.ledger = ledger
         self._clock = clock
         self._publication_lock = threading.Lock()
-        snapshot = ledger.restore()
-        self._started_monotonic = self._restored_start(snapshot)
+        stored = snapshot.checkpoints.get(PRIOR_BUDGET_CHECKPOINT)
+        if stored is not None:
+            try:
+                baseline = json.loads(stored)
+                if not isinstance(baseline, dict) or set(baseline) != {
+                    "premium_requests",
+                    "runtime_seconds",
+                }:
+                    raise ValueError("invalid baseline fields")
+                prior_premium = _validate_baseline(baseline["premium_requests"])
+                prior_runtime = _validate_baseline(baseline["runtime_seconds"])
+            except (ValueError, TypeError, KeyError) as error:
+                raise ValueError("Invalid persisted prior budget baseline") from error
+            if (
+                prior_premium_requests is not _UNSPECIFIED_BASELINE
+                and _validate_baseline(prior_premium_requests) != prior_premium
+            ) or (
+                prior_runtime_seconds is not _UNSPECIFIED_BASELINE
+                and _validate_baseline(prior_runtime_seconds) != prior_runtime
+            ):
+                raise ValueError("Prior budget baseline cannot change")
+        else:
+            prior_premium = _validate_baseline(prior_premium_requests)
+            prior_runtime = _validate_baseline(prior_runtime_seconds)
+        self._prior_premium_requests = prior_premium
+        # Earlier attempts contribute recorded call time, not queue or approval waits.
+        self._started_monotonic = started - max(0.0, snapshot.runtime_seconds) - prior_runtime
+        ledger.record_budget_limits(self._limits)
+        ledger.record_checkpoint(
+            PRIOR_BUDGET_CHECKPOINT,
+            json.dumps(
+                {"premium_requests": prior_premium, "runtime_seconds": prior_runtime},
+                sort_keys=True,
+            ),
+        )
 
-    def reserve_publication(self, action: PublicationAction) -> str:
+    def reserve_publication(
+        self, action: PublicationAction, *, reuse_unsent: str | None = None
+    ) -> str:
         """Reserve one issue or pull request slot before calling GitHub.
 
         An unresolved reservation continues to count against its quota after
-        restart, preventing an interrupted request from admitting another one.
+        restart. A caller that knows it has not sent the request can reuse the
+        slot, but only if the existing count fits the current limit.
         """
         if action == "issue":
             limit_name = "max_issues"
-            limit = self.config.max_issues
             count_name = "issue_count"
         elif action == "pull_request":
             limit_name = "max_pull_requests"
-            limit = self.config.max_pull_requests
             count_name = "pull_request_count"
         else:
             raise ValueError("action must be 'issue' or 'pull_request'")
 
+        limit = self._limits[limit_name]
         with self._publication_lock:
-            count = getattr(self.ledger.restore(), count_name)
-            if count >= limit:
+            snapshot = self.ledger.restore()
+            if reuse_unsent is not None and not any(
+                reservation.reservation_id == reuse_unsent and reservation.action == action
+                for reservation in snapshot.pending_publications
+            ):
+                raise ValueError(f"No matching {action} reservation to reuse")
+            count = getattr(snapshot, count_name)
+            requested_count = count if reuse_unsent is not None else count + 1
+            if requested_count > limit:
                 self.ledger.record_publication_refusal(
                     action=action,
                     configured_limit=limit,
@@ -153,6 +213,8 @@ class BudgetManager:
                     f"{action.replace('_', ' ')} creation was refused.",
                 )
 
+            if reuse_unsent is not None:
+                return reuse_unsent
             reservation_id = uuid.uuid4().hex
             self.ledger.record_publication_reservation(
                 action=action,
@@ -161,21 +223,31 @@ class BudgetManager:
             return reservation_id
 
     @property
+    def clock(self) -> Callable[[], float]:
+        """Return the monotonic clock used for runtime enforcement."""
+        return self._clock
+
+    @property
     def remaining_iterations(self) -> int:
         """Return the number of iterations still available in this run."""
         completed = self.ledger.restore().iteration_count
-        return max(0, self.config.max_iterations - completed)
+        return max(0, self._limits["max_iterations"] - completed)
 
     def remaining_runtime_seconds(self) -> float:
         """Return the remaining active runtime, or raise if it is exhausted."""
         return self._ensure_runtime(reservation_seconds=0)
+
+    def runtime_deadline(self) -> float:
+        """Return the absolute cutoff on ``clock``, or raise if already exhausted."""
+        self._ensure_runtime(reservation_seconds=0)
+        return self._started_monotonic + self._runtime_limit_seconds
 
     def begin_iteration(self) -> None:
         """Persist an iteration start after checking runtime and iteration caps."""
         snapshot = self.ledger.restore()
         if error := unresolved_usage_error(snapshot):
             raise error
-        if snapshot.iteration_count + 1 > self.config.max_iterations:
+        if snapshot.iteration_count + 1 > self._limits["max_iterations"]:
             raise BudgetLimitError(
                 "max_iterations",
                 "Budget limit max_iterations reached; no further iterations are allowed.",
@@ -318,7 +390,7 @@ class BudgetManager:
             runtime_seconds=max(0.0, self._clock() - call_started),
             reason="Fallback call has no premium-request usage telemetry",
         )
-        if self._clock() - self._started_monotonic > (self.config.max_runtime_minutes * 60):
+        if self._clock() - self._started_monotonic > self._runtime_limit_seconds:
             raise BudgetLimitError(
                 "max_runtime_minutes",
                 "Budget limit max_runtime_minutes was exceeded during the fallback call.",
@@ -332,25 +404,26 @@ class BudgetManager:
     def _ensure_admissible(self, snapshot: LedgerSnapshot, timeout: float) -> None:
         if error := unresolved_usage_error(snapshot):
             raise error
-        if snapshot.premium_requests + self.PREMIUM_REQUEST_RESERVATION > (
-            self.config.max_premium_requests
-        ):
+        premium_limit = self._limits["max_premium_requests"]
+        premium_used = self._prior_premium_requests + snapshot.premium_requests
+        if premium_used + self.PREMIUM_REQUEST_RESERVATION > premium_limit:
             raise BudgetLimitError(
                 "max_premium_requests",
                 "Budget limit max_premium_requests would be exceeded by the "
-                f"1.0-unit call reservation (used {snapshot.premium_requests:g}, "
-                f"limit {self.config.max_premium_requests}).",
+                f"1.0-unit call reservation (used {premium_used:g}, "
+                f"limit {premium_limit}).",
             )
-        if snapshot.agent_calls + 1 > self.config.max_agent_calls:
+        call_limit = self._limits["max_agent_calls"]
+        if snapshot.agent_calls + 1 > call_limit:
             raise BudgetLimitError(
                 "max_agent_calls",
                 "Budget limit max_agent_calls would be exceeded by the next call "
-                f"(used {snapshot.agent_calls}, limit {self.config.max_agent_calls}).",
+                f"(used {snapshot.agent_calls}, limit {call_limit}).",
             )
         self._ensure_runtime(reservation_seconds=timeout)
 
     def _ensure_runtime(self, *, reservation_seconds: float) -> float:
-        limit_seconds = self.config.max_runtime_minutes * 60
+        limit_seconds = self._runtime_limit_seconds
         elapsed_seconds = max(0.0, self._clock() - self._started_monotonic)
         if (
             limit_seconds <= 0
@@ -400,28 +473,26 @@ class BudgetManager:
             return
 
         snapshot = self.ledger.restore()
-        if snapshot.premium_requests >= self.config.max_premium_requests:
+        premium_limit = self._limits["max_premium_requests"]
+        premium_used = self._prior_premium_requests + snapshot.premium_requests
+        if premium_used >= premium_limit:
             raise BudgetLimitError(
                 "max_premium_requests",
                 "Budget limit max_premium_requests was exhausted by actual SDK usage "
-                f"({snapshot.premium_requests:g} / {self.config.max_premium_requests}).",
+                f"({premium_used:g} / {premium_limit}).",
             )
-        if snapshot.agent_calls >= self.config.max_agent_calls:
+        call_limit = self._limits["max_agent_calls"]
+        if snapshot.agent_calls >= call_limit:
             raise BudgetLimitError(
                 "max_agent_calls",
                 "Budget limit max_agent_calls was exhausted by the completed call "
-                f"({snapshot.agent_calls} / {self.config.max_agent_calls}).",
+                f"({snapshot.agent_calls} / {call_limit}).",
             )
-        if self._clock() - self._started_monotonic >= (self.config.max_runtime_minutes * 60):
+        if self._clock() - self._started_monotonic >= self._runtime_limit_seconds:
             raise BudgetLimitError(
                 "max_runtime_minutes",
                 "Budget limit max_runtime_minutes was exhausted during the agent call.",
             )
-
-    def _restored_start(self, snapshot: LedgerSnapshot) -> float:
-        # Runtime is active time: earlier attempts contribute their recorded call
-        # time, while idle gaps (queueing, human approval, restarts) do not count.
-        return self._clock() - max(0.0, snapshot.runtime_seconds)
 
 
 def _validate_timeout(timeout: int | float) -> float:
@@ -434,3 +505,15 @@ def _validate_timeout(timeout: int | float) -> float:
     if not math.isfinite(numeric_timeout) or numeric_timeout < 0:
         raise ValueError("timeout must be a non-negative finite number")
     return numeric_timeout
+
+
+def _validate_baseline(value: object) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("Prior budget baseline must be a non-negative finite number")
+    try:
+        number = float(value)
+    except OverflowError as error:
+        raise ValueError("Prior budget baseline must be a non-negative finite number") from error
+    if not math.isfinite(number) or number < 0:
+        raise ValueError("Prior budget baseline must be a non-negative finite number")
+    return number
