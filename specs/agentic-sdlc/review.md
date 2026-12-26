@@ -7,7 +7,8 @@ status: draft
 
 ## Verdict
 
-Blocked at the repository-wide DAH gate; product code and regression tests are delivered in the working tree for the controller.
+T-028/T-029 scoped recovery: Complete after independent review and local validation.
+The repository-wide DAH gate remains blocked by historical trace defects and separate unfinished specs.
 
 ## Findings
 
@@ -17,6 +18,7 @@ Blocked at the repository-wide DAH gate; product code and regression tests are d
 - RV-004 (T-026, AC-004, AC-018) [resolved]: Usage recovery and execution share the candidate-bound review predicate, including legacy requests.
 - RV-005 (T-027, AC-020) [resolved]: Locked validation allows installed pytest plugins and executes inside a real uv environment in the offline test.
 - RV-006 (T-027, AC-014, AC-015) [resolved]: SDK rejection records failure; a successful load is recorded only once a session opens.
+- RV-007 (T-028, AC-021) [resolved]: Independent review found that resuming with a higher configured budget could replenish a root run. Every recorded cap now retains the lowest historical value; repair chains also clamp against saved root limits. File-size limits remain adjustable.
 
 ## Checks
 
@@ -24,6 +26,15 @@ Blocked at the repository-wide DAH gate; product code and regression tests are d
 - T-027: spec-run tests exercise SDK plugin failure records, task trailers, backlog deduplication, and failed base validation (AC-015, AC-016, AC-019, AC-020).
 - `python3 -m pytest -q`: 393 passed. `git diff --check` and `node --check release_flow/web/mission-control.js` passed.
 - `dah trace agentic-sdlc` reports all 26 FR/US/NFR planned and all 23 FR/US with acceptance criteria.
+
+## Scoped recovery checks
+
+- Independent reviewer verdict: Complete after the RV-007 correction; four targeted budget/repair tests passed in the fresh review context.
+- `.venv/bin/python -m pytest -q`: 513 passed after root-budget correction. The subsequently added effective-budget display regression also passed.
+- Parent controller/dashboard suite: 129 passed. Worker budget/ledger/pilot/core checks: 218 passed.
+- Isolated Ruff, mypy for all seven changed implementation modules, JavaScript syntax and whitespace checks passed.
+- Browser fixture verified bounded repair controls, root navigation, stage artifacts, rendered Markdown tables, source toggle and publication-message preview. The fixture was stopped and removed; no live run or GitHub state changed.
+- Repository-wide `dah check --strict` still fails on historical missing trailers, duplicate task definitions and the separate unfinished continuous-PRD spec. No historical commit evidence or human approval was fabricated.
 
 ## Follow-ups
 

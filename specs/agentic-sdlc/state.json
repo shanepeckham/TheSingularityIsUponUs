@@ -5,9 +5,9 @@
   "mode": "auto",
   "owner": "",
   "created": "2026-12-12",
-  "updated": "2026-12-21",
+  "updated": "2026-12-26",
   "guidance": "full",
-  "next": "Controller to publish the tested changes. Clear unrelated trace history failures before closing the DAH review.",
+  "next": "T-028/T-029 independently reviewed Complete. Obtain owner review of fix/repair-loop-convergence before publication, merge and controlled dashboard restart.",
   "decisions": [
     "DEC-001: Both spend/usage and execution budgets.",
     "DEC-002: Premium requests per run; defaults 100 requests, 60 calls, 120 min, 5 iterations, 5 issues, 3 PRs.",
@@ -18,12 +18,14 @@
     "DEC-007: User chose repository-relative POSIX glob patterns for protected paths with built-in control-surface defaults.",
     "DEC-008: User prioritized a paused-by-default internal-docs draft pilot with workspace isolation, required review and checks, and measurement before expansion.",
     "DEC-009: User selected a local browser dashboard for the docs pilot only.",
-    "DEC-010: User added a spec-run lane: full DAH RPI from a target-repo spec to one draft PR, per-run approval mode, paths, and test command."
+    "DEC-010: User added a spec-run lane: full DAH RPI from a target-repo spec to one draft PR, per-run approval mode, paths, and test command.",
+    "DEC-013: Owner-delegated bounded repairs: default three, configurable zero to twenty, original cumulative premium/runtime limits, stop after two unchanged product repairs.",
+    "DEC-014: Owner-delegated separation of current code review from independently controller-verified future publication trailers."
   ],
   "blockers": [
     "Rollout: activate and verify the GitHub ruleset after the workflow and CODEOWNERS land on main.",
-    "Isolated preflight: seed a complete trusted uv cache or run on a host that can reach files.pythonhosted.org; the fresh-environment restore was blocked.",
-    "RV-001: Repository-wide DAH strict check fails at the unchanged base on missing Refs trailers for research-best-in-class-autonomous-agentic/T-001 through T-003. The owner must reconcile that spec's trace evidence outside this run's allowed paths."
+    "Deployment: local fixes are tested but no live model or GitHub publication was authorized; existing dashboard processes still need a controlled restart.",
+    "Repository-wide DAH strict check: historical missing Refs trailers, duplicate T-026/T-027 definitions and the separate unfinished continuous-PRD spec remain. These do not represent a current candidate code-review defect."
   ],
   "follow_ups": [
     "T-014: Collect the live baseline after an owner-approved deployment; fixture measurements are not a live baseline.",

@@ -5,6 +5,7 @@ import re
 import shutil
 import subprocess
 from contextlib import contextmanager
+from dataclasses import replace
 from http.client import HTTPConnection
 from threading import Event, Thread
 from pathlib import Path
@@ -16,6 +17,7 @@ import pytest
 from github import GithubException
 
 from release_flow.backlog import Backlog, WorkItem
+from release_flow.budget import BudgetManager
 from release_flow.config import BudgetConfig
 from release_flow.dashboard import _STATUS_SCRIPT, Dashboard, _generated, _stage_view, create_server
 from release_flow.dashboard_api import MissionControl
@@ -232,6 +234,23 @@ def _queue_spec(dashboard: Dashboard, spec: str = "specs/feat/prd.md") -> WorkIt
     )
 
 
+def test_given_runs_for_same_spec_when_listed_then_names_are_unique_and_stable(operator):
+    dashboard, request = operator
+    first = _queue_spec(dashboard)
+    second = dashboard.backlog.enqueue(
+        first.repo, first.text, lane=first.lane, path=first.path, base=first.base,
+        retry_of=first.run_id,
+    )
+
+    runs = {run["id"]: run for run in json.loads(request("/api/overview")[1])["runs"]}
+    assert runs[first.run_id]["title"] == f"Feat - {first.run_id}"
+    assert runs[second.run_id]["title"] == f"Feat - {second.run_id}"
+    assert json.loads(request(f"/api/runs/{first.run_id}")[1])["title"] == runs[first.run_id]["title"]
+    assert MissionControl.title(replace(first, run_id="a" * 8 + "b" * 24)) != (
+        MissionControl.title(replace(first, run_id="a" * 8 + "c" * 24))
+    )
+
+
 def test_spec_lane_queues_target_spec_reviews_patch_and_pauses_separately(operator, monkeypatch):
     dashboard, request = operator
     runner = Mock()
@@ -436,6 +455,207 @@ def test_given_past_blocked_spec_when_cancelled_then_dashboard_disables_run_acti
     status, body, _ = request("/spec/run", {**fields, "quota": "1", "minutes": "5"})
     assert status == 400 and "was cancelled" in body
     assert SPEC_LANE not in dashboard.jobs
+
+
+@pytest.mark.parametrize("max_repairs", [3, 0])
+def test_given_failed_review_when_opened_then_findings_and_linked_repair_are_available(
+    operator, monkeypatch, max_repairs
+):
+    dashboard, request = operator
+    item = dashboard.backlog.enqueue(
+        dashboard.repo,
+        json.dumps({
+            "spec": "# Feature",
+            "allowed_paths": ["src/**"],
+            "test_command": ["pytest"],
+            "auto_review": True,
+            "max_repair_attempts": max_repairs,
+        }),
+        lane=SPEC_LANE,
+        path="specs/feat/prd.md",
+        base=dashboard.base,
+        base_sha="a" * 40,
+    )
+    ledger = RunLedger(item.run_id, directory=dashboard.backlog.directory)
+    workspace = dashboard.backlog.directory / "spec-runs" / item.run_id / "work"
+    workspace.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(workspace)], check=True)
+    tree = subprocess.run(
+        ["git", "-C", str(workspace), "mktree"], input="", text=True,
+        capture_output=True, check=True,
+    ).stdout.strip()
+    ledger.record_checkpoint("candidate", json.dumps({
+        "base": item.base_sha, "tree": tree, "files": ["src/app.py"],
+    }))
+    ledger.record_checkpoint("review", json.dumps({
+        "tree": tree, "verdict": "Iterate", "findings": "RV-001: Fix VALUE.",
+    }))
+    repo = Mock(full_name=dashboard.repo)
+    repo.get_branch.return_value = SimpleNamespace(commit=SimpleNamespace(sha=item.base_sha))
+
+    @contextmanager
+    def spec_runner():
+        yield SpecRun(dashboard.source, dashboard.backlog, repo, dashboard.base, BudgetConfig())
+
+    monkeypatch.setattr(dashboard, "spec_runner", spec_runner)
+    run = json.loads(request(f"/api/runs/{item.run_id}")[1])
+    assert run["status"] == "blocked" and run["stage"] == "Review"
+    assert run["review_findings"] == "RV-001: Fix VALUE."
+    assert run["repair_review"] == bool(max_repairs)
+    assert not run["resume"] and not run["approval"]
+    assert run["repair"]["max_attempts"] == max_repairs
+    if max_repairs:
+        assert "not a request for your approval" in run["next_action"]
+        assert "reject and cancel" in run["next_action"]
+    else:
+        assert "repair limit" in run["reason"]
+        assert "will not reset" in run["next_action"]
+    fields = {"csrf": dashboard.token, "run_id": item.run_id}
+    assert request("/api/spec/repair-review", {**fields, "csrf": "wrong"})[0] == 403
+    status, body, _ = request("/api/spec/repair-review", fields)
+    if not max_repairs:
+        assert status == 400 and "repair limit" in body
+        assert dashboard.backlog.replacement(item.run_id) is None
+        return
+    replacement = dashboard.backlog.replacement(item.run_id)
+    assert status == 200 and json.loads(body)["id"] == replacement.run_id
+    assert json.loads(replacement.text)["repair_of"] == item.run_id
+    assert replacement.retry_of == item.run_id
+    assert json.loads(request(f"/api/runs/{item.run_id}")[1])["replacement"] == replacement.run_id
+
+
+def test_given_saved_artifacts_when_opening_run_then_each_has_its_timeline_stage(operator):
+    dashboard, request = operator
+    item = dashboard.backlog.enqueue(
+        dashboard.repo,
+        json.dumps({
+            "spec": "",
+            "prompt": "Make a feature",
+            "allowed_paths": ["src/**"],
+            "test_command": ["pytest"],
+        }),
+        lane=SPEC_LANE,
+        path="specs/feat/prd.md",
+        base=dashboard.base,
+    )
+    ledger = RunLedger(item.run_id, directory=dashboard.backlog.directory)
+    ledger.record_checkpoint("spec_summary", "Spec summary")
+    ledger.record_checkpoint("agent_summary", "Implementation summary")
+    ledger.record_checkpoint("review", json.dumps({"verdict": "Iterate"}))
+    directory = dashboard.transcript(item.run_id).parent
+    directory.mkdir(parents=True)
+    for name in (
+        "generated-spec.md", "research.md", "plan.md", "candidate.patch", "log.md",
+        "validation.txt", "review.md",
+    ):
+        (directory / name).write_text(f"Saved {name}", encoding="utf-8")
+
+    route = f"/api/runs/{item.run_id}"
+    run = json.loads(request(route)[1])
+    stages = {artifact["id"]: artifact.get("stage") for artifact in run["artifacts"]}
+    assert stages == {
+        "prompt": None,
+        "spec": "Spec",
+        "research": "Research",
+        "plan": "Plan",
+        "diff": "Implement",
+        "implementation": "Implement",
+        "validation": "Test",
+        "agent-review": "Review",
+        "spec_summary": "Spec",
+        "agent_summary": "Implement",
+        "review": "Review",
+    }
+    assert json.loads(request(f"{route}/artifacts/research")[1])["text"] == "Saved research.md"
+
+
+def test_given_working_artifact_when_not_archived_then_it_is_available_as_a_draft(operator):
+    dashboard, request = operator
+    item = _queue_spec(dashboard)
+    directory = dashboard.transcript(item.run_id).parent
+    workspace = directory / "work" / "specs" / "feat"
+    workspace.mkdir(parents=True)
+    (workspace / "research.md").write_text("Draft research", encoding="utf-8")
+    (workspace / "plan.md").symlink_to(workspace / "research.md")
+    route = f"/api/runs/{item.run_id}"
+
+    run = json.loads(request(route)[1])
+    artifacts = {artifact["id"]: artifact for artifact in run["artifacts"]}
+    assert artifacts["research"] == {
+        "id": "research", "label": "Research (working copy)", "stage": "Research",
+    }
+    assert "plan" not in artifacts
+    assert json.loads(request(f"{route}/artifacts/research")[1])["text"] == "Draft research"
+    assert request(f"{route}/artifacts/plan")[0] == 404
+
+    (directory / "research.md").write_text("Saved research", encoding="utf-8")
+    run = json.loads(request(route)[1])
+    artifact = next(entry for entry in run["artifacts"] if entry["id"] == "research")
+    assert artifact["label"] == "Research"
+    assert json.loads(request(f"{route}/artifacts/research")[1])["text"] == "Saved research"
+
+
+def test_given_markdown_artifact_when_opened_then_formats_it_without_active_content(operator):
+    dashboard, request = operator
+    item = _queue_spec(dashboard)
+    directory = dashboard.transcript(item.run_id).parent
+    directory.mkdir(parents=True)
+    source = (
+        "---\nspec: <example>\n---\n# Heading\n\n- **Important**\n\n"
+        "| A | B |\n|---|---|\n| one | two |\n\n"
+        "```python\nprint('ok')\n```\n\n"
+        "<script>alert(1)</script>\n\n![image](https://example.com/image.png)\n\n"
+        "[unsafe](javascript:alert(1)) [safe](https://example.com/)"
+    )
+    (directory / "research.md").write_text(source, encoding="utf-8")
+    (directory / "candidate.patch").write_text("+**not markdown**\n", encoding="utf-8")
+    RunLedger(item.run_id, directory=dashboard.backlog.directory).record_checkpoint(
+        "review",
+        json.dumps({
+            "verdict": "Iterate", "reviewer": "<reviewer>", "tree": "a" * 40,
+            "findings": "- **Must fix**: deadline\n\n<script>alert(1)</script>",
+        }),
+    )
+    route = f"/api/runs/{item.run_id}/artifacts"
+
+    artifact = json.loads(request(f"{route}/research")[1])
+    assert artifact["text"] == source
+    rendered = artifact["rendered"]
+    assert "<h1>Heading</h1>" in rendered
+    assert "<strong>Important</strong>" in rendered and "<table>" in rendered
+    assert '<code class="language-python">' in rendered
+    assert "<summary>Document metadata</summary>" in rendered and "&lt;example&gt;" in rendered
+    assert "&lt;script&gt;" in rendered and "<script>" not in rendered
+    assert "<img" not in rendered and 'href="javascript:' not in rendered
+    assert 'href="https://example.com/"' in rendered
+    diff = json.loads(request(f"{route}/diff")[1])
+    assert diff["text"] == "+**not markdown**\n" and "rendered" not in diff
+    review = json.loads(request(f"{route}/review")[1])
+    assert json.loads(review["text"])["verdict"] == "Iterate"
+    assert "<strong>Must fix</strong>" in review["rendered"]
+    assert "&lt;reviewer&gt;" in review["rendered"] and "<script>" not in review["rendered"]
+
+
+@pytest.mark.parametrize("linked_parent", [False, True])
+def test_given_artifact_replaced_by_symlink_when_opening_then_access_is_refused(
+    operator, tmp_path, monkeypatch, linked_parent
+):
+    dashboard, request = operator
+    item = _queue_spec(dashboard)
+    directory = dashboard.transcript(item.run_id).parent
+    directory.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "research.md").write_text("Private", encoding="utf-8")
+    if linked_parent:
+        (directory / "linked").symlink_to(outside, target_is_directory=True)
+        path = directory / "linked" / "research.md"
+    else:
+        path = directory / "research.md"
+        path.symlink_to(outside / "research.md")
+    monkeypatch.setattr(MissionControl, "artifact_file", lambda self, item, key: (path, "Research"))
+
+    assert request(f"/api/runs/{item.run_id}/artifacts/research")[0] == 404
 
 
 @pytest.mark.parametrize("cancelled", [False, True])
@@ -1145,6 +1365,26 @@ def _file_blocked(dashboard: Dashboard, files: list[dict[str, object]]) -> WorkI
         item.run_id, attempt, code="file_size", message="1 changed file cannot be published"
     )
     return item
+
+
+def test_given_resumed_budget_when_displayed_then_shows_effective_caps(operator):
+    dashboard, request = operator
+    item = _queue_spec(dashboard)
+    ledger = RunLedger(item.run_id, directory=dashboard.backlog.directory)
+    BudgetManager(
+        BudgetConfig(max_premium_requests=2, max_runtime_minutes=1, max_pull_requests=1),
+        ledger,
+    )
+    attempt = dashboard.backlog.start_dashboard_attempt(
+        item.run_id, quota=3, minutes=120, premium=100, file_mib=2,
+    )
+    dashboard.backlog.finish_dashboard_attempt(
+        item.run_id, attempt, code="max_premium_requests", message="Budget exhausted",
+    )
+    run = json.loads(request(f"/api/runs/{item.run_id}")[1])
+    assert run["budget"]["limit"] == {
+        "quota": 1, "minutes": 1, "premium": 2, "file_mib": 2,
+    }
 
 
 def test_given_size_blocked_run_then_lists_files_and_resumes_only_with_a_raised_limit(

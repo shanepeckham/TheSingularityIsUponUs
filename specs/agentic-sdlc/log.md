@@ -5,6 +5,13 @@
 - Change: ... Checks: `<test>` failed first, then passed; `<command>` passed. Deviation: none or DEC-...
 -->
 
+## 2026-12-26 T-028 and T-029
+
+- Recovered tested candidate `c406aa55ac8ba83beb825ed45c16d09194276b4c` from run `a9791f7f538d428e9c466107613ad441`, fixing RV-051 lazy GitHub reads and RV-052 bounded SQLite pause checks. Child ledgers retain immutable ancestor premium/runtime baselines.
+- Bounded repairs, unchanged product escalation, root limits and unknown usage now apply to repair creation, requeue, execution and scheduling. Mission Control exposes chain consumption, escalation, stage artifacts and formatted Markdown. Review remains non-overridable; the controller independently verifies future publication trailers.
+- Tests: three new parent regressions failed first. Independent review found root-budget replenishment; corrected by retaining the lowest historical caps. Worker checks: 218 passed. Final full suite: 513 passed, plus the new effective-budget display regression; parent controller/dashboard: 129 passed. Seven-module mypy, isolated Ruff, JavaScript and whitespace checks passed.
+- Browser fixture verified root navigation, no repair override, rendered Markdown table, source toggle, publication artifact and repair-limit inputs. Independent scoped verdict: Complete. DAH strict check remains blocked by historical trace defects and the separate unfinished continuous-PRD spec. No approvals or historical evidence were fabricated; no live model, publication, merge or existing-run mutation occurred.
+
 ## 2026-12-12 T-001
 - Change: Refreshed `uv.lock`, restored enforced Operator model separation, and fixed security test imports and assertions. Checks: `UV_DEFAULT_INDEX=https://pypi.org/simple uv sync --locked --extra dev && UV_DEFAULT_INDEX=https://pypi.org/simple uv run pytest tests test_security.py -q` (103 passed); `uv lock --check --default-index https://pypi.org/simple`; `uv run python test_security.py`; `dah check`. Deviation: used the public package index because the environment's default is not portable.
 - Traceability: The rebase incorporated the implementation in `d7af79c` without a task trailer. The follow-up commit supplies the trailer without rewriting history. After the rebase, the PyPI locked install, all 103 tests, and `dah check` passed again.

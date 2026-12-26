@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import errno
+import html
 import json
 import os
 import re
 import shlex
 import sqlite3
+import stat
 import subprocess
 from collections import Counter
 from collections.abc import Iterable
@@ -14,6 +17,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from github import GithubException
+from markdown_it import MarkdownIt
 
 from .backlog import CANCELLED, WorkItem
 from .budget import BudgetLimitError
@@ -43,12 +47,15 @@ from .spec_run import (
     FusionUnavailableError,
     SpecRequest,
     _excerpt,
+    failed_candidate_review,
     generated_spec_target,
     inspect_target,
     list_specs,
     parse_allowed_paths,
     parse_test_command,
     read_transcript,
+    repair_history,
+    repair_progress_blocker,
     resolve_spec,
     spec_cancellation_reason,
     spec_slug,
@@ -67,6 +74,28 @@ _RUN_FILES = {
     "agent-review": ("Harness review", "review.md"),
     "validation": ("Validation output", "validation.txt"),
 }
+_ARTIFACT_STAGES = {
+    "spec": "Spec",
+    "spec_summary": "Spec",
+    "research": "Research",
+    "plan": "Plan",
+    "diff": "Implement",
+    "implementation": "Implement",
+    "agent_summary": "Implement",
+    "commit_preview": "Approval",
+    "validation": "Test",
+    "agent-review": "Review",
+    "review": "Review",
+}
+_WORKSPACE_ARTIFACTS = frozenset({"research", "plan", "implementation", "agent-review"})
+_MARKDOWN_ARTIFACTS = frozenset({
+    "spec", "input", "prompt", "research", "plan", "implementation", "agent-review",
+    "spec_summary", "agent_summary",
+})
+_MARKDOWN = MarkdownIt("commonmark", {"html": False}).enable(
+    ["table", "strikethrough"]
+).disable("image")
+_FRONT_MATTER = re.compile(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|$)", re.DOTALL)
 _LIMIT = 256 * 1024
 DEFAULT_MODEL_CHOICE = "fusion:high"
 _ADVICE = {
@@ -80,6 +109,11 @@ _ADVICE = {
     ),
     "unknown_usage": "Record verified usage or queue a linked replacement. Raising the budget does not clear this block.",
     "incomplete_call": "Wait if another controller is still running. Otherwise reconcile the call or queue a linked replacement.",
+    "review_failed": (
+        "This is an independent review, not a request for your approval. "
+        "The candidate cannot be approved or published until it passes review. "
+        "Review the findings and prepare a repair with a new budget, or reject and cancel the run."
+    ),
 }
 
 
@@ -89,6 +123,22 @@ def operator_excerpt(text: str, limit: int = 2000) -> str:
         if token := os.environ.get(key):
             text = text.replace(token, "[redacted]")
     return _excerpt(text, limit)
+
+
+def artifact_content(
+    key: str, label: str, text: str, *, truncated: bool = False
+) -> dict[str, object]:
+    result: dict[str, object] = {"label": label, "text": text, "truncated": truncated}
+    if key in _MARKDOWN_ARTIFACTS:
+        metadata = ""
+        if match := _FRONT_MATTER.match(text):
+            metadata = (
+                "<details><summary>Document metadata</summary><pre>"
+                f"{html.escape(match.group(1))}</pre></details>"
+            )
+            text = text[match.end():]
+        result["rendered"] = metadata + _MARKDOWN.render(text)
+    return result
 
 
 def explain_failure(error: BaseException) -> tuple[str, str]:
@@ -217,7 +267,8 @@ class MissionControl:
 
     @staticmethod
     def title(item: WorkItem) -> str:
-        return spec_slug(item.path).replace("-", " ").capitalize()
+        name = spec_slug(item.path).replace("-", " ").capitalize()
+        return f"{name} - {item.run_id}"
 
     def summary(
         self, item: WorkItem, state: LedgerSnapshot, request: SpecRequest, *, enabled: bool
@@ -240,6 +291,7 @@ class MissionControl:
         status = "queued"
         running = job in {"running", "scheduled"}
         usage_error = None if running else board.spec_usage_block(state, request)
+        failed_review = failed_candidate_review(state)
         publication_uncertain = "pr_attempted" in checkpoints and not state.pull_request_ids
         cancellation_reason = spec_cancellation_reason(state)
         if item.state == CANCELLED:
@@ -267,6 +319,10 @@ class MissionControl:
                 reason += " Recorded reason: " + operator_excerpt(
                     "; ".join(state.unknown_usage_reasons.values())
                 )
+        elif failed_review:
+            status, code, reason = (
+                "blocked", "review_failed", "The candidate review requested changes."
+            )
         elif (
             attempt
             and attempt.state == "failed"
@@ -307,7 +363,10 @@ class MissionControl:
         if block:
             code, reason = "file_size", block.describe()
             regular = all(entry["type"] == "file" for entry in block.files)
-            largest = max((int(entry["bytes"] or 0) for entry in block.files), default=0)
+            sizes = [entry["bytes"] for entry in block.files]
+            if any(size is not None and type(size) is not int for size in sizes):
+                raise PilotError("Saved file sizes must be integers.")
+            largest = max((size for size in sizes if isinstance(size, int)), default=0)
             if regular and largest <= MAX_FILE_MIB * MIB:
                 raise_limit = max(-(-largest // MIB), block.limit // MIB + 1)
         if code:
@@ -327,10 +386,17 @@ class MissionControl:
                 )
         stages, stage_note = board.spec_stages(
             state,
-            generated=bool(request.prompt),
+            generated=bool(request.prompt) and not request.repair_of,
             failed=status in {"blocked", "failed", "interrupted", "reconcile"},
             cancelled=item.state == CANCELLED,
         )
+        if code == "review_failed":
+            for stage in stages:
+                if stage["name"] == "Review":
+                    stage.update(state="blocked", label="Changes requested")
+                elif stage["name"] == "Approval":
+                    stage.update(state="pending", label="Not started")
+            stage_note = "The candidate review requested changes before approval."
         if not request.auto_review:
             for stage in stages:
                 if stage["name"] == "Review":
@@ -338,6 +404,34 @@ class MissionControl:
         pr = next((n for n in state.pull_request_ids if n.isascii() and n.isdecimal()), None)
         busy = board.busy()
         terminal = status in {"cancelled", "merged", "rejected", "superseded"}
+        repair = None
+        escalation = ""
+        if request.repair_of or code == "review_failed":
+            try:
+                history = repair_history(board.backlog, item)
+                escalation = history.blocker(
+                    next_attempt=code == "review_failed" or status == "cancelled"
+                ) or repair_progress_blocker(board.backlog, history)
+                repair = {
+                    "root": history.items[0].run_id,
+                    "attempts": history.attempts,
+                    "max_attempts": history.max_attempts,
+                    "premium": history.prior_premium + state.premium_requests,
+                    "premium_limit": history.premium_limit,
+                    "runtime": history.prior_runtime + state.runtime_seconds,
+                    "runtime_limit": history.runtime_limit,
+                    "escalation": escalation,
+                }
+            except PilotError as error:
+                escalation = str(error)
+                repair = {"escalation": escalation}
+            if escalation and not busy and not terminal:
+                status, reason = "blocked", escalation
+                next_action = (
+                    "Inspect the candidate diff, validation and controller review below. "
+                    "Resolve the reported defect in a normal reviewed change, or reconcile unknown "
+                    "usage. Starting another linked run will not reset these limits."
+                )
         scoped = any(":" in kind for kind in state.spec_activity)
         # Runs recorded before per-session models kept only the latest session's model.
         legacy_model = None if scoped else state.spec_activity.get("model")
@@ -348,6 +442,10 @@ class MissionControl:
             "status": status,
             "reason": reason,
             "next_action": next_action,
+            "review_findings": (
+                operator_excerpt(failed_review["findings"], 8000)
+                if code == "review_failed" and failed_review else ""
+            ),
             "attention": status
             in {
                 "awaiting_spec",
@@ -376,7 +474,7 @@ class MissionControl:
                     or (legacy_model if role == "implement" else None),
                 }
                 for role, used in (
-                    ("spec", bool(request.prompt)),
+                    ("spec", bool(request.prompt) and not request.repair_of),
                     ("implement", True),
                     ("review", request.auto_review),
                 )
@@ -388,12 +486,14 @@ class MissionControl:
             "pr_url": f"https://github.com/{item.repo}/pull/{pr}" if pr else None,
             "replacement": replacement.run_id if replacement else None,
             "retry_of": item.retry_of,
+            "repair": repair,
             "approval": approval,
             "resume": not busy
+            and not escalation
             and not terminal
             and not approval
             and not usage_error
-            and code not in {"stale_base", "file_size", "fusion_unavailable"}
+            and code not in {"stale_base", "file_size", "fusion_unavailable", "review_failed"}
             and (enabled or publication_uncertain)
             and (
                 not pr
@@ -422,12 +522,18 @@ class MissionControl:
             ),
             "reconcile": publication_uncertain,
             "resubmit": not busy
+            and not escalation
             and not replacement
             and (
                 (status == "cancelled" and cancellation_reason is None)
                 or (bool(usage_error) and not terminal)
             ),
             "new_run": code in {"stale_base", "fusion_unavailable"} or status == "rejected",
+            "repair_review": (
+                code == "review_failed" and not busy and not replacement
+                and not escalation
+                and cancellation_reason is None and "candidate_sha" not in checkpoints
+            ),
             "cancel": not terminal and not busy and cancellation_reason is None,
             "reservations": (
                 list(state.unknown_usage_reasons) if usage_error and not terminal else []
@@ -441,9 +547,15 @@ class MissionControl:
                 "in_flight": bool(state.pending_reservations),
                 "limit": (
                     {
-                        "quota": attempt.quota,
-                        "minutes": attempt.minutes,
-                        "premium": attempt.premium,
+                        "quota": (state.budget_limits or {}).get(
+                            "max_pull_requests", attempt.quota
+                        ),
+                        "minutes": (state.budget_limits or {}).get(
+                            "max_runtime_minutes", attempt.minutes
+                        ),
+                        "premium": (state.budget_limits or {}).get(
+                            "max_premium_requests", attempt.premium
+                        ),
                         "file_mib": attempt.file_mib,
                     }
                     if attempt
@@ -461,11 +573,11 @@ class MissionControl:
         except (KeyError, TypeError, ValueError) as error:
             raise PilotError(f"Cannot read saved run: {operator_excerpt(str(error))}") from error
         events = read_transcript(board.transcript(run_id), limit=301)
-        artifacts = [
-            {"id": key, "label": label}
-            for key, (label, name) in _RUN_FILES.items()
-            if self.saved_file(run_id, name) is not None
-        ]
+        artifacts = []
+        for key in _RUN_FILES:
+            if saved := self.artifact_file(item, key):
+                _, label = saved
+                artifacts.append({"id": key, "label": label})
         if request.prompt:
             artifacts.insert(0, {"id": "prompt", "label": "Operator prompt"})
         else:
@@ -474,9 +586,13 @@ class MissionControl:
             ("spec_summary", "Spec agent summary"),
             ("agent_summary", "Implementation summary"),
             ("review", "Controller review"),
+            ("commit_preview", "Verified publication message"),
         ):
             if key in state.checkpoints:
                 artifacts.append({"id": key, "label": label})
+        for artifact in artifacts:
+            if stage := _ARTIFACT_STAGES.get(artifact["id"]):
+                artifact["stage"] = stage
         return {
             **self.summary(
                 item, state, request, enabled=board.backlog.is_enabled(board.spec_switch)
@@ -485,7 +601,7 @@ class MissionControl:
             "mode": item.mode,
             "flow": request.flow,
             "plugin": request.plugin,
-            "spec_agent": request.spec_agent if request.prompt else None,
+            "spec_agent": request.spec_agent if request.prompt and not request.repair_of else None,
             "reviewer": request.reviewer if request.auto_review else None,
             "command": shlex.join(request.test_command),
             "allowed": "\n".join(request.allowed_paths),
@@ -504,37 +620,80 @@ class MissionControl:
         path = root / "spec-runs" / run_id / name
         return path if path.resolve() == path and path.is_file() else None
 
+    def artifact_file(self, item: WorkItem, key: str) -> tuple[Path, str] | None:
+        label, name = _RUN_FILES[key]
+        if path := self.saved_file(item.run_id, name):
+            return path, label
+        if key in _WORKSPACE_ARTIFACTS:
+            name = f"work/specs/{spec_slug(item.path)}/{name}"
+            if path := self.saved_file(item.run_id, name):
+                return path, f"{label} (working copy)"
+        return None
+
+    def read_artifact_file(self, path: Path) -> bytes:
+        root = self.dashboard.backlog.directory.resolve()
+        parts = path.relative_to(root).parts
+        directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        try:
+            directory = os.open(root, directory_flags)
+            try:
+                for part in parts[:-1]:
+                    child = os.open(part, directory_flags, dir_fd=directory)
+                    os.close(directory)
+                    directory = child
+                fd = os.open(
+                    parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
+                )
+                with os.fdopen(fd, "rb") as handle:
+                    if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                        raise UnknownRun("Saved artifact not found.")
+                    return handle.read(_LIMIT + 1)
+            finally:
+                os.close(directory)
+        except OSError as error:
+            if error.errno in {errno.ENOENT, errno.ELOOP, errno.ENOTDIR}:
+                raise UnknownRun("Saved artifact not found.") from error
+            raise
+
     def artifact(self, run_id: str, key: str) -> dict[str, object]:
         item = self.item(run_id)
         if key in _RUN_FILES:
-            label, name = _RUN_FILES[key]
-            if path := self.saved_file(run_id, name):
-                with path.open("rb") as handle:
-                    data = handle.read(_LIMIT + 1)
-                return {
-                    "label": label,
-                    "text": data[:_LIMIT].decode("utf-8", errors="replace"),
-                    "truncated": len(data) > _LIMIT,
-                }
+            if saved := self.artifact_file(item, key):
+                path, label = saved
+                data = self.read_artifact_file(path)
+                return artifact_content(
+                    key, label, data[:_LIMIT].decode("utf-8", errors="replace"),
+                    truncated=len(data) > _LIMIT,
+                )
         elif key in {"prompt", "input"}:
             request = SpecRequest.load(item.text)
             if text := (request.prompt if key == "prompt" else request.spec):
-                return {
-                    "label": "Operator prompt" if key == "prompt" else "Queued spec",
-                    "text": text,
-                    "truncated": False,
-                }
-        elif key in {"spec_summary", "agent_summary", "review"}:
+                return artifact_content(
+                    key, "Operator prompt" if key == "prompt" else "Queued spec", text
+                )
+        elif key in {"spec_summary", "agent_summary", "review", "commit_preview"}:
             state = RunLedger(run_id, directory=self.dashboard.backlog.directory).restore()
             if recorded := state.checkpoints.get(key):
                 text = recorded
-                if key == "review":
-                    text = json.dumps(json.loads(text), indent=2)
-                return {
-                    "label": key.replace("_", " ").capitalize(),
-                    "text": operator_excerpt(text, 8000),
-                    "truncated": False,
-                }
+                if key in {"review", "commit_preview"}:
+                    review = json.loads(text)
+                    text = json.dumps(review, indent=2)
+                result = artifact_content(
+                    key, key.replace("_", " ").capitalize(), operator_excerpt(text, 8000)
+                )
+                if key == "review" and isinstance(review.get("findings"), str):
+                    details = "".join(
+                        f"<dt>{label}</dt><dd>{html.escape(str(review.get(field) or 'Not recorded'))}</dd>"
+                        for label, field in (
+                            ("Verdict", "verdict"), ("Reviewer", "reviewer"), ("Candidate tree", "tree")
+                        )
+                    )
+                    result["rendered"] = (
+                        f"<dl>{details}</dl>" + _MARKDOWN.render(
+                            operator_excerpt(review["findings"], 8000)
+                        )
+                    )
+                return result
         raise UnknownRun("Saved artifact not found.")
 
     def onboarding(self, loop_id: str | None = None) -> dict[str, object]:

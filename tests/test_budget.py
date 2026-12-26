@@ -1,5 +1,6 @@
 """Tests for fail-closed per-run budget admission."""
 
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -79,6 +80,201 @@ def create_manager(tmp_path, clock, **budget):
         RunLedger("budget-test", directory=tmp_path),
         clock=clock,
     )
+
+
+def test_new_run_persists_default_limits_before_admission(tmp_path):
+    manager = create_manager(tmp_path, FakeClock())
+    expected = {
+        "max_premium_requests": 100,
+        "max_agent_calls": 60,
+        "max_runtime_minutes": 120,
+        "max_iterations": 5,
+        "max_issues": 5,
+        "max_pull_requests": 3,
+    }
+
+    record = json.loads(manager.ledger.path.read_text(encoding="utf-8").splitlines()[0])
+    assert record["event_type"] == "budget_limits"
+    assert record["payload"] == expected
+    reopened = RunLedger(manager.ledger.run_id, directory=tmp_path)
+    assert reopened.restore().budget_limits == expected
+
+
+def test_budget_audit_keeps_history_and_usage_across_resumes(tmp_path):
+    ledger = RunLedger("legacy", directory=tmp_path)
+    ledger.record_usage(premium_requests=0.25, agent_calls=1, runtime_seconds=2)
+    ledger.record_issue("42")
+    assert ledger.restore().budget_limits is None
+
+    for max_issues in (3, 3, 1):
+        reopened = RunLedger("legacy", directory=tmp_path)
+        manager = BudgetManager(BudgetConfig(max_issues=max_issues), reopened)
+
+    records = [json.loads(line) for line in ledger.path.read_text(encoding="utf-8").splitlines()]
+    assert [r["payload"]["max_issues"] for r in records if r["event_type"] == "budget_limits"] == [
+        3,
+        1,
+    ]
+    snapshot = manager.ledger.restore()
+    assert snapshot.budget_limits["max_issues"] == 1
+    assert snapshot.premium_requests == 0.25
+    assert snapshot.issue_ids == ("42",)
+    with pytest.raises(BudgetLimitError, match="max_issues"):
+        manager.reserve_publication("issue")
+
+
+def test_quota_enforces_recorded_limit_after_caller_mutates_config(tmp_path):
+    config = BudgetConfig(max_issues=1)
+    ledger = RunLedger("immutable-budget", directory=tmp_path)
+    manager = BudgetManager(config, ledger)
+    config.max_issues = 2
+
+    manager.reserve_publication("issue")
+    with pytest.raises(BudgetLimitError, match=r"max_issues reached \(1 / 1\)"):
+        manager.reserve_publication("issue")
+
+    snapshot = ledger.restore()
+    assert snapshot.budget_limits["max_issues"] == 1
+    assert snapshot.issue_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("premium_used", "runtime_used", "expected_limit"),
+    [(2, 0, "max_premium_requests"), (0, 60, "max_runtime_minutes")],
+)
+async def test_given_original_budget_when_resumed_with_higher_limits_then_usage_is_not_replenished(
+    tmp_path, premium_used, runtime_used, expected_limit
+):
+    clock = FakeClock()
+    ledger = RunLedger("original-budget", directory=tmp_path)
+    BudgetManager(BudgetConfig(max_premium_requests=2, max_runtime_minutes=1), ledger, clock=clock)
+    ledger.record_usage(premium_requests=premium_used, agent_calls=0, runtime_seconds=runtime_used)
+    resumed = BudgetManager(
+        BudgetConfig(max_premium_requests=100, max_runtime_minutes=120),
+        RunLedger("original-budget", directory=tmp_path),
+        clock=clock,
+    )
+    session = FakeSession(clock, premium_requests=0)
+
+    with pytest.raises(BudgetLimitError, match=expected_limit):
+        await resumed.send_and_wait(session, "prompt", timeout=1)
+    assert session.send_calls == 0
+    assert resumed.ledger.restore().budget_limits["max_premium_requests"] == 2
+    assert resumed.ledger.restore().budget_limits["max_runtime_minutes"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "limit",
+    ["max_premium_requests", "max_runtime_minutes", "max_agent_calls", "max_iterations",
+     "max_issues", "max_pull_requests"],
+)
+async def test_given_reduced_budget_when_resumed_with_higher_limit_then_reduction_persists(
+    tmp_path, limit
+):
+    clock = FakeClock()
+    BudgetManager(BudgetConfig(), RunLedger("reduced", directory=tmp_path), clock=clock)
+    BudgetManager(
+        BudgetConfig(**{limit: 0}), RunLedger("reduced", directory=tmp_path), clock=clock
+    )
+    resumed = BudgetManager(BudgetConfig(), RunLedger("reduced", directory=tmp_path), clock=clock)
+
+    with pytest.raises(BudgetLimitError, match=limit):
+        if limit == "max_iterations":
+            resumed.begin_iteration()
+        elif limit in {"max_issues", "max_pull_requests"}:
+            resumed.reserve_publication("issue" if limit == "max_issues" else "pull_request")
+        else:
+            await resumed.send_and_wait(FakeSession(clock, premium_requests=0), "prompt", timeout=1)
+    assert resumed.ledger.restore().budget_limits[limit] == 0
+
+
+def test_given_historically_inflated_limits_when_resumed_then_lowest_recorded_limits_win(tmp_path):
+    ledger = RunLedger("historic-inflation", directory=tmp_path)
+    low = {
+        "max_premium_requests": 2, "max_runtime_minutes": 1, "max_agent_calls": 5,
+        "max_iterations": 3, "max_issues": 1, "max_pull_requests": 1,
+    }
+    high = {name: 100 for name in low}
+    ledger.record_budget_limits(low)
+    ledger.record_budget_limits(high)
+
+    resumed = BudgetManager(BudgetConfig(max_file_mib=10), RunLedger(
+        "historic-inflation", directory=tmp_path
+    ))
+    assert resumed.ledger.restore().budget_limits == low
+    assert "max_file_mib" not in resumed.ledger.restore().budget_limits
+
+
+@pytest.mark.parametrize("value", [True, -1, float("inf"), float("nan"), "1"])
+@pytest.mark.parametrize("field", ["prior_premium_requests", "prior_runtime_seconds"])
+def test_given_invalid_prior_budget_when_constructing_then_refused(tmp_path, field, value):
+    with pytest.raises(ValueError, match="baseline"):
+        BudgetManager(BudgetConfig(), RunLedger("prior", directory=tmp_path), **{field: value})
+
+
+@pytest.mark.asyncio
+async def test_given_prior_usage_when_resumed_then_baseline_and_limits_remain(tmp_path):
+    clock = FakeClock()
+    config = BudgetConfig(max_premium_requests=3, max_runtime_minutes=1)
+    ledger = RunLedger("prior", directory=tmp_path)
+    manager = BudgetManager(
+        config, ledger, clock=clock, prior_premium_requests=1.5, prior_runtime_seconds=30
+    )
+    await manager.send_and_wait(FakeSession(clock, premium_requests=0.75, runtime_seconds=5),
+                                "prompt", timeout=10)
+
+    resumed = BudgetManager(config, RunLedger("prior", directory=tmp_path), clock=clock)
+    assert resumed.remaining_runtime_seconds() == 25
+    assert resumed.ledger.restore().premium_requests == 0.75
+    with pytest.raises(BudgetLimitError, match="max_premium_requests"):
+        await resumed.send_and_wait(FakeSession(clock, premium_requests=0), "prompt", timeout=1)
+    with pytest.raises(ValueError, match="cannot change"):
+        BudgetManager(config, RunLedger("prior", directory=tmp_path), prior_premium_requests=0)
+    with pytest.raises(ValueError, match="cannot change"):
+        BudgetManager(config, RunLedger("prior", directory=tmp_path), prior_runtime_seconds=0)
+
+
+@pytest.mark.parametrize(
+    "baseline",
+    ["not-json", '{"premium_requests": true, "runtime_seconds": 0}',
+     '{"premium_requests": 0, "runtime_seconds": -1}'],
+)
+def test_given_corrupt_prior_baseline_when_resumed_then_refused(tmp_path, baseline):
+    ledger = RunLedger("corrupt-prior", directory=tmp_path)
+    ledger.record_checkpoint("prior_budget_baseline", baseline)
+    with pytest.raises(ValueError, match="Invalid persisted prior budget baseline"):
+        BudgetManager(BudgetConfig(), ledger)
+
+
+@pytest.mark.asyncio
+async def test_given_prior_usage_when_call_overruns_then_settled_usage_stops_run(tmp_path):
+    clock = FakeClock()
+    manager = BudgetManager(
+        BudgetConfig(max_premium_requests=2),
+        RunLedger("prior-overrun", directory=tmp_path),
+        clock=clock,
+        prior_premium_requests=0.5,
+    )
+    with pytest.raises(BudgetLimitError, match="max_premium_requests"):
+        await manager.send_and_wait(FakeSession(clock, premium_requests=1.5), "prompt", timeout=1)
+    assert manager.ledger.restore().premium_requests == 1.5
+
+
+@pytest.mark.asyncio
+async def test_given_unknown_child_usage_when_prior_baseline_restored_then_still_blocked(tmp_path):
+    clock = FakeClock()
+    config = BudgetConfig()
+    manager = BudgetManager(
+        config, RunLedger("prior-unknown", directory=tmp_path),
+        clock=clock, prior_premium_requests=1,
+    )
+    with pytest.raises(BudgetLimitError, match="unknown usage"):
+        await manager.send_and_wait(FakeSession(clock), "prompt", timeout=1)
+    resumed = BudgetManager(config, RunLedger("prior-unknown", directory=tmp_path), clock=clock)
+    with pytest.raises(BudgetLimitError, match="unknown usage"):
+        await resumed.send_and_wait(FakeSession(clock, premium_requests=0), "prompt", timeout=1)
 
 
 def test_given_interrupted_publication_when_manager_resumes_then_quota_stays_reserved(
