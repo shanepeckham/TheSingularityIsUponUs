@@ -17,7 +17,7 @@
 
 ## 2026-12-27 T-030 publication
 
-- DEC-016: The owner explicitly requested commit, push and PR after the existing DAH failures were disclosed. Revalidated 541 passing tests, four-module mypy, isolated Ruff, JavaScript syntax and whitespace. Remote main matches the branch base.
+- Publication (DEC-016): The owner explicitly requested commit, push and PR after the existing DAH failures were disclosed. Revalidated 541 passing tests, four-module mypy, isolated Ruff, JavaScript syntax and whitespace. Remote main matches the branch base.
 - Publish only the scoped implementation and audit documents; disclose the unchanged historical duplicate IDs, missing references and separate unfinished-spec gate in the PR. Do not bypass Git hooks, fabricate historical evidence, merge or include the untracked continuous-PRD draft.
 
 ## 2026-12-26 T-028 and T-029
