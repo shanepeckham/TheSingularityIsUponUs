@@ -5,9 +5,9 @@
   "mode": "auto",
   "owner": "",
   "created": "2026-12-12",
-  "updated": "2026-12-26",
+  "updated": "2026-12-27",
   "guidance": "full",
-  "next": "T-028/T-029 independently reviewed Complete. Obtain owner review of fix/repair-loop-convergence before publication, merge and controlled dashboard restart.",
+  "next": "T-030 scoped implementation is Complete with 541 tests passing; owner authorized commit/push/PR with historical DAH failures disclosed. Human PR review and merge remain; restart the dashboard under owner control after deployment.",
   "decisions": [
     "DEC-001: Both spend/usage and execution budgets.",
     "DEC-002: Premium requests per run; defaults 100 requests, 60 calls, 120 min, 5 iterations, 5 issues, 3 PRs.",
@@ -20,11 +20,13 @@
     "DEC-009: User selected a local browser dashboard for the docs pilot only.",
     "DEC-010: User added a spec-run lane: full DAH RPI from a target-repo spec to one draft PR, per-run approval mode, paths, and test command.",
     "DEC-013: Owner-delegated bounded repairs: default three, configurable zero to twenty, original cumulative premium/runtime limits, stop after two unchanged product repairs.",
-    "DEC-014: Owner-delegated separation of current code review from independently controller-verified future publication trailers."
+    "DEC-014: Owner-delegated separation of current code review from independently controller-verified future publication trailers.",
+    "DEC-015: Owner requested highlighted specification blockages, valid human choices, minimal-intervention saved policy and a durable audit trail; use immutable linked revisions and bounded automatic repairs.",
+    "DEC-016: Owner explicitly requested commit, push and PR after historical DAH failures were disclosed; publish scoped changes without altering unrelated specs or evidence. Merge remains human-owned."
   ],
   "blockers": [
     "Rollout: activate and verify the GitHub ruleset after the workflow and CODEOWNERS land on main.",
-    "Deployment: local fixes are tested but no live model or GitHub publication was authorized; existing dashboard processes still need a controlled restart.",
+    "Deployment: publication is owner-authorized; no live model run or merge is authorized. Existing dashboard processes still need a controlled restart.",
     "Repository-wide DAH strict check: historical missing Refs trailers, duplicate T-026/T-027 definitions and the separate unfinished continuous-PRD spec remain. These do not represent a current candidate code-review defect."
   ],
   "follow_ups": [

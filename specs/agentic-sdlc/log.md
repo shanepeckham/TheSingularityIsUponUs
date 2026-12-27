@@ -5,6 +5,21 @@
 - Change: ... Checks: `<test>` failed first, then passed; `<command>` passed. Deviation: none or DEC-...
 -->
 
+## 2026-12-26 T-030
+
+- Change (DEC-015): Added append-only blocker/decision lifecycles; choices are recorded before actions and outcomes afterward. Specification cards show the reason, requirements, evidence and valid options. Human decisions continue asynchronously with saved limits; requirement edits create linked immutable revisions.
+- Automatic repair is explicitly opt-in and covers failed independent reviews and read-only validation failures. It retains cumulative root limits, fresh tests/review, unknown-usage stops, protected-path approvals and human-owned merge gates. Repeated unchanged repairs require a specification decision instead of another automatic attempt.
+- Mission Control groups attempts while retaining per-attempt APIs and evidence. The spec audit appendix/export records actors, policies, reasons, alternatives, exact trees, budgets, timestamps and outcomes without editing frozen inputs. Interrupted choices reconcile existing replacements/approvals instead of repeating work.
+- Checks: five initial controller regressions failed before implementation. Final full suite: 541 passed. Four-module mypy, isolated Ruff, JavaScript syntax and whitespace checks passed. Cross-instance ledger integration exposed stale append sequences; synchronized restore/append fixes passed the added regression.
+- Independent review: Complete after resolving unanswered-blocker execution, revision-parent lookup, denied-merge reconciliation and file-limit auditing. Regression tests cover interrupted outcome/blocker writes and changed pending limits, retaining one engineering call and immutable authorizations.
+- Isolated browser checks verified one interactive card, Markdown tables, Spec-stage evidence, linked revision continuation with saved limits, unchanged original input and one grouped run. Export activation and exact Markdown blob/filename were verified with intercepted download dispatch; the hosted browser did not expose a native download event.
+- The fixture was stopped and removed. No live models or existing-run changes were performed; the separate untracked continuous-PRD initiative remains untouched.
+
+## 2026-12-27 T-030 publication
+
+- Publication (DEC-016): The owner explicitly requested commit, push and PR after the existing DAH failures were disclosed. Revalidated 541 passing tests, four-module mypy, isolated Ruff, JavaScript syntax and whitespace. Remote main matches the branch base.
+- Publish only the scoped implementation and audit documents; disclose the unchanged historical duplicate IDs, missing references and separate unfinished-spec gate in the PR. Do not bypass Git hooks, fabricate historical evidence, merge or include the untracked continuous-PRD draft.
+
 ## 2026-12-26 T-028 and T-029
 
 - Recovered tested candidate `c406aa55ac8ba83beb825ed45c16d09194276b4c` from run `a9791f7f538d428e9c466107613ad441`, fixing RV-051 lazy GitHub reads and RV-052 bounded SQLite pause checks. Child ledgers retain immutable ancestor premium/runtime baselines.

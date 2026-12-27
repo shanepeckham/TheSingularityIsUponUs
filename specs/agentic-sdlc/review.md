@@ -8,6 +8,7 @@ status: draft
 ## Verdict
 
 T-028/T-029 scoped recovery: Complete after independent review and local validation.
+T-030 scoped implementation: Complete after independent review and regression corrections.
 The repository-wide DAH gate remains blocked by historical trace defects and separate unfinished specs.
 
 ## Findings
@@ -19,6 +20,7 @@ The repository-wide DAH gate remains blocked by historical trace defects and sep
 - RV-005 (T-027, AC-020) [resolved]: Locked validation allows installed pytest plugins and executes inside a real uv environment in the offline test.
 - RV-006 (T-027, AC-014, AC-015) [resolved]: SDK rejection records failure; a successful load is recorded only once a session opens.
 - RV-007 (T-028, AC-021) [resolved]: Independent review found that resuming with a higher configured budget could replenish a root run. Every recorded cap now retains the lowest historical value; repair chains also clamp against saved root limits. File-size limits remain adjustable.
+- RV-008 (T-030, AC-016, AC-018, AC-021) [resolved]: Independent review required explicit unresolved-blocker gates, correct revision ancestry, idempotent denied-merge reconciliation and truthful file-limit audits. Re-enqueue cannot imply a requirement decision. Interrupted file checks reuse verified work; exact authorized limits are frozen before decisions, and changed pending limits receive separate failed/completed records. Final independent verdict: Complete (scoped).
 
 ## Checks
 
@@ -39,3 +41,11 @@ The repository-wide DAH gate remains blocked by historical trace defects and sep
 ## Follow-ups
 
 - Validate plugin loading and branch rules in an owner-authorized live run; add other locked-install adapters before running autonomously on non-uv projects.
+
+## Spec decision checks
+
+- Full suite: 541 passed. Four-module mypy, isolated Ruff, JavaScript syntax and whitespace checks passed.
+- Focused regressions prove immutable failed-validation evidence, explicit requirement decisions, fresh revision review, interrupted decision reconciliation, exact changed-limit authorizations and bounded automatic repair.
+- An isolated browser verified one decision card, readable specification tables, Spec-stage artifacts, linked revision continuation, unchanged original input and one grouped run. Audit export payload/filename and activation passed intercepted-dispatch checks; native download saving was not observable in the hosted browser.
+- `dah check --strict` still fails on historical duplicate task IDs, missing commit references and the separate continuous-PRD core-items gate. Current inputs/BRD/PRD are ready at 100/97/98. Trace reports all 26 FR/US/NFR planned and all 23 FR/US with acceptance criteria.
+- The owner's publication decision (DEC-016) authorizes commit/push/PR after disclosure. T-030 implementation is complete; repository-wide DAH validation remains failed and must be disclosed at publication. No approval, historical trailer or live rollout evidence was fabricated.

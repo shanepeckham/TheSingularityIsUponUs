@@ -506,6 +506,262 @@ def test_given_two_unchanged_repairs_when_repair_requested_then_escalates(runner
     assert len(runner.backlog.list(item.repo, "prompt")) == 1
 
 
+def test_given_failed_review_when_blocked_then_records_reason_and_valid_options(runner):
+    async def failing_review(workspace, prompt, budget):
+        return "AC-001: VALUE is incorrect.\nVERDICT: Iterate"
+
+    runner.agent_factory = lambda request, role: (
+        failing_review if role == "review" else runner.agent
+    )
+    item = queue(runner)
+    with pytest.raises(PilotError):
+        runner.run(item.run_id)
+    block = runner.ledger(item).restore().blockers[-1]
+    assert block.kind == "review_failed" and "VALUE is incorrect" in block.reason
+    assert block.requirements == ("AC-001",)
+    assert block.recommended == "repair"
+    assert {"repair", "revise", "reject"} <= set(block.options)
+
+
+@pytest.mark.parametrize("failure", ["review", "test"])
+def test_given_auto_repair_when_failure_is_fixable_then_continues_with_audit(runner, failure):
+    attempts = []
+
+    async def implement(workspace, prompt, budget):
+        value = 2 if not attempts else 3
+        attempts.append(value)
+        (workspace / "src/app.py").write_text(f"VALUE = {value}\n")
+        return "Implemented."
+
+    async def review(workspace, prompt, budget):
+        return (
+            "AC-001: Fix VALUE.\nVERDICT: Iterate"
+            if failure == "review" and len(attempts) == 1 else "VERDICT: Complete"
+        )
+
+    command = PASS
+    if failure == "test":
+        command = (
+            f'{sys.executable} -c "from pathlib import Path; '
+            "assert Path('src/app.py').read_text().strip() != 'VALUE = 2'\""
+        )
+    runner.agent_factory = lambda request, role: review if role == "review" else implement
+    runner.protected_paths = ()
+    runner.repo.requester.requestJsonAndCheck.return_value = (
+        {}, [{"type": "pull_request", "parameters": {"required_approving_review_count": 1}}],
+    )
+    item = runner.enqueue(
+        "specs/feature/prd.md", allowed_paths="src/**", test_command=command,
+        mode="autonomous", auto_repair=True,
+    )
+    publishing(runner)
+    assert runner.run(item.run_id) == 9
+    child = runner.backlog.replacement(item.run_id)
+    assert child and runner.active_run_id == child.run_id and attempts == [2, 3]
+    state = runner.ledger(item).restore()
+    decision = next(d for d in state.decisions if d.action == "repair")
+    assert decision.actor == "autonomous-policy" and decision.outcome == "completed"
+    assert state.blockers[-1].status == "resolved"
+    assert any(d.action == "publish" for d in runner.ledger(child).restore().decisions)
+
+
+def test_given_requirement_block_when_revised_then_preserves_original_spec_and_budget(runner):
+    item = queue(runner)
+    runner.ledger(item).record_blocker(
+        identifier="B-001", kind="decision_required", stage="Implement",
+        reason="AC-001 does not specify the required value.", requirements=("AC-001",),
+        options=("revise", "reject"),
+    )
+    revised = "# Feature\n\nSet VALUE to 3.\n"
+    child_id = runner.decide_blocker(
+        item.run_id, "B-001", "revise", reason="Specify the required value.", spec=revised,
+    )
+    child = runner.backlog.get(child_id)
+    assert spec_run.SpecRequest.load(child.text).spec == revised
+    assert spec_run.SpecRequest.load(item.text).spec != revised
+    assert child.retry_of == item.run_id
+    assert spec_run.repair_history(runner.backlog, child).items[0].run_id == item.run_id
+    decision = runner.ledger(item).restore().decisions[-1]
+    assert decision.action == "revise" and decision.outcome == "completed"
+    assert runner.run(child.run_id) is None
+    assert json.loads(runner.ledger(child).restore().checkpoints["review"])["verdict"] == "Complete"
+
+
+def test_given_agent_question_when_run_is_autonomous_then_requires_explicit_decision(runner):
+    runner.agent = agent_writing({
+        "src/app.py": "VALUE = 2\n",
+        "specs/feature/state.json": json.dumps({
+            "blockers": [{
+                "requires_decision": True, "reason": "AC-001 leaves VALUE unspecified.",
+                "requirements": ["AC-001"], "proposed_spec": "# Feature\n\nSet VALUE to 3.\n",
+            }],
+        }),
+    })
+    item = runner.enqueue(
+        "specs/feature/prd.md", allowed_paths="src/**", test_command=PASS,
+        mode="autonomous", auto_repair=True,
+    )
+    with pytest.raises(PilotError, match="unspecified"):
+        runner.run(item.run_id)
+    block = runner.ledger(item).restore().blockers[-1]
+    assert block.kind == "decision_required" and block.recommended == "apply_proposal"
+    assert runner.backlog.replacement(item.run_id) is None
+    calls = len(runner.agent.calls)
+    with pytest.raises(PilotError, match="unspecified"):
+        runner.run(item.run_id)
+    assert len(runner.agent.calls) == calls
+
+
+def test_given_requirement_block_when_input_is_requeued_then_no_decision_is_implied(runner):
+    item = queue(runner)
+    runner.ledger(item).record_blocker(
+        identifier="B-question", kind="decision_required", stage="Spec",
+        reason="Choose the required value.", options=("revise", "reject"),
+    )
+    assert queue(runner).run_id == item.run_id
+    state = runner.ledger(item).restore()
+    assert not state.decisions and state.blockers[-1].status == "open"
+    assert runner.backlog.replacement(item.run_id) is None
+    with pytest.raises(PilotError, match="Choose the required value"):
+        runner.run(item.run_id)
+
+
+def test_given_changed_prd_when_autonomous_then_requires_a_linked_spec_decision(runner):
+    runner.agent = agent_writing({
+        "src/app.py": "VALUE = 2\n",
+        "specs/feature/prd.md": "# Changed requirement\n\nSet VALUE to 3.\n",
+    })
+    item = runner.enqueue(
+        "specs/feature/prd.md", allowed_paths="src/**", test_command=PASS,
+        mode="autonomous", auto_repair=True,
+    )
+    with pytest.raises(PilotError, match="approved specification"):
+        runner.run(item.run_id)
+    state = runner.ledger(item).restore()
+    assert state.blockers[-1].kind == "decision_required"
+    assert "apply_proposal" in state.blockers[-1].options
+    assert "candidate" not in state.checkpoints and "repair_source" not in state.checkpoints
+    assert runner.backlog.replacement(item.run_id) is None
+
+
+def test_given_unknown_usage_when_auto_repair_enabled_then_no_attempt_is_spawned(runner):
+    item = runner.enqueue(
+        "specs/feature/prd.md", allowed_paths="src/**", test_command=PASS,
+        mode="autonomous", auto_repair=True,
+    )
+    block_usage(runner, item)
+    with pytest.raises(BudgetLimitError):
+        runner.run(item.run_id)
+    state = runner.ledger(item).restore()
+    assert state.blockers[-1].kind == "unknown_usage"
+    assert state.blockers[-1].options == ("reconcile", "reject")
+    assert not state.decisions and runner.backlog.replacement(item.run_id) is None
+
+
+def test_given_failed_validation_when_resumed_without_a_decision_then_evidence_is_unchanged(runner):
+    item = runner.enqueue(
+        "specs/feature/prd.md", allowed_paths="src/**",
+        test_command=f'{sys.executable} -c "raise SystemExit(1)"',
+        mode="human",
+    )
+    with pytest.raises(PilotError, match="failed"):
+        runner.run(item.run_id)
+    patch = runner.patch_path(item.run_id).read_bytes()
+    validation = (runner.workspace(item.run_id) / "validation.txt").read_bytes()
+    calls = len(runner.agent.calls)
+    with pytest.raises(PilotError, match="failed"):
+        runner.run(item.run_id)
+    assert len(runner.agent.calls) == calls
+    assert runner.patch_path(item.run_id).read_bytes() == patch
+    assert (runner.workspace(item.run_id) / "validation.txt").read_bytes() == validation
+    assert runner.ledger(item).restore().blockers[-1].status == "open"
+
+
+def test_given_pending_revision_when_replacement_exists_then_resume_is_idempotent(runner):
+    item = queue(runner)
+    ledger = runner.ledger(item)
+    ledger.record_blocker(
+        identifier="B-pending", kind="decision_required", stage="Spec",
+        reason="Specify VALUE.", options=("revise", "reject"),
+    )
+    revised = "# Feature\n\nVALUE must equal 3.\n"
+    ledger.record_checkpoint("decision_input:D-pending", revised)
+    ledger.record_decision(
+        identifier="D-pending", blocker="B-pending", action="revise",
+        actor="local-operator", reason="Resolve the required value.", policy="human-v1",
+        budget={"premium_requests": 0.0, "runtime_seconds": 0.0},
+    )
+    child = runner._revise_request(item, revised)
+    with pytest.raises(PilotError, match="pending reconciliation"):
+        runner.run(child.run_id)
+    assert runner.resume_decision(item.run_id, "D-pending") == child.run_id
+    assert len(runner.backlog.list(item.repo, item.lane)) == 2
+    assert ledger.restore().blockers[-1].status == "resolved"
+    with pytest.raises(PilotError, match="already been reconciled"):
+        runner.resume_decision(item.run_id, "D-pending")
+
+
+def test_given_failed_review_when_approve_is_requested_then_refuses_override(runner):
+    async def review(workspace, prompt, budget):
+        return "AC-001 requires changes.\nVERDICT: Iterate"
+
+    runner.agent_factory = lambda request, role: (
+        agent_writing({"src/app.py": "VALUE = 2\n"})
+        if role == "implement" else review
+    )
+    item = queue(runner)
+    with pytest.raises(PilotError):
+        runner.run(item.run_id)
+    block = runner.ledger(item).restore().blockers[-1]
+    with pytest.raises(PilotError, match="option"):
+        runner.decide_blocker(item.run_id, block.identifier, "approve", reason="Ship anyway.")
+    assert not runner.ledger(item).restore().approvals
+
+
+def test_given_unchanged_auto_repairs_when_progress_stops_then_requires_a_spec_decision(runner):
+    calls = []
+
+    async def implement(workspace, prompt, budget):
+        calls.append(workspace)
+        (workspace / "src/app.py").write_text("VALUE = 2\n")
+        return "Implemented."
+
+    async def review(workspace, prompt, budget):
+        return "AC-001 is not satisfied.\nVERDICT: Iterate"
+
+    runner.agent_factory = lambda request, role: implement if role == "implement" else review
+    item = runner.enqueue(
+        "specs/feature/prd.md", allowed_paths="src/**", test_command=PASS,
+        mode="autonomous", auto_repair=True,
+    )
+    with pytest.raises(PilotError, match="review"):
+        runner.run(item.run_id)
+    latest = runner.backlog.get(runner.active_run_id)
+    block = runner.ledger(latest).restore().blockers[-1]
+    assert len(calls) == 3 and block.kind == "repair_escalation"
+    assert block.options == ("revise", "reject") and block.recommended == "revise"
+    runner.repo.create_pull.assert_not_called()
+
+
+def test_given_pending_rejection_when_cancelled_then_resume_only_closes_the_audit(runner):
+    item = queue(runner)
+    ledger = runner.ledger(item)
+    ledger.record_blocker(
+        identifier="B-reject", kind="decision_required", stage="Spec",
+        reason="Wrong scope.", options=("reject",),
+    )
+    ledger.record_decision(
+        identifier="D-reject", blocker="B-reject", action="reject",
+        actor="local-operator", reason="Out of scope.", policy="human-v1",
+        budget={"premium_requests": 0.0, "runtime_seconds": 0.0},
+    )
+    cancel_spec_run(runner.backlog, item.repo, item.base, item.run_id)
+    assert runner.resume_decision(item.run_id, "D-reject") is None
+    assert ledger.restore().blockers[-1].status == "rejected"
+    assert ledger.restore().decisions[-1].outcome == "completed"
+    runner.repo.create_pull.assert_not_called()
+
+
 def test_given_pending_task_when_reviewing_then_controller_checks_are_not_review_blockers(runner):
     item = queue(runner)
     prompt = spec_run.build_review_prompt(item, spec_run.SpecRequest.load(item.text), "diff")
@@ -841,6 +1097,7 @@ def test_file_gate_names_every_oversized_or_irregular_file_and_saves_the_block(r
         runner.run(item.run_id)
 
     message = str(raised.value)
+    assert "retry" not in runner.ledger(item).restore().blockers[-1].options
     assert "2 changed files cannot be published under the 1 MiB file size limit" in message
     assert "src/model.glb is 1.0 MiB" in message and "src/link is a symlink" in message
     check = dict(runner.ledger(item).restore().file_check)
@@ -868,6 +1125,62 @@ def test_raised_file_limit_rechecks_saved_work_without_calling_the_agent_again(r
     snapshot = runner.ledger(item).restore()
     assert len(runner.agent.calls) == 1 and snapshot.iteration_count == 1
     assert snapshot.file_check["files"] == [] and "approval_pending" in snapshot.checkpoints
+    assert all(b.status == "resolved" for b in snapshot.blockers if b.kind == "file_limits")
+    raised_limit = next(d for d in snapshot.decisions if d.action == "raise_file_limit")
+    assert raised_limit.outcome == "completed" and "1 to 10 MiB" in raised_limit.reason
+
+
+@pytest.mark.parametrize("method", ["record_decision_outcome", "resolve_blocker"])
+def test_given_successful_file_recheck_when_interrupted_then_resume_reconciles_once(
+    runner, monkeypatch, method
+):
+    runner.agent = agent_writing({"src/app.py": "VALUE = 2\n", "src/model.glb": "x" * (1024 * 1024 + 1)})
+    item = queue(runner)
+    with pytest.raises(spec_run.FileSizeError):
+        runner.run(item.run_id)
+    runner.budget = BudgetConfig(max_issues=0, max_pull_requests=1, max_file_mib=10)
+
+    def interrupt(*args, **kwargs):
+        raise SystemExit("Controller interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(spec_run.RunLedger, method, interrupt)
+        with pytest.raises(SystemExit, match="Controller interrupted"):
+            runner.run(item.run_id)
+    assert runner.ledger(item).restore().file_check["files"] == []
+    assert runner.run(item.run_id) is None
+    state = runner.ledger(item).restore()
+    decisions = [d for d in state.decisions if d.action == "raise_file_limit"]
+    assert len(decisions) == 1 and decisions[0].outcome == "completed"
+    assert all(b.status == "resolved" for b in state.blockers if b.kind == "file_limits")
+    assert len(runner.agent.calls) == 1 and state.iteration_count == 1
+
+
+def test_given_pending_file_limit_when_owner_changes_it_then_records_a_new_authorization(
+    runner, monkeypatch
+):
+    runner.agent = agent_writing({"src/app.py": "VALUE = 2\n", "src/model.glb": "x" * (1024 * 1024 + 1)})
+    item = queue(runner)
+    with pytest.raises(spec_run.FileSizeError):
+        runner.run(item.run_id)
+    runner.budget = BudgetConfig(max_issues=0, max_pull_requests=1, max_file_mib=2)
+
+    def interrupt(*args, **kwargs):
+        raise SystemExit("Controller interrupted before recheck")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runner, "_candidate", interrupt)
+        with pytest.raises(SystemExit, match="before recheck"):
+            runner.run(item.run_id)
+    runner.budget = BudgetConfig(max_issues=0, max_pull_requests=1, max_file_mib=4)
+    assert runner.run(item.run_id) is None
+    state = runner.ledger(item).restore()
+    decisions = [d for d in state.decisions if d.action == "raise_file_limit"]
+    assert len(decisions) == 2 and decisions[0].outcome == "failed"
+    assert decisions[1].outcome == "completed" and "1 to 4 MiB" in decisions[1].reason
+    assert state.checkpoints[f"file_limit_input:{decisions[0].identifier}"] == str(2 * 1024 * 1024)
+    assert state.checkpoints[f"file_limit_input:{decisions[1].identifier}"] == str(4 * 1024 * 1024)
+    assert len(runner.agent.calls) == 1
 
 
 def test_run_blocked_before_file_checks_were_recorded_reuses_its_saved_work(runner):
@@ -877,8 +1190,12 @@ def test_run_blocked_before_file_checks_were_recorded_reuses_its_saved_work(runn
         runner.run(item.run_id)
     ledger_path = runner.ledger(item).path
     lines = ledger_path.read_text(encoding="utf-8").splitlines()
+    records = [json.loads(line) for line in lines if '"file_check"' not in line]
+    records = [record for record in records if record["event_type"] != "blocker"]
+    for sequence, record in enumerate(records, 1):
+        record["sequence"] = sequence
     ledger_path.write_text(
-        "".join(line + "\n" for line in lines if '"file_check"' not in line), encoding="utf-8"
+        "".join(json.dumps(record) + "\n" for record in records), encoding="utf-8"
     )
     attempt = runner.backlog.start_dashboard_attempt(item.run_id, quota=1, minutes=1, premium=1)
     runner.backlog.finish_dashboard_attempt(
@@ -1030,7 +1347,8 @@ def test_spec_validation_exhausted_runtime_blocks_candidate(
     assert validation_calls == ([] if exhausted_before_validation else [40])
     checkpoints = runner.ledger(item).restore().checkpoints
     assert "candidate" not in checkpoints and "approval_pending" not in checkpoints
-    assert not runner.patch_path(item.run_id).exists()
+    assert runner.patch_path(item.run_id).exists()
+    assert "repair_source" not in checkpoints
     assert not (runner.workspace(item.run_id) / "validation.txt").exists()
     runner.repo.create_pull.assert_not_called()
 
@@ -1482,6 +1800,25 @@ def test_complete_review_passing_ci_and_separate_human_approval_merge_once(runne
     assert "Auto-review by `dah-reviewer`: Complete" in body and "gpt-5" in body
     assert runner.run(item.run_id) == 9
     assert pull.merge.call_count == 1
+
+
+def test_given_pending_merge_denial_when_already_recorded_then_resume_does_not_repeat_it(runner):
+    item, pull, _ = merging(runner)
+    approve_candidate(runner, item)
+    assert runner.run(item.run_id) == 9
+    ledger = runner.ledger(item)
+    state = ledger.restore()
+    block = state.blockers[-1]
+    ledger.record_decision(
+        identifier="D-deny", blocker=block.identifier, action="deny_merge",
+        actor="local-operator", reason="Further review is needed.", policy="human-v1",
+        tree=block.tree, evidence=block.evidence, budget=runner._decision_budget(item),
+    )
+    ledger.record_approval(action=spec_run.MERGE_APPROVAL, approved=False, actor="local-operator")
+    assert runner.resume_decision(item.run_id, "D-deny") is None
+    assert ledger.restore().blockers[-1].status == "rejected"
+    assert ledger.restore().decisions[-1].outcome == "completed"
+    pull.merge.assert_not_called()
 
 
 def test_iterate_review_blocks_publication_and_deduplicates_follow_up(runner):
