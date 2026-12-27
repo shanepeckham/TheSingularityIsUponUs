@@ -58,6 +58,77 @@ def operator(tmp_path):
             dashboard.worker.shutdown()
 
 
+@pytest.mark.parametrize("choice", ["revise", "reject", "approve"])
+def test_given_spec_blocker_when_operator_decides_then_audits_and_preserves_inputs(
+    operator, monkeypatch, choice
+):
+    dashboard, request = operator
+    original = "# Feature\n\n- AC-001: Specify VALUE.\n"
+    item = dashboard.backlog.enqueue(
+        dashboard.repo, json.dumps({
+            "spec": original, "allowed_paths": ["src/**"], "test_command": ["pytest"],
+            "auto_review": True,
+        }), lane=SPEC_LANE, path="specs/feature/prd.md",
+        base=dashboard.base, base_sha="a" * 40,
+    )
+    ledger = RunLedger(item.run_id, directory=dashboard.backlog.directory)
+    ledger.record_blocker(
+        identifier="B-spec", kind="decision_required", stage="Spec",
+        reason="AC-001 leaves VALUE unspecified.", requirements=("AC-001",),
+        options=("revise", "reject"), recommended="revise", evidence=("agent_summary",),
+    )
+    dashboard.backlog.save_dashboard_limits(
+        item.run_id, quota=1, minutes=7, premium=12, file_mib=1,
+    )
+    repo = Mock(full_name=dashboard.repo)
+    repo.get_branch.return_value.commit.sha = item.base_sha
+
+    @contextmanager
+    def spec_runner(budget=None):
+        yield SpecRun(dashboard.source, dashboard.backlog, repo, dashboard.base, budget or BudgetConfig())
+
+    monkeypatch.setattr(dashboard, "spec_runner", spec_runner)
+    monkeypatch.setattr(dashboard, "schedule", Mock())
+    run = json.loads(request(f"/api/runs/{item.run_id}")[1])
+    assert run["decision_card"]["options"] == ["revise", "reject"]
+    assert run["decision_card"]["reason"] == "AC-001 leaves VALUE unspecified."
+    exported = json.loads(request(f"/api/runs/{item.run_id}/artifacts/decisions")[1])
+    assert original in exported["text"] and "B-spec" in exported["text"]
+    assert exported["immutable_source"] and "<h2>Controller decision audit</h2>" in exported["rendered"]
+    fields = {
+        "csrf": dashboard.token, "run_id": item.run_id, "blocker": "B-spec",
+        "choice": choice, "reason": "Specify the required value.", "spec": "# Feature\n\nVALUE is 3.\n",
+    }
+    assert request("/api/spec/blocker", {**fields, "csrf": "wrong"})[0] == 403
+    status, body, _ = request("/api/spec/blocker", fields)
+    assert dashboard.backlog.get(item.run_id).text == item.text
+    assert json.loads(request(f"/api/runs/{item.run_id}/artifacts/input")[1])["text"] == original
+    if choice == "approve":
+        assert status == 400 and "option" in body
+        assert not ledger.restore().decisions
+        dashboard.schedule.assert_not_called()
+        return
+    assert status == 200
+    state = ledger.restore()
+    assert state.decisions[-1].reason == fields["reason"]
+    assert state.decisions[-1].outcome == "completed"
+    if choice == "reject":
+        assert dashboard.backlog.get(item.run_id).state == "cancelled"
+        assert state.blockers[-1].status == "rejected"
+        dashboard.schedule.assert_not_called()
+    else:
+        child = dashboard.backlog.replacement(item.run_id)
+        assert json.loads(body)["id"] == child.run_id
+        assert json.loads(child.text)["spec"] == fields["spec"]
+        assert not RunLedger(child.run_id, directory=dashboard.backlog.directory).restore().approvals
+        dashboard.schedule.assert_called_once_with(child.run_id, SPEC_LANE, {
+            "quota": "1", "minutes": "7", "premium": "12", "file_mib": "1",
+        })
+        overview = json.loads(request("/api/overview")[1])
+        assert len(overview["logical_runs"]) == 1 and len(overview["runs"]) == 2
+        assert overview["logical_runs"][0]["logical_id"] == item.run_id
+
+
 def test_onboarding_route_reports_latest_loop_and_target_rollups(tmp_path, operator):
     from release_flow.onboarding import loop_ledger_id, main
 
@@ -554,6 +625,7 @@ def test_given_saved_artifacts_when_opening_run_then_each_has_its_timeline_stage
     run = json.loads(request(route)[1])
     stages = {artifact["id"]: artifact.get("stage") for artifact in run["artifacts"]}
     assert stages == {
+        "decisions": "Spec",
         "prompt": None,
         "spec": "Spec",
         "research": "Research",

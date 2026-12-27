@@ -86,6 +86,8 @@ button:hover:not(:disabled), .button:hover { border-color: var(--accent); }
 .danger { color: var(--red); }
 button:disabled { opacity: .6; cursor: not-allowed; }
 .form-stack { display: grid; gap: .8rem; }
+.decision-card { border: 2px solid var(--amber); border-left-width: .4rem; padding: 1rem; border-radius: .4rem; margin: .6rem 0; background: var(--inset); }
+.decision-reason { white-space: pre-wrap; overflow-wrap: anywhere; }
 label { min-width: 0; display: block; font-weight: 550; }
 input:not([type=checkbox]), select, textarea {
   display: block; width: 100%; margin-top: .22rem; padding: .43rem .55rem; border-radius: .35rem;

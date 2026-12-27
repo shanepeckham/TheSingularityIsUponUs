@@ -8,11 +8,11 @@ import os
 import re
 import sqlite3
 import threading
-from contextlib import closing
-from dataclasses import dataclass, field
+from contextlib import closing, contextmanager
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Mapping
+from typing import Iterator, Mapping, cast
 
 SCHEMA_VERSION = 1
 _RUN_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z")
@@ -38,6 +38,10 @@ _EVENT_TYPES = {
     "spec_activity",
     "onboarding",
     "file_check",
+    "blocker",
+    "decision",
+    "decision_outcome",
+    "blocker_resolved",
 }
 BUDGET_LIMIT_FIELDS = frozenset(
     {
@@ -74,6 +78,44 @@ class OnboardingRecord:
     cycle: int
     items: tuple[str, ...]
     invocation: str = ""
+
+
+@dataclass(frozen=True)
+class BlockerRecord:
+    """A durable record of a condition requiring an explicit resolution."""
+
+    identifier: str
+    kind: str
+    stage: str
+    reason: str
+    requirements: tuple[str, ...]
+    evidence: tuple[str, ...]
+    options: tuple[str, ...]
+    recommended: str
+    tree: str
+    status: str = "open"
+    timestamp: str = ""
+    sequence: int = 0
+
+
+@dataclass(frozen=True)
+class DecisionRecord:
+    """A durable, write-ahead record of an action selected for a blocker."""
+
+    identifier: str
+    blocker: str
+    action: str
+    actor: str
+    reason: str
+    policy: str
+    tree: str
+    evidence: tuple[str, ...]
+    budget: dict[str, float]
+    outcome: str = "pending"
+    result: str = ""
+    timestamp: str = ""
+    sequence: int = 0
+    completed_at: str = ""
 
 
 @dataclass(frozen=True)
@@ -124,6 +166,8 @@ class LedgerSnapshot:
     pull_request_ids: tuple[str, ...] = ()
     pending_publications: tuple[PublicationReservation, ...] = ()
     approvals: tuple[ApprovalRecord, ...] = ()
+    blockers: tuple[BlockerRecord, ...] = ()
+    decisions: tuple[DecisionRecord, ...] = ()
     harness_loads: tuple[HarnessLoadRecord, ...] = ()
     pending_reservations: tuple[CallReservation, ...] = ()
     usage_unknown: bool = False
@@ -181,15 +225,19 @@ class RunLedger:
 
         self.run_id = run_id
         self.path = Path(directory) / f"{run_id}.jsonl"
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._events_locked = False
         self._write_failed = False
-        self._events = self._read_events()
+        self._events: list[_LedgerEvent] = []
+        if self.path.exists():
+            with self._lifecycle_lock():
+                pass
 
     def record_budget_limits(self, limits: Mapping[str, int]) -> None:
         """Record effective limits on start or when configuration changes on resume."""
         payload: dict[str, object] = dict(limits)
         _validate_payload("budget_limits", payload, self.path, len(self._events) + 1)
-        with self._lock:
+        with self._lifecycle_lock():
             previous = next(
                 (event for event in reversed(self._events) if event.event_type == "budget_limits"),
                 None,
@@ -259,7 +307,7 @@ class RunLedger:
         _validate_usage_values(premium_requests, agent_calls, runtime_seconds)
         reservation_id = reservation_id.strip()
 
-        with self._lock:
+        with self._lifecycle_lock():
             if any(
                 event.event_type == "reservation"
                 and event.payload["reservation_id"] == reservation_id
@@ -327,7 +375,7 @@ class RunLedger:
         """Append operator-verified spend without counting the call or runtime twice."""
         _validate_nonnegative_number_value("premium_requests", premium_requests)
         _validate_nonempty_text("evidence", evidence)
-        with self._lock:
+        with self._lifecycle_lock():
             if reservation_id not in self.restore().unknown_usage_reasons:
                 raise ValueError("This call has no unresolved usage to verify.")
             self._append_locked(
@@ -348,7 +396,7 @@ class RunLedger:
         _validate_publication_action(action)
         _validate_nonempty_text("reservation_id", reservation_id)
         reservation_id = reservation_id.strip()
-        with self._lock:
+        with self._lifecycle_lock():
             if any(
                 event.event_type == "publication_reserved"
                 and event.payload["reservation_id"] == reservation_id
@@ -369,7 +417,7 @@ class RunLedger:
         _validate_nonempty_text("identifier", identifier)
         reservation_id = reservation_id.strip()
         identifier = identifier.strip()
-        with self._lock:
+        with self._lifecycle_lock():
             self._ensure_pending_publication(action, reservation_id)
             identifier_event = "issue_created" if action == "issue" else "pull_request_created"
             if any(
@@ -399,7 +447,7 @@ class RunLedger:
         _validate_nonempty_text("reservation_id", reservation_id)
         _validate_nonempty_text("reason", reason)
         reservation_id = reservation_id.strip()
-        with self._lock:
+        with self._lifecycle_lock():
             self._ensure_pending_publication(action, reservation_id)
             self._append_locked(
                 "publication_released",
@@ -450,10 +498,178 @@ class RunLedger:
             {"action": action.strip(), "approved": approved, "actor": actor.strip()},
         )
 
+    def record_blocker(
+        self,
+        *,
+        identifier: str,
+        kind: str,
+        stage: str,
+        reason: str,
+        requirements: tuple[str, ...] = (),
+        evidence: tuple[str, ...] = (),
+        options: tuple[str, ...] = (),
+        recommended: str = "",
+        tree: str = "",
+    ) -> BlockerRecord:
+        """Durably record a blocker before requesting or taking a resolution action."""
+        payload = _blocker_payload(
+            identifier=identifier,
+            kind=kind,
+            stage=stage,
+            reason=reason,
+            requirements=requirements,
+            evidence=evidence,
+            options=options,
+            recommended=recommended,
+            tree=tree,
+        )
+        _validate_payload("blocker", payload, self.path, len(self._events) + 1)
+        with self._lifecycle_lock():
+            blockers, _ = _project_lifecycle(self._events, self.path)
+            existing = blockers.get(identifier.strip())
+            if existing is not None:
+                previous = next(
+                    event.payload
+                    for event in self._events
+                    if event.event_type == "blocker"
+                    and event.payload["identifier"] == identifier.strip()
+                )
+                if previous == payload:
+                    return existing
+                raise ValueError(f"blocker identifier already recorded with different data: {identifier}")
+            self._append_locked("blocker", payload)
+            event = self._events[-1]
+            return _blocker_record(event)
+
+    def record_decision(
+        self,
+        *,
+        identifier: str,
+        blocker: str = "",
+        action: str,
+        actor: str,
+        reason: str,
+        policy: str,
+        tree: str = "",
+        evidence: tuple[str, ...] = (),
+        budget: dict[str, float],
+    ) -> DecisionRecord:
+        """Durably record a selected action before it is performed."""
+        payload = _decision_payload(
+            identifier=identifier,
+            blocker=blocker,
+            action=action,
+            actor=actor,
+            reason=reason,
+            policy=policy,
+            tree=tree,
+            evidence=evidence,
+            budget=budget,
+        )
+        _validate_payload("decision", payload, self.path, len(self._events) + 1)
+        with self._lifecycle_lock():
+            blockers, decisions = _project_lifecycle(self._events, self.path)
+            existing = decisions.get(identifier.strip())
+            if existing is not None:
+                previous = next(
+                    event.payload
+                    for event in self._events
+                    if event.event_type == "decision"
+                    and event.payload["identifier"] == identifier.strip()
+                )
+                if previous == payload:
+                    return existing
+                raise ValueError(f"decision identifier already recorded with different data: {identifier}")
+            _validate_decision_reference(payload, blockers)
+            if payload["blocker"] and any(
+                decision.blocker == payload["blocker"] and decision.outcome == "pending"
+                for decision in decisions.values()
+            ):
+                raise ValueError(f"blocker already has a pending decision: {blocker}")
+            self._append_locked("decision", payload)
+            return _decision_record(self._events[-1])
+
+    def record_decision_outcome(self, identifier: str, *, outcome: str, result: str) -> None:
+        """Persist the terminal outcome of a previously recorded decision."""
+        if not isinstance(outcome, str) or outcome not in {"completed", "failed"}:
+            raise ValueError("outcome must be 'completed' or 'failed'")
+        if not isinstance(identifier, str) or not identifier.strip():
+            raise ValueError("identifier must be non-empty text")
+        if not isinstance(result, str):
+            raise ValueError("result must be text")
+        with self._lifecycle_lock():
+            _, decisions = _project_lifecycle(self._events, self.path)
+            decision = decisions.get(identifier.strip())
+            if decision is None:
+                raise ValueError(f"unknown decision: {identifier}")
+            if decision.outcome != "pending":
+                if decision.outcome == outcome and decision.result == result:
+                    return
+                raise ValueError(f"decision already has a conflicting terminal outcome: {identifier}")
+            self._append_locked(
+                "decision_outcome",
+                {"identifier": identifier.strip(), "outcome": outcome, "result": result},
+            )
+
+    def resolve_blocker(self, identifier: str, *, status: str = "resolved") -> None:
+        """Resolve or reject an open blocker after its decisions have completed."""
+        if not isinstance(status, str) or status not in {"resolved", "rejected"}:
+            raise ValueError("status must be 'resolved' or 'rejected'")
+        if not isinstance(identifier, str) or not identifier.strip():
+            raise ValueError("identifier must be non-empty text")
+        with self._lifecycle_lock():
+            blockers, decisions = _project_lifecycle(self._events, self.path)
+            blocker = blockers.get(identifier.strip())
+            if blocker is None:
+                raise ValueError(f"unknown blocker: {identifier}")
+            if blocker.status != "open":
+                if blocker.status == status:
+                    return
+                raise ValueError(f"blocker already has a conflicting terminal status: {identifier}")
+            if any(
+                decision.blocker == identifier.strip() and decision.outcome == "pending"
+                for decision in decisions.values()
+            ):
+                raise ValueError(f"blocker has pending decisions: {identifier}")
+            self._append_locked(
+                "blocker_resolved", {"identifier": identifier.strip(), "status": status}
+            )
+
+    @contextmanager
+    def _lifecycle_lock(self) -> Iterator[None]:
+        """Refresh state and serialize every read/check/append across writers."""
+        with self._lock:
+            if self._events_locked:
+                yield
+                return
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with self.path.open("a", encoding="utf-8") as lock_file:
+                if os.name == "nt":
+                    import msvcrt
+
+                    # Keep the byte-range lock outside the append region.
+                    lock_file.seek(1 << 60)
+                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)  # type: ignore[attr-defined]
+                else:
+                    import fcntl
+
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+                try:
+                    self._events = self._read_events()
+                    self._events_locked = True
+                    yield
+                finally:
+                    self._events_locked = False
+                    if os.name == "nt":
+                        lock_file.seek(1 << 60)
+                        msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
+                    else:
+                        fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
     def record_spec_activity(self, kind: str, label: str) -> None:
         """Record a change in display metadata, not SDK message or tool content."""
         label = " ".join(label.split())[:160]
-        with self._lock:
+        with self._lifecycle_lock():
             if self.restore().spec_activity.get(kind) != label:
                 self._append_locked("spec_activity", {"kind": kind, "label": label})
 
@@ -469,7 +685,7 @@ class RunLedger:
         _validate_payload("onboarding", payload, self.path, 0)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         # A target's ledger can also be written by a separate read-only assessment.
-        with self._lock, closing(
+        with self._lifecycle_lock(), closing(
             sqlite3.connect(self.path.parent / "onboarding-ledger-lock.sqlite3")
         ) as lock, lock:
             lock.execute("BEGIN IMMEDIATE")
@@ -480,7 +696,7 @@ class RunLedger:
         """Persist immutable recovery evidence before acting on it."""
         _validate_nonempty_text("checkpoint name", name)
         _validate_nonempty_text("checkpoint value", value)
-        with self._lock:
+        with self._lifecycle_lock():
             existing = self.restore().checkpoints.get(name)
             if existing is None:
                 self._append_locked("checkpoint", {"name": name, "value": value})
@@ -489,7 +705,7 @@ class RunLedger:
 
     def record_pr_attempt_not_sent(self, reservation_id: str) -> None:
         """Close a write-ahead PR marker only when the request was never invoked."""
-        with self._lock:
+        with self._lifecycle_lock():
             if self.restore().checkpoints.get("pr_attempted") != reservation_id:
                 raise ValueError("No matching PR attempt to mark as not sent")
             self._append_locked("pr_attempt_not_sent", {"reservation_id": reservation_id})
@@ -532,6 +748,11 @@ class RunLedger:
 
     def restore(self) -> LedgerSnapshot:
         """Aggregate persisted events into state suitable for resuming a run."""
+        with self._lifecycle_lock():
+            return self._restore_locked()
+
+    def _restore_locked(self) -> LedgerSnapshot:
+        blockers, decisions = _project_lifecycle(self._events, self.path)
         premium_requests = 0.0
         agent_calls = 0
         runtime_seconds = 0.0
@@ -692,6 +913,8 @@ class RunLedger:
             pull_request_ids=tuple(pull_request_ids),
             pending_publications=tuple(pending_publications.values()),
             approvals=tuple(approvals),
+            blockers=tuple(blockers.values()),
+            decisions=tuple(decisions.values()),
             harness_loads=tuple(harness_loads),
             pending_reservations=tuple(pending_reservations.values()),
             usage_unknown=bool(unknown_usage_reasons),
@@ -761,7 +984,7 @@ class RunLedger:
     ) -> None:
         _validate_nonempty_text("reservation_id", reservation_id)
         payload["reservation_id"] = reservation_id.strip()
-        with self._lock:
+        with self._lifecycle_lock():
             pending_ids = {
                 event.payload["reservation_id"]
                 for event in self._events
@@ -779,7 +1002,7 @@ class RunLedger:
         _validate_nonempty_text("identifier", identifier)
         value = identifier.strip()
         action = "issue" if event_type == "issue_created" else "pull_request"
-        with self._lock:
+        with self._lifecycle_lock():
             if any(
                 (event.event_type == event_type and event.payload["identifier"] == value)
                 or (
@@ -793,7 +1016,7 @@ class RunLedger:
             self._append_locked(event_type, {"identifier": value})
 
     def _append(self, event_type: str, payload: dict[str, object]) -> None:
-        with self._lock:
+        with self._lifecycle_lock():
             self._append_locked(event_type, payload)
 
     def _append_locked(self, event_type: str, payload: dict[str, object]) -> None:
@@ -943,6 +1166,30 @@ def _validate_payload(
         "spec_activity": {"kind", "label"},
         "onboarding": {"stage", "cycle", "items"},
         "file_check": {"tree", "limit", "files"},
+        "blocker": {
+            "identifier",
+            "kind",
+            "stage",
+            "reason",
+            "requirements",
+            "evidence",
+            "options",
+            "recommended",
+            "tree",
+        },
+        "decision": {
+            "identifier",
+            "blocker",
+            "action",
+            "actor",
+            "reason",
+            "policy",
+            "tree",
+            "evidence",
+            "budget",
+        },
+        "decision_outcome": {"identifier", "outcome", "result"},
+        "blocker_resolved": {"identifier", "status"},
     }[event_type]
     if event_type == "onboarding" and "invocation" in payload:
         expected_fields = expected_fields | {"invocation"}
@@ -1044,6 +1291,278 @@ def _validate_payload(
         not _is_nonempty_text(payload["plugin_path"]) or not _is_nonempty_text(payload["reason"])
     ):
         raise LedgerCorruptionError(f"{path}:{sequence}: invalid Harness failure values")
+    elif event_type == "blocker" and not _is_blocker_payload(payload):
+        raise LedgerCorruptionError(f"{path}:{sequence}: invalid blocker values")
+    elif event_type == "decision" and not _is_decision_payload(payload):
+        raise LedgerCorruptionError(f"{path}:{sequence}: invalid decision values")
+    elif event_type == "decision_outcome" and (
+        not _is_nonempty_text(payload["identifier"])
+        or not isinstance(payload["outcome"], str)
+        or payload["outcome"] not in {"completed", "failed"}
+        or not isinstance(payload["result"], str)
+    ):
+        raise LedgerCorruptionError(f"{path}:{sequence}: invalid decision outcome values")
+    elif event_type == "blocker_resolved" and (
+        not _is_nonempty_text(payload["identifier"])
+        or not isinstance(payload["status"], str)
+        or payload["status"] not in {"resolved", "rejected"}
+    ):
+        raise LedgerCorruptionError(f"{path}:{sequence}: invalid blocker resolution values")
+
+
+_DECISION_BUDGET_FIELDS = frozenset({"premium_requests", "runtime_seconds"})
+_TREE_PATTERN = re.compile(r"[0-9a-fA-F]{40}\Z")
+
+
+def _blocker_payload(
+    *,
+    identifier: str,
+    kind: str,
+    stage: str,
+    reason: str,
+    requirements: tuple[str, ...],
+    evidence: tuple[str, ...],
+    options: tuple[str, ...],
+    recommended: str,
+    tree: str,
+) -> dict[str, object]:
+    text_fields = {
+        "identifier": identifier,
+        "kind": kind,
+        "stage": stage,
+        "reason": reason,
+    }
+    for name, value in text_fields.items():
+        _validate_nonempty_text(name, value)
+    if not isinstance(recommended, str):
+        raise ValueError("recommended must be text")
+    if not isinstance(tree, str) or (tree and not _TREE_PATTERN.fullmatch(tree)):
+        raise ValueError("tree must be empty or a 40-character hexadecimal object ID")
+    for name, values in (
+        ("requirements", requirements),
+        ("evidence", evidence),
+        ("options", options),
+    ):
+        if not isinstance(values, (tuple, list)) or not all(_is_nonempty_text(item) for item in values):
+            raise ValueError(f"{name} must contain only non-empty text")
+    clean_options = [item.strip() for item in options]
+    if len(clean_options) != len(set(clean_options)):
+        raise ValueError("options must not contain duplicates")
+    if recommended.strip() and recommended.strip() not in clean_options:
+        raise ValueError("recommended must be one of options")
+    return {
+        "identifier": identifier.strip(),
+        "kind": kind.strip(),
+        "stage": stage.strip(),
+        "reason": reason.strip(),
+        "requirements": [item.strip() for item in requirements],
+        "evidence": [item.strip() for item in evidence],
+        "options": clean_options,
+        "recommended": recommended.strip(),
+        "tree": tree,
+    }
+
+
+def _decision_payload(
+    *,
+    identifier: str,
+    blocker: str,
+    action: str,
+    actor: str,
+    reason: str,
+    policy: str,
+    tree: str,
+    evidence: tuple[str, ...],
+    budget: dict[str, float],
+) -> dict[str, object]:
+    for name, value in (
+        ("identifier", identifier),
+        ("action", action),
+        ("actor", actor),
+        ("reason", reason),
+        ("policy", policy),
+    ):
+        _validate_nonempty_text(name, value)
+    if not isinstance(blocker, str):
+        raise ValueError("blocker must be text")
+    if not isinstance(tree, str) or (tree and not _TREE_PATTERN.fullmatch(tree)):
+        raise ValueError("tree must be empty or a 40-character hexadecimal object ID")
+    if not isinstance(evidence, (tuple, list)) or not all(_is_nonempty_text(item) for item in evidence):
+        raise ValueError("evidence must contain only non-empty text")
+    if not isinstance(budget, dict) or set(budget) != _DECISION_BUDGET_FIELDS:
+        raise ValueError("budget must contain exactly premium_requests and runtime_seconds")
+    normalized_budget: dict[str, float] = {}
+    for name in sorted(_DECISION_BUDGET_FIELDS):
+        numeric_value = budget[name]
+        if not _is_nonnegative_number(numeric_value):
+            raise ValueError(f"budget.{name} must be a non-negative finite number")
+        normalized_budget[name] = float(numeric_value)
+    return {
+        "identifier": identifier.strip(),
+        "blocker": blocker.strip(),
+        "action": action.strip(),
+        "actor": actor.strip(),
+        "reason": reason.strip(),
+        "policy": policy.strip(),
+        "tree": tree,
+        "evidence": [item.strip() for item in evidence],
+        "budget": normalized_budget,
+    }
+
+
+def _is_text_sequence(value: object) -> bool:
+    return isinstance(value, list) and all(_is_nonempty_text(item) for item in value)
+
+
+def _is_unique_text_sequence(value: object) -> bool:
+    if not _is_text_sequence(value):
+        return False
+    texts = cast(list[str], value)
+    return len(texts) == len(set(texts))
+
+
+def _is_blocker_payload(payload: Mapping[str, object]) -> bool:
+    options = payload["options"]
+    recommended = payload["recommended"]
+    tree = payload["tree"]
+    return (
+        all(_is_nonempty_text(payload[name]) for name in ("identifier", "kind", "stage", "reason"))
+        and _is_text_sequence(payload["requirements"])
+        and _is_text_sequence(payload["evidence"])
+        and _is_unique_text_sequence(options)
+        and isinstance(recommended, str)
+        and (not recommended.strip() or recommended in cast(list[str], options))
+        and isinstance(tree, str)
+        and (not tree or bool(_TREE_PATTERN.fullmatch(tree)))
+    )
+
+
+def _is_decision_payload(payload: Mapping[str, object]) -> bool:
+    budget = payload["budget"]
+    tree = payload["tree"]
+    return (
+        _is_nonempty_text(payload["identifier"])
+        and isinstance(payload["blocker"], str)
+        and _is_nonempty_text(payload["action"])
+        and _is_nonempty_text(payload["actor"])
+        and _is_nonempty_text(payload["reason"])
+        and _is_nonempty_text(payload["policy"])
+        and isinstance(tree, str)
+        and (not tree or bool(_TREE_PATTERN.fullmatch(tree)))
+        and _is_text_sequence(payload["evidence"])
+        and isinstance(budget, dict)
+        and set(budget) == _DECISION_BUDGET_FIELDS
+        and all(_is_nonnegative_number(value) for value in budget.values())
+    )
+
+
+def _blocker_record(event: _LedgerEvent) -> BlockerRecord:
+    payload = event.payload
+    return BlockerRecord(
+        identifier=str(payload["identifier"]),
+        kind=str(payload["kind"]),
+        stage=str(payload["stage"]),
+        reason=str(payload["reason"]),
+        requirements=tuple(payload["requirements"]),  # type: ignore[arg-type]
+        evidence=tuple(payload["evidence"]),  # type: ignore[arg-type]
+        options=tuple(payload["options"]),  # type: ignore[arg-type]
+        recommended=str(payload["recommended"]),
+        tree=str(payload["tree"]),
+        timestamp=event.timestamp,
+        sequence=event.sequence,
+    )
+
+
+def _decision_record(event: _LedgerEvent) -> DecisionRecord:
+    payload = event.payload
+    budget = payload["budget"]
+    if not isinstance(budget, dict):
+        raise LedgerCorruptionError("invalid decision budget")
+    return DecisionRecord(
+        identifier=str(payload["identifier"]),
+        blocker=str(payload["blocker"]),
+        action=str(payload["action"]),
+        actor=str(payload["actor"]),
+        reason=str(payload["reason"]),
+        policy=str(payload["policy"]),
+        tree=str(payload["tree"]),
+        evidence=tuple(payload["evidence"]),  # type: ignore[arg-type]
+        budget={name: float(value) for name, value in budget.items()},
+        timestamp=event.timestamp,
+        sequence=event.sequence,
+    )
+
+
+def _validate_decision_reference(
+    payload: Mapping[str, object],
+    blockers: Mapping[str, BlockerRecord],
+) -> None:
+    blocker_id = str(payload["blocker"])
+    if not blocker_id:
+        return
+    blocker = blockers.get(blocker_id)
+    if blocker is None:
+        raise ValueError(f"decision references unknown blocker: {blocker_id}")
+    if blocker.status != "open":
+        raise ValueError(f"decision references non-open blocker: {blocker_id}")
+    if payload["action"] not in blocker.options:
+        raise ValueError(f"decision action is not an option for blocker: {blocker_id}")
+
+
+def _project_lifecycle(
+    events: list[_LedgerEvent],
+    path: Path,
+) -> tuple[dict[str, BlockerRecord], dict[str, DecisionRecord]]:
+    blockers: dict[str, BlockerRecord] = {}
+    decisions: dict[str, DecisionRecord] = {}
+    for event in events:
+        payload = event.payload
+        if event.event_type == "blocker":
+            blocker_record = _blocker_record(event)
+            if blocker_record.identifier in blockers:
+                raise LedgerCorruptionError(f"{path}: blocker identifier is duplicated")
+            blockers[blocker_record.identifier] = blocker_record
+        elif event.event_type == "decision":
+            decision_record = _decision_record(event)
+            if decision_record.identifier in decisions:
+                raise LedgerCorruptionError(f"{path}: decision identifier is duplicated")
+            try:
+                _validate_decision_reference(payload, blockers)
+            except ValueError as exc:
+                raise LedgerCorruptionError(f"{path}: {exc}") from exc
+            if decision_record.blocker and any(
+                decision.blocker == decision_record.blocker and decision.outcome == "pending"
+                for decision in decisions.values()
+            ):
+                raise LedgerCorruptionError(f"{path}: blocker has overlapping pending decisions")
+            decisions[decision_record.identifier] = decision_record
+        elif event.event_type == "decision_outcome":
+            identifier = str(payload["identifier"])
+            decision = decisions.get(identifier)
+            if decision is None:
+                raise LedgerCorruptionError(f"{path}: outcome references unknown decision")
+            if decision.outcome != "pending":
+                raise LedgerCorruptionError(f"{path}: decision has duplicate terminal outcomes")
+            decisions[identifier] = replace(
+                decision,
+                outcome=str(payload["outcome"]),
+                result=str(payload["result"]),
+                completed_at=event.timestamp,
+            )
+        elif event.event_type == "blocker_resolved":
+            identifier = str(payload["identifier"])
+            blocker = blockers.get(identifier)
+            if blocker is None:
+                raise LedgerCorruptionError(f"{path}: resolution references unknown blocker")
+            if blocker.status != "open":
+                raise LedgerCorruptionError(f"{path}: blocker has duplicate resolutions")
+            if any(
+                decision.blocker == identifier and decision.outcome == "pending"
+                for decision in decisions.values()
+            ):
+                raise LedgerCorruptionError(f"{path}: blocker resolved with pending decisions")
+            blockers[identifier] = replace(blocker, status=str(payload["status"]))
+    return blockers, decisions
 
 
 def _is_nonempty_text_list(value: object) -> bool:

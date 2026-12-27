@@ -49,6 +49,7 @@ publisher. Verify with the locked command used by the GitHub workflow.
 - [ ] T-027 (AC-014, AC-015, AC-016, AC-019, AC-020): Require autonomous locked base validation, record SDK load failures and deduplicated outcome follow-ups, and put newly completed task IDs in candidate commit trailers. Verify: `python3 -m pytest -q`.
 - [x] T-028 (FR-001, FR-002, FR-008, AC-016, AC-021): Recover the tested repair candidate's immutable budget and deadline safeguards; resolve lazy GitHub fields within the deadline and bound SQLite pause checks. Verify: `.venv/bin/python -m pytest -q tests/test_budget.py tests/test_ledger.py tests/test_pilot.py tests/test_core.py`.
 - [x] T-029 (FR-016, FR-018, FR-019, AC-016, AC-018, AC-019): Separate controller publication checks from code review; verify planned trailers locally before publication, bound repair chains and cumulative usage, and expose escalation and repair progress without overriding failed reviews. Verify: `.venv/bin/python -m pytest -q tests/test_spec_run.py tests/test_dashboard.py`.
+- [x] T-030 (FR-016, FR-019, AC-016, AC-018, DEC-015): Record structured blockages and human/policy decisions before execution; display them in the spec with actionable options and an audit appendix; group linked attempts and automatically continue eligible repairs within saved limits. Edits create immutable linked spec revisions; failed tests/reviews, unknown usage, protected paths and merge approvals remain gates. Verify: `.venv/bin/python -m pytest -q tests/test_ledger.py tests/test_spec_run.py tests/test_dashboard.py`.
 
 ## Deferred
 
@@ -66,6 +67,8 @@ publisher. Verify with the locked command used by the GitHub workflow.
 - DEC-012 (owner, 2026-12-16): Unblock the same run only with verified usage. If usage cannot be verified, explicitly re-submit as a linked new run with a new budget.
 - DEC-013 (owner-delegated, 2026-12-26): Stop after three linked repair attempts by default; permit an explicit per-request limit from zero to twenty. Stop earlier after two unchanged product candidates. Repairs share the original request/runtime ceilings; unknown ancestor usage requires reconciliation, not a new allowance.
 - DEC-014 (owner-delegated, 2026-12-26): Code review must not require a not-yet-created publication commit or reject unrelated historical trace gaps. Tasks marked complete mean implementation and tests are complete. The controller independently derives and verifies the intended trailers before creating any GitHub object, then verifies the returned commit message.
+- DEC-015 (owner, 2026-12-26): Implement spec-visible blocker cards with Change, Approve and Reject options, a complete decision audit, and minimal intervention in autonomous mode. Keep existing isolated attempts internally, reuse the append-only ledger, and never approve failing code or mutate a frozen spec. Automatic actions are limited to saved policy; requirement changes remain explicit human decisions.
+- DEC-016 (owner, 2026-12-27): After the disclosed historical DAH gate failures, explicitly requested committing, pushing and opening a PR to close this implementation line. Publish the scoped tested changes with those failures disclosed; leave unrelated specs and historical evidence unchanged. Merge remains human-owned.
 
 ## Risks
 

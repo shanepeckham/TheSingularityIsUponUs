@@ -48,6 +48,7 @@ from .spec_run import (
     list_models,
     list_specs,
     read_transcript,
+    repair_history,
     resolve_spec,
     saved_file_block,
     spec_cancellation_reason,
@@ -362,6 +363,8 @@ _MISSION_ACTIONS = {
     "/spec/resubmit",
     "/spec/repair-review",
     "/spec/cancel",
+    "/spec/blocker",
+    "/spec/resume-decision",
 }
 
 
@@ -453,6 +456,7 @@ class Dashboard:
     def run_spec(self, run_id: str, budget: BudgetConfig) -> str:
         with self.spec_runner(budget) as runner:
             number = runner.run(run_id)
+            run_id = runner.active_run_id
         state = RunLedger(run_id, directory=self.backlog.directory).restore()
         if "merged" in state.checkpoints:
             return f"Spec run {run_id}: PR #{number} merged."
@@ -502,9 +506,33 @@ class Dashboard:
     def spec_job_state(self, run_id: str) -> str:
         with self.lock:
             job = self.jobs.get(SPEC_LANE)
-        if job is not None and job[0] == run_id and not job[1].done():
-            return "running" if job[1].running() else "scheduled"
+        if job is not None and not job[1].done():
+            active_id = job[0]
+            seen = set()
+            while active_id not in seen:
+                if active_id == run_id:
+                    return "running" if job[1].running() else "scheduled"
+                seen.add(active_id)
+                replacement = self.backlog.replacement(active_id)
+                if replacement is None:
+                    break
+                active_id = replacement.run_id
         return ""
+
+    def saved_spec_limits(self, run_id: str) -> dict[str, str]:
+        """Continue with the original recorded allowance, never a replenished child budget."""
+        item = self.backlog.get(run_id)
+        history = repair_history(self.backlog, item)
+        previous = self.backlog.dashboard_attempt(history.items[0].run_id)
+        if previous is None:
+            raise PilotError("Save this run's limits by starting it once before requesting continuation.")
+        latest = self.backlog.dashboard_attempt(run_id) or previous
+        return {
+            "quota": str(previous.quota),
+            "minutes": str(min(previous.minutes, int(history.runtime_limit // 60))),
+            "premium": str(int(min(previous.premium, history.premium_limit))),
+            "file_mib": str(latest.file_mib),
+        }
 
     def schedule(self, run_id: str, lane: str, fields: dict[str, str]) -> None:
         is_docs = lane == LANE
@@ -607,6 +635,7 @@ class Dashboard:
                 approve_spec=fields.get("approve_spec") == "1",
                 harness=fields.get("harness") or None,
                 max_repair_attempts=int(fields.get("max_repair_attempts", "3")),
+                auto_repair=fields.get("auto_repair") == "1",
             )
         if start:
             budget = {
@@ -623,6 +652,34 @@ class Dashboard:
         return item, f"Queued spec {item.path}: {item.run_id}"
 
     def perform_spec(self, action: str, fields: dict[str, str]) -> str | None:
+        if action in {"/spec/blocker", "/spec/resume-decision"}:
+            if self.busy():
+                raise PilotError("Wait for the active run to stop before making a decision.")
+            run_id = fields["run_id"]
+            choice = fields.get("choice", "")
+            limits = self.saved_spec_limits(run_id) if choice not in {"reject", "deny_merge"} else {}
+            with self.spec_runner(self.run_budget(limits) if limits else None) as runner:
+                if action == "/spec/resume-decision":
+                    target = runner.resume_decision(run_id, fields["identifier"])
+                else:
+                    reason = fields.get("reason", "").strip()
+                    if not reason or len(reason) > 1000:
+                        raise PilotError("Enter a decision reason of 1–1000 characters.")
+                    target = runner.decide_blocker(
+                        run_id, fields["blocker"], choice, reason=reason,
+                        spec=fields.get("spec", ""),
+                    )
+            if target is not None:
+                try:
+                    self.schedule(target, SPEC_LANE, limits)
+                except _ERRORS as error:
+                    with self.spec_runner() as runner:
+                        runner.record_failure(target, error)
+                    raise
+                return f"Decision recorded. Continuing {target} with the saved cumulative limits."
+            if choice == "deny_merge":
+                return "Merge denied. The published PR remains open."
+            return "Run rejected. Original specifications and decision evidence are retained."
         if action == "/spec/pause":
             with self.lock:
                 self.backlog.set_enabled(False, repo=self.spec_switch)
@@ -1690,11 +1747,20 @@ def create_server(dashboard: Dashboard, port: int) -> ThreadingHTTPServer:
                     premium=budget.max_premium_requests,
                     file_mib=budget.max_file_mib,
                 )
+                ledger = RunLedger(item.run_id, directory=dashboard.backlog.directory)
+                if "repair_policy" not in ledger.restore().checkpoints:
+                    ledger.record_checkpoint("repair_policy", json.dumps({
+                        "max_attempts": SpecRequest.load(item.text).max_repair_attempts,
+                        "premium": budget.max_premium_requests,
+                        "runtime": budget.max_runtime_minutes * 60,
+                    }, sort_keys=True))
                 self.send_json({"id": item.run_id, "notice": notice or "Run scheduled."})
             elif action in _MISSION_ACTIONS:
                 notice = dashboard.perform(action, fields)
                 run_id = fields.get("run_id")
-                if action in {"/spec/resubmit", "/spec/repair-review"} and run_id:
+                if action in {
+                    "/spec/resubmit", "/spec/repair-review", "/spec/blocker", "/spec/resume-decision"
+                } and run_id:
                     replacement = dashboard.backlog.replacement(run_id)
                     if replacement:
                         run_id = replacement.run_id

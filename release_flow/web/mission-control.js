@@ -37,7 +37,7 @@ function update(target, data, render) {
   const key = JSON.stringify(data);
   if (revisions.get(target) === key) return;
   const focus = target.contains(document.activeElement) ? document.activeElement.getAttribute("href") : null;
-  target.replaceChildren(...[render()].flat());
+  target.replaceChildren(...[render()].flat().filter((child) => child != null && child !== false));
   revisions.set(target, key);
   if (focus) [...target.querySelectorAll("a[href]")].find((link) => link.getAttribute("href") === focus)?.focus();
 }
@@ -145,10 +145,12 @@ async function refresh() {
   try {
     const data = await request("/overview");
     if (id !== refreshId) return;
-    overview = data;
+    overview = { ...data, runs: (data.logical_runs || data.runs).map((run) => ({
+      ...run, title: run.logical_title || run.title,
+    })) };
     $("repo").textContent = data.repo;
     $("base").textContent = data.base;
-    $("inbox-count").textContent = data.runs.filter((run) => run.attention).length;
+    $("inbox-count").textContent = overview.runs.filter((run) => run.attention).length;
     $("connection").textContent = "Live";
     $("connection").title = `Last synced ${new Date().toLocaleTimeString()}`;
     syncControls();
@@ -351,10 +353,95 @@ function blockerPanel(run) {
       budgetForm(run, run.raise_limit)) : node("span"));
 }
 
+function decisionCard(run) {
+  if (run.pending_decision) {
+    const saved = run.pending_decision;
+    const resume = button("Resume saved decision", () => action("/spec/resume-decision", {
+      run_id: saved.run_id, identifier: saved.identifier,
+    }, resume, true));
+    resume.disabled = active.has(run.status) || Boolean(overview?.busy);
+    return node("section", { class: "decision-card form-stack", "aria-label": "Saved specification decision" },
+      node("h3", {}, `${saved.identifier}: reconcile saved ${saved.action}`),
+      node("p", {}, saved.reason), resume);
+  }
+  const block = run.decision_card;
+  if (!block) return node("p", { class: "muted" }, "No open specification decision.");
+  const card = node("section", { class: "decision-card form-stack", "aria-label": "Specification decision" },
+    node("h3", {}, `${block.identifier} · ${block.stage}: decision required`),
+    node("p", { class: "decision-reason" }, block.reason),
+    block.requirements.length ? node("p", {}, "Affected requirements: ", block.requirements.join(", ")) : null,
+    node("p", { class: "muted" }, `Evidence: ${block.evidence.join(", ") || "Not recorded"}`));
+  if (!block.actionable) {
+    card.append(node("p", { class: "muted" }, "Decision controls are unavailable while running or for a historical attempt."));
+    return card;
+  }
+  if (block.pending.length) {
+    const saved = block.pending[0];
+    const control = button("Resume saved decision", () => action("/spec/resume-decision", {
+      run_id: run.id, identifier: saved.identifier,
+    }, control, true));
+    card.append(node("p", {}, `${saved.action}: ${saved.reason}`), control);
+    return card;
+  }
+  const titles = {
+    approve: "Approve and continue", repair: "Repair and continue",
+    revise: "Change specification", reject: "Reject run",
+    retry: "Retry saved work", reconcile: "Reconcile saved evidence",
+    apply_proposal: "Approve proposed specification",
+    deny_merge: "Reject merge",
+  };
+  const editor = node("textarea", { name: "spec", rows: "16", "aria-label": "Revised specification" });
+  const editSection = node("div", { class: "form-stack", hidden: true },
+    node("p", { class: "muted" }, "This creates a linked revision. Original inputs remain immutable; budgets and safety gates are retained."),
+    editor, node("div", {}, node("button", { name: "choice", value: "revise" }, "Save revision and continue")));
+  const choices = node("div", { class: "actions" });
+  for (const option of block.options) {
+    if (option === "revise") {
+      const change = button(titles[option], async () => {
+        editSection.hidden = false;
+        if (!editor.value) {
+          change.disabled = true;
+          try {
+            const key = run.artifacts.some((artifact) => artifact.id === "spec") ? "spec" : "input";
+            editor.value = block.proposal || (await request(`/runs/${encodeURIComponent(run.id)}/artifacts/${key}`)).text;
+            editor.focus();
+          } catch (error) {
+            notice(error.message, true);
+          } finally {
+            change.disabled = false;
+          }
+        } else editor.focus();
+      });
+      choices.append(change);
+    } else {
+      choices.append(node("button", {
+        name: "choice", value: option,
+        class: option === "reject" ? "danger" : option === block.recommended ? "primary" : "",
+      }, titles[option] || option));
+    }
+  }
+  const form = node("form", { class: "form-stack", onsubmit: (event) => {
+    event.preventDefault();
+    const choice = event.submitter.value;
+    if (choice === "reject" && !window.confirm("Reject this run? Saved specifications and audit evidence will be retained.")) return;
+    if (choice === "revise" && !editor.value.trim()) { editor.focus(); notice("Enter the revised specification.", true); return; }
+    action("/spec/blocker", {
+      run_id: run.id, blocker: block.identifier, choice, ...formValues(event.currentTarget),
+    }, event.submitter, true);
+  } },
+  node("label", {}, "Decision reason", node("input", {
+    name: "reason", required: true, maxlength: "1000", placeholder: "Why you are choosing this option",
+  })), choices, editSection);
+  if (block.proposal) card.append(node("details", {},
+    node("summary", {}, "Inspect the proposed specification"), output(block.proposal)));
+  card.append(form);
+  return card;
+}
+
 function runActions(run, inWorkspace) {
   const items = [];
   const fields = { run_id: run.id };
-  if (run.approval) {
+  if (run.approval && !run.decision_card) {
     const spec = run.approval.stage === "spec";
     const artifact = spec ? "spec" : "diff";
     if (!inWorkspace) {
@@ -373,7 +460,7 @@ function runActions(run, inWorkspace) {
   }
   if (run.pr_url) items.push(link("Open PR in GitHub", run.pr_url, { rel: "noreferrer" }));
   if (run.replacement) items.push(runLink({ id: run.replacement }, "Open replacement"));
-  if (run.repair_review) {
+  if (run.repair_review && !run.decision_card) {
     const control = button("Prepare repair run", () => {
       if (window.confirm("Prepare a linked repair using this candidate and its review findings? "
         + "You can set a smaller attempt budget, but repairs share the original chain allowance.")) {
@@ -496,7 +583,25 @@ async function loadArtifact(id, key, focus = false) {
           : line.startsWith("+") ? "addition" : line.startsWith("-") ? "deletion" : "" }, line)))
         : output(data.text);
     }
-    panel.replaceChildren(node("h3", {}, data.label), ...(toggle ? [toggle] : []),
+    const controls = key === "decisions" ? [button("Download specification and audit", () => {
+      const url = URL.createObjectURL(new Blob([data.text], { type: "text/markdown;charset=utf-8" }));
+      const download = link("Download", url, { download: `${id}-specification-audit.md` });
+      document.body.append(download);
+      download.click();
+      download.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    })] : [];
+    const specBlock = workspace?.id === id ? workspace.decision_card : null;
+    const highlight = ["spec", "input", "decisions"].includes(key) && specBlock
+      ? node("section", { class: "decision-card form-stack", "aria-label": "Specification blockage" },
+        node("p", { class: "decision-reason" }, specBlock.reason),
+        node("p", {}, `Options: ${specBlock.options.join(", ")}`),
+        button("Open decision controls", () => {
+          $("spec-decision-body").scrollIntoView({ block: "start" });
+          $("spec-decision-body").querySelector("input, button")?.focus();
+        })) : null;
+    panel.replaceChildren(node("h3", {}, data.label), ...(highlight ? [highlight] : []),
+      ...controls, ...(toggle ? [toggle] : []),
       ...[text].flat(),
       ...(data.truncated ? [node("p", { class: "muted" }, "Preview limited to 256 KiB. The full artifact is in the saved run directory.")] : []));
   } catch (error) {
@@ -510,6 +615,15 @@ function renderWorkspace(run) {
     link("Back to runs", "#runs"),
     heading("Run workspace", run.title, `${run.path} · ${run.flow}`),
     badge(run.status),
+  ]);
+  update($("spec-decision-body"), [run.decision_card, run.pending_decision, run.attempts, run.policy, run.artifacts], () => [
+    decisionCard(run),
+    button("View specification and decision audit", () => loadArtifact(run.id, "decisions", true)),
+    node("p", { class: "muted" }, run.policy.auto_repair
+      ? "Automatic repair is enabled. Every repair shares the root budget and requires fresh tests and independent review."
+      : "Repairs require an explicit decision. Continuation uses the saved limits."),
+    node("details", {}, node("summary", {}, `${run.attempts.length} linked attempt(s)`),
+      node("ul", {}, run.attempts.map((attempt) => node("li", {}, runLink(attempt, attempt.id))))),
   ]);
   const stopped = ["blocked", "failed", "interrupted", "reconcile"].includes(run.status);
   update($("stage-body"), [run.stages, run.stage_note, run.status, run.reason, run.next_action,
@@ -566,16 +680,22 @@ function renderWorkspace(run) {
       ["Agent calls", run.budget.calls], ["PRs / reservations", `${run.budget.prs}${run.budget.limit ? ` / ${run.budget.limit.quota}` : ""}`],
       ["Test command", run.command], ["Base commit", run.base_sha],
     ]),
-    ...(run.decisions.length ? [node("details", { class: "section" }, node("summary", {}, "Recorded decisions"),
-      node("ul", {}, run.decisions.map((decision) => node("li", {},
-        `${decision.action}: ${decision.approved ? "approved" : "denied"} (${decision.actor})`))))] : []),
+    ...(run.decisions.length ? [node("details", { class: "section" }, node("summary", {}, "Decision audit"),
+      node("ul", { class: "form-stack" }, run.decisions.map((decision) => node("li", {},
+        node("strong", {}, `${decision.identifier}: ${decision.action} — ${decision.outcome}`),
+        node("p", {}, decision.reason),
+        node("p", { class: "muted" }, `${decision.actor} · ${decision.policy} · ${decision.timestamp}`),
+        node("p", {}, `Alternatives: ${decision.alternatives.join(", ") || "Saved policy"}`),
+        node("p", {}, `Budget: ${decision.budget.premium_requests} premium requests; ${decision.budget.runtime_seconds.toFixed(1)} seconds`),
+        node("p", {}, decision.result || "Outcome pending.")))))] : []),
   ]);
   const picker = $("artifact-picker");
   update(picker, run.artifacts, () => run.artifacts.map(({ id, label }) =>
     button(label, () => loadArtifact(run.id, id), { "data-key": id, "aria-pressed": String(selectedArtifact === id) })));
   if (!selectedArtifact) {
     const deepLink = route().artifact;
-    const preferred = deepLink || (run.approval?.stage === "spec" ? "spec" : run.approval ? "diff" : "");
+    const preferred = deepLink || (run.decision_card ? "decisions"
+      : run.approval?.stage === "spec" ? "spec" : run.approval ? "diff" : "decisions");
     if (run.artifacts.some(({ id }) => id === preferred)) loadArtifact(run.id, preferred);
   }
   renderEvents(run);
@@ -590,6 +710,7 @@ function workspaceShell() {
     node("label", {}, "Phase", node("select", { id: "phase-filter", onchange: () => renderEvents(workspace) },
       node("option", { value: "*" }, "All phases"))));
   screen.append(node("header", { id: "run-header" }, heading("Run workspace", "Loading run", "Reading saved evidence.")),
+    panel("spec-decision-body", "Specification and decisions"),
     panel("stage-body", "Stage timeline"),
     node("div", { class: "workspace-grid" },
       node("div", {},
@@ -617,6 +738,8 @@ function policyText(form) {
     fields.approve_spec ? "Spec approval required." : "No spec approval gate.",
     fields.mode === "human" ? "Candidate publication requires your approval." : "The controller may publish a draft under repository policy.",
     fields.auto_merge ? "Merge requires a separate human decision, passing CI and GitHub rules." : "The controller does not merge this run.",
+    fields.auto_repair ? "Bounded repairs continue automatically within the saved cumulative budget."
+      : "Repairs wait for your decision.",
   ].join(" ");
 }
 
@@ -651,6 +774,7 @@ async function setupCreation(reuse) {
   input("template").addEventListener("change", template);
   input("preset").addEventListener("change", () => {
     input("approve_spec").checked = input("preset").value === "guided";
+    input("auto_repair").checked = input("preset").value === "autonomous";
     template();
   });
   input("auto_merge").addEventListener("change", () => {
@@ -739,6 +863,7 @@ async function setupCreation(reuse) {
       if (!form.isConnected) return;
       input("template").value = run.spec_agent ? "prompt" : "spec";
       input("preset").value = run.mode === "autonomous" ? "autonomous" : "supervised";
+      input("auto_repair").checked = run.policy.auto_repair;
       for (const session of run.sessions) {
         chooseModel(input(session.role === "implement" ? "model" : `${session.role}_model`), session.chosen);
       }

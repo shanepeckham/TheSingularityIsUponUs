@@ -1,6 +1,8 @@
 """Tests for the per-run JSON Lines ledger."""
 
 import json
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 
 import pytest
 
@@ -283,3 +285,301 @@ def test_onboarding_records_restore_and_reject_unknown_stages(tmp_path):
         ledger.record_onboarding({"stage": "ignore rules", "cycle": 0, "items": []})
     with pytest.raises(LedgerCorruptionError):
         ledger.record_onboarding({"stage": "backlog", "cycle": -1, "items": []})
+
+
+def test_blocker_decision_lifecycle_roundtrips_with_envelope_metadata(tmp_path):
+    ledger = RunLedger("decision-lifecycle", directory=tmp_path)
+    blocker = ledger.record_blocker(
+        identifier="blocker-1",
+        kind="missing-evidence",
+        stage="review",
+        reason="The acceptance evidence is incomplete.",
+        requirements=("REQ-1",),
+        evidence=("artifact-1",),
+        options=("repair", "reject"),
+        recommended="repair",
+        tree="a" * 40,
+    )
+    decision = ledger.record_decision(
+        identifier="decision-1",
+        blocker="blocker-1",
+        action="repair",
+        actor="reviewer",
+        reason="Add the missing artifact.",
+        policy="evidence-required",
+        tree="b" * 40,
+        evidence=("artifact-2",),
+        budget={"premium_requests": 1, "runtime_seconds": 30},
+    )
+
+    with pytest.raises(ValueError, match="pending decisions"):
+        ledger.resolve_blocker("blocker-1")
+
+    ledger.record_decision_outcome("decision-1", outcome="completed", result="artifact added")
+    ledger.resolve_blocker("blocker-1")
+    snapshot = RunLedger("decision-lifecycle", directory=tmp_path).restore()
+
+    assert blocker.sequence == 1
+    assert decision.sequence == 2
+    assert snapshot.blockers[0].status == "resolved"
+    assert snapshot.blockers[0].timestamp == blocker.timestamp
+    assert snapshot.decisions[0].outcome == "completed"
+    assert snapshot.decisions[0].result == "artifact added"
+    assert snapshot.decisions[0].timestamp == decision.timestamp
+    assert snapshot.decisions[0].completed_at
+    assert snapshot.decisions[0].sequence == decision.sequence
+
+
+def test_blocker_and_decision_retries_are_idempotent_but_conflicts_reject(tmp_path):
+    ledger = RunLedger("decision-idempotency", directory=tmp_path)
+    blocker_args = {
+        "identifier": "blocker",
+        "kind": "policy",
+        "stage": "approval",
+        "reason": "Approval is required.",
+        "options": ("approve", "deny"),
+    }
+    recorded_blocker = ledger.record_blocker(**blocker_args)
+    assert ledger.record_blocker(**blocker_args) == recorded_blocker
+    with pytest.raises(ValueError, match="different data"):
+        ledger.record_blocker(**{**blocker_args, "reason": "Changed."})
+
+    decision_args = {
+        "identifier": "decision",
+        "blocker": "blocker",
+        "action": "approve",
+        "actor": "owner",
+        "reason": "Policy permits it.",
+        "policy": "release-approval",
+        "budget": {"premium_requests": 0.0, "runtime_seconds": 0.0},
+    }
+    recorded_decision = ledger.record_decision(**decision_args)
+    assert ledger.record_decision(**decision_args) == recorded_decision
+    with pytest.raises(ValueError, match="different data"):
+        ledger.record_decision(**{**decision_args, "reason": "Changed."})
+
+    ledger.record_decision_outcome("decision", outcome="failed", result="denied")
+    ledger.record_decision_outcome("decision", outcome="failed", result="denied")
+    with pytest.raises(ValueError, match="conflicting terminal"):
+        ledger.record_decision_outcome("decision", outcome="completed", result="done")
+    ledger.resolve_blocker("blocker", status="rejected")
+    ledger.resolve_blocker("blocker", status="rejected")
+    with pytest.raises(ValueError, match="conflicting terminal"):
+        ledger.resolve_blocker("blocker", status="resolved")
+
+
+def test_decision_validation_rejects_bad_references_outcomes_and_budget(tmp_path):
+    ledger = RunLedger("decision-validation", directory=tmp_path)
+    with pytest.raises(ValueError, match="unknown blocker"):
+        ledger.record_decision(
+            identifier="orphan",
+            blocker="missing",
+            action="approve",
+            actor="owner",
+            reason="Because.",
+            policy="approval",
+            budget={"premium_requests": 0, "runtime_seconds": 0},
+        )
+    ledger.record_blocker(
+        identifier="blocker",
+        kind="policy",
+        stage="approval",
+        reason="Approval required.",
+        options=("approve",),
+    )
+    decision = {
+        "identifier": "decision",
+        "blocker": "blocker",
+        "action": "deny",
+        "actor": "owner",
+        "reason": "Because.",
+        "policy": "approval",
+        "budget": {"premium_requests": 0, "runtime_seconds": 0},
+    }
+    with pytest.raises(ValueError, match="not an option"):
+        ledger.record_decision(**decision)
+    with pytest.raises(ValueError, match="exactly"):
+        ledger.record_decision(
+            **{**decision, "action": "approve", "budget": {"premium_requests": 0}}
+        )
+    with pytest.raises(ValueError, match="outcome"):
+        ledger.record_decision_outcome("missing", outcome="pending", result="")
+    assert len(ledger.path.read_text(encoding="utf-8").splitlines()) == 1
+
+
+def test_pending_decision_survives_restart_until_outcome_is_recorded(tmp_path):
+    ledger = RunLedger("pending-decision", directory=tmp_path)
+    ledger.record_blocker(
+        identifier="blocker",
+        kind="repair",
+        stage="implementation",
+        reason="Repair is needed.",
+        options=("repair",),
+    )
+    ledger.record_decision(
+        identifier="decision",
+        blocker="blocker",
+        action="repair",
+        actor="controller",
+        reason="Proceed with bounded repair.",
+        policy="auto-repair",
+        budget={"premium_requests": 1, "runtime_seconds": 10},
+    )
+
+    snapshot = RunLedger("pending-decision", directory=tmp_path).restore()
+
+    assert snapshot.decisions[0].outcome == "pending"
+    assert snapshot.decisions[0].completed_at == ""
+    with pytest.raises(ValueError, match="pending decisions"):
+        RunLedger("pending-decision", directory=tmp_path).resolve_blocker("blocker")
+
+
+def test_restore_rejects_malformed_lifecycle_events(tmp_path):
+    event = {
+        "schema_version": 1,
+        "run_id": "malformed-decision",
+        "sequence": 1,
+        "timestamp": "2026-01-01T00:00:00+00:00",
+        "event_type": "decision",
+        "payload": {
+            "identifier": "decision",
+            "blocker": "unknown",
+            "action": "approve",
+            "actor": "owner",
+            "reason": "Because.",
+            "policy": "approval",
+            "tree": "",
+            "evidence": [],
+            "budget": {"premium_requests": 0},
+        },
+    }
+    (tmp_path / "malformed-decision.jsonl").write_text(
+        json.dumps(event) + "\n", encoding="utf-8"
+    )
+    with pytest.raises(LedgerCorruptionError, match="invalid decision"):
+        RunLedger("malformed-decision", directory=tmp_path)
+
+    event["event_type"] = "decision_outcome"
+    event["payload"] = {"identifier": "missing", "outcome": "completed", "result": "done"}
+    (tmp_path / "malformed-decision.jsonl").write_text(
+        json.dumps(event) + "\n", encoding="utf-8"
+    )
+    ledger = RunLedger("malformed-decision", directory=tmp_path)
+    with pytest.raises(LedgerCorruptionError, match="unknown decision"):
+        ledger.restore()
+
+
+def test_only_one_pending_decision_per_blocker_across_writers_and_restart(tmp_path):
+    ledger = RunLedger("one-pending", directory=tmp_path)
+    ledger.record_blocker(
+        identifier="blocker",
+        kind="repair",
+        stage="review",
+        reason="A decision is required.",
+        options=("repair", "reject"),
+    )
+    writers = [RunLedger("one-pending", directory=tmp_path) for _ in range(2)]
+    barrier = Barrier(2)
+
+    def attempt(writer, identifier, action):
+        barrier.wait()
+        try:
+            return writer.record_decision(
+                identifier=identifier,
+                blocker="blocker",
+                action=action,
+                actor="reviewer",
+                reason="Address the blocker.",
+                policy="review",
+                budget={"premium_requests": 0, "runtime_seconds": 0},
+            )
+        except ValueError:
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [
+            pool.submit(attempt, writers[0], "decision-1", "repair"),
+            pool.submit(attempt, writers[1], "decision-2", "reject"),
+        ]
+        results = [future.result() for future in futures]
+
+    assert sum(result is not None for result in results) == 1
+    winner = next(result for result in results if result is not None)
+    resumed = RunLedger("one-pending", directory=tmp_path)
+    assert resumed.record_decision(
+        identifier=winner.identifier,
+        blocker="blocker",
+        action=winner.action,
+        actor="reviewer",
+        reason="Address the blocker.",
+        policy="review",
+        budget={"premium_requests": 0, "runtime_seconds": 0},
+    ) == winner
+
+    lines = resumed.path.read_text(encoding="utf-8").splitlines()
+    overlapping = json.loads(lines[-1])
+    overlapping["sequence"] += 1
+    overlapping["payload"]["identifier"] = "overlapping"
+    resumed.path.write_text(
+        "\n".join([*lines, json.dumps(overlapping)]) + "\n", encoding="utf-8"
+    )
+    with pytest.raises(LedgerCorruptionError, match="overlapping pending decisions"):
+        RunLedger("one-pending", directory=tmp_path).restore()
+
+    resumed.path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    resumed.record_decision_outcome(winner.identifier, outcome="failed", result="try again")
+    resumed.record_decision(
+        identifier="retry",
+        blocker="blocker",
+        action="repair",
+        actor="reviewer",
+        reason="Retry after failure.",
+        policy="review",
+        budget={"premium_requests": 0, "runtime_seconds": 0},
+    )
+    snapshot = RunLedger("one-pending", directory=tmp_path).restore()
+    assert [decision.outcome for decision in snapshot.decisions] == ["failed", "pending"]
+
+
+def test_existing_writer_refreshes_sequences_and_state_after_lifecycle_append(tmp_path):
+    old = RunLedger("shared-append", directory=tmp_path)
+    old.record_checkpoint("initial", "original")
+    fresh = RunLedger("shared-append", directory=tmp_path)
+    fresh.record_blocker(
+        identifier="blocker",
+        kind="review",
+        stage="review",
+        reason="Review needs repair.",
+        options=("repair",),
+    )
+    old.record_checkpoint("next", "resumed")
+    fresh.record_decision(
+        identifier="decision",
+        blocker="blocker",
+        action="repair",
+        actor="controller",
+        reason="Apply repair.",
+        policy="bounded-repair",
+        budget={"premium_requests": 0, "runtime_seconds": 0},
+    )
+    old.record_spec_activity("step", "repair")
+    old.record_reservation(
+        reservation_id="call", premium_requests=1, agent_calls=1, runtime_seconds=10
+    )
+    fresh.record_call_usage(
+        reservation_id="call", premium_requests=0.5, agent_calls=1, runtime_seconds=2
+    )
+    fresh.record_checkpoint("fresh", "visible")
+    old.record_checkpoint("fresh", "visible")
+
+    snapshot = old.restore()
+    assert snapshot.checkpoints == {
+        "initial": "original", "next": "resumed", "fresh": "visible"
+    }
+    assert snapshot.spec_activity["step"] == "repair"
+    assert snapshot.decisions[0].outcome == "pending"
+    assert snapshot.premium_requests == 0.5
+    assert snapshot.pending_reservations == ()
+    records = [json.loads(line) for line in old.path.read_text(encoding="utf-8").splitlines()]
+    assert [record["sequence"] for record in records] == list(range(1, len(records) + 1))
+    assert RunLedger("shared-append", directory=tmp_path).restore() == snapshot

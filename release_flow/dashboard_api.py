@@ -13,6 +13,7 @@ import stat
 import subprocess
 from collections import Counter
 from collections.abc import Iterable
+from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -90,7 +91,7 @@ _ARTIFACT_STAGES = {
 _WORKSPACE_ARTIFACTS = frozenset({"research", "plan", "implementation", "agent-review"})
 _MARKDOWN_ARTIFACTS = frozenset({
     "spec", "input", "prompt", "research", "plan", "implementation", "agent-review",
-    "spec_summary", "agent_summary",
+    "spec_summary", "agent_summary", "decisions",
 })
 _MARKDOWN = MarkdownIt("commonmark", {"html": False}).enable(
     ["table", "strikethrough"]
@@ -263,7 +264,88 @@ class MissionControl:
             "enabled": enabled,
             "busy": board.busy(),
             "runs": runs,
+            "logical_runs": [run for run in runs if not run.get("replacement")],
         }
+
+    def attempts(self, item: WorkItem) -> list[WorkItem]:
+        seen = {item.run_id}
+        while item.retry_of:
+            parent = self.item(item.retry_of)
+            if parent.run_id in seen:
+                raise PilotError("The linked run history contains a cycle.")
+            seen.add(parent.run_id)
+            item = parent
+        result = [item]
+        seen = {item.run_id}
+        while child := self.dashboard.backlog.replacement(item.run_id):
+            child = self.item(child.run_id)
+            if child.run_id in seen:
+                raise PilotError("The linked run history contains a cycle.")
+            result.append(child)
+            seen.add(child.run_id)
+            item = child
+        return result
+
+    def decision_audit(self, item: WorkItem) -> list[dict[str, object]]:
+        records: list[dict[str, object]] = []
+        for attempt in self.attempts(item):
+            state = RunLedger(
+                attempt.run_id, directory=self.dashboard.backlog.directory
+            ).restore()
+            blocks = {block.identifier: block for block in state.blockers}
+            for decision in state.decisions:
+                associated = blocks.get(decision.blocker)
+                records.append({
+                    **asdict(decision), "run_id": attempt.run_id,
+                    "alternatives": list(associated.options) if associated else [],
+                    "requirements": list(associated.requirements) if associated else [],
+                })
+        return records
+
+    def specification(self, item: WorkItem) -> str:
+        chain = self.attempts(item)
+        position = next(i for i, attempt in enumerate(chain) if attempt.run_id == item.run_id)
+        for attempt in reversed(chain[:position + 1]):
+            request = SpecRequest.load(attempt.text)
+            if saved := self.artifact_file(attempt, "spec"):
+                return self.read_artifact_file(saved[0])[:_LIMIT].decode("utf-8", errors="replace")
+            if request.spec:
+                return request.spec
+        raise UnknownRun("No frozen specification has been recorded yet.")
+
+    def spec_overlay(self, item: WorkItem) -> str:
+        lines = ["\n\n## Controller decision audit", ""]
+        for attempt in self.attempts(item):
+            state = RunLedger(
+                attempt.run_id, directory=self.dashboard.backlog.directory
+            ).restore()
+            for block in state.blockers:
+                lines.extend([
+                    f"### {block.identifier}: {block.stage} ({block.status})",
+                    "", block.reason, "",
+                    f"- Attempt: `{attempt.run_id}`",
+                    f"- Requirements: {', '.join(block.requirements) or 'Not recorded'}",
+                    f"- Options: {', '.join(block.options)}",
+                    f"- Recommended: {block.recommended or 'Human decision required'}",
+                    f"- Evidence: {', '.join(block.evidence) or 'Not recorded'}",
+                    "",
+                ])
+            blocks = {block.identifier: block for block in state.blockers}
+            for decision in state.decisions:
+                associated = blocks.get(decision.blocker)
+                lines.extend([
+                    f"### {decision.identifier}: {decision.action} ({decision.outcome})",
+                    "",
+                    f"- Attempt: `{attempt.run_id}`",
+                    f"- Actor: {decision.actor}; policy: {decision.policy}",
+                    f"- Recorded: {decision.timestamp}; completed: {decision.completed_at or 'Pending'}",
+                    f"- Candidate: `{decision.tree}`",
+                    f"- Alternatives: {', '.join(associated.options) if associated else 'Saved policy'}",
+                    f"- Budget snapshot: `{json.dumps(decision.budget, sort_keys=True)}`",
+                    f"- Evidence: {', '.join(decision.evidence)}",
+                    "", decision.reason, "", decision.result, "",
+                ])
+        return "\n".join(lines)
 
     @staticmethod
     def title(item: WorkItem) -> str:
@@ -406,7 +488,7 @@ class MissionControl:
         terminal = status in {"cancelled", "merged", "rejected", "superseded"}
         repair = None
         escalation = ""
-        if request.repair_of or code == "review_failed":
+        if request.repair_of or request.revision_of or code == "review_failed":
             try:
                 history = repair_history(board.backlog, item)
                 escalation = history.blocker(
@@ -435,9 +517,67 @@ class MissionControl:
         scoped = any(":" in kind for kind in state.spec_activity)
         # Runs recorded before per-session models kept only the latest session's model.
         legacy_model = None if scoped else state.spec_activity.get("model")
+        blocks = [asdict(block) for block in state.blockers]
+        current_block = next(
+            (block for block in reversed(state.blockers) if block.status == "open"), None
+        )
+        if not any(stage["name"] == "Spec" for stage in stages):
+            stages.insert(0, {"name": "Spec", "state": "done", "label": "Frozen input"})
+        if current_block and not running and not terminal:
+            reason = current_block.reason
+            if current_block.kind != "approval_required":
+                status = "blocked"
+            next_action = (
+                "Choose a recorded option in the specification decision card."
+                if current_block.options else "Inspect the recorded evidence."
+            )
+            for stage in stages:
+                if stage["name"] == current_block.stage:
+                    stage.update(state="blocked", label="Decision required")
+                elif stage["state"] == "blocked":
+                    stage.update(state="pending", label="Waiting for decision")
+        attempts = self.attempts(item)
+        pending_ancestor = None
+        for ancestor in attempts:
+            ancestor_state = RunLedger(
+                ancestor.run_id, directory=board.backlog.directory
+            ).restore()
+            open_blocks = {b.identifier for b in ancestor_state.blockers if b.status == "open"}
+            for decision in ancestor_state.decisions:
+                if decision.blocker in open_blocks and decision.outcome != "failed":
+                    pending_ancestor = {"run_id": ancestor.run_id, **asdict(decision)}
+                    break
+            if pending_ancestor:
+                break
+        if pending_ancestor and not running and not terminal:
+            status, reason = "blocked", "A saved decision needs reconciliation before engineering continues."
+            next_action = "Resume the saved decision in the specification panel."
         return {
             "id": run_id,
             "title": self.title(item),
+            "logical_title": self.title(attempts[0]),
+            "logical_id": attempts[0].run_id,
+            "active_attempt": attempts[-1].run_id,
+            "attempts": [{"id": attempt.run_id, "path": attempt.path} for attempt in attempts],
+            "policy": {"auto_repair": request.auto_repair, "max_attempts": request.max_repair_attempts},
+            "pending_decision": pending_ancestor,
+            "blockers": blocks,
+            "decision_card": (
+                {
+                    **asdict(current_block),
+                    "actionable": not running and not busy and (
+                        not terminal or bool(pending_ancestor)
+                    ),
+                    "proposal": checkpoints.get(
+                        f"blocker_proposal:{current_block.identifier}", ""
+                    ),
+                    "pending": [
+                        asdict(decision) for decision in state.decisions
+                        if decision.blocker == current_block.identifier
+                        and decision.outcome != "failed"
+                    ],
+                } if current_block else None
+            ),
             "path": item.path,
             "status": status,
             "reason": reason,
@@ -489,6 +629,8 @@ class MissionControl:
             "repair": repair,
             "approval": approval,
             "resume": not busy
+            and not pending_ancestor
+            and not current_block
             and not escalation
             and not terminal
             and not approval
@@ -582,6 +724,7 @@ class MissionControl:
             artifacts.insert(0, {"id": "prompt", "label": "Operator prompt"})
         else:
             artifacts.insert(0, {"id": "input", "label": "Queued specification"})
+        artifacts.append({"id": "decisions", "label": "Specification and decision audit", "stage": "Spec"})
         for key, label in (
             ("spec_summary", "Spec agent summary"),
             ("agent_summary", "Implementation summary"),
@@ -609,7 +752,8 @@ class MissionControl:
             "events_truncated": len(events) > 300,
             "activity": state.recent_spec_activity,
             "artifacts": artifacts,
-            "decisions": [
+            "decisions": self.decision_audit(item),
+            "legacy_approvals": [
                 {"action": a.action, "approved": a.approved, "actor": a.actor}
                 for a in state.approvals
             ],
@@ -657,6 +801,14 @@ class MissionControl:
 
     def artifact(self, run_id: str, key: str) -> dict[str, object]:
         item = self.item(run_id)
+        if key == "decisions":
+            return {
+                **artifact_content(
+                    key, "Specification with controller decision audit",
+                    self.specification(item) + self.spec_overlay(item),
+                ),
+                "immutable_source": True,
+            }
         if key in _RUN_FILES:
             if saved := self.artifact_file(item, key):
                 path, label = saved
@@ -667,7 +819,7 @@ class MissionControl:
                 )
         elif key in {"prompt", "input"}:
             request = SpecRequest.load(item.text)
-            if text := (request.prompt if key == "prompt" else request.spec):
+            if text := (request.prompt if key == "prompt" else self.specification(item)):
                 return artifact_content(
                     key, "Operator prompt" if key == "prompt" else "Queued spec", text
                 )

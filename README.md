@@ -421,8 +421,9 @@ the full run ID so repeated runs of the same spec remain distinct.
    model. Each session starts on Copilot Fusion (high).
    The **Guided** preset requires generated-spec and candidate approvals.
    **Supervised** requires candidate approval only, and **Autonomous** can
-   publish a draft under repository policy. Auto-review and auto-merge are
-   separate controls; auto-merge still requires successful review and GitHub checks.
+   publish a draft under repository policy and enables bounded automatic repair.
+   Independent review remains required; merge still requires a separate human
+   decision, successful review and GitHub checks.
 2. Expand **Budget, tests and review policy** to confirm detected test commands
    and allowed paths, choose the spec-writing and review agents, or adjust
    premium requests, runtime, the draft quota, and the maximum file size
@@ -430,32 +431,48 @@ the full run ID so repeated runs of the same spec remain distinct.
    local setup and reads branch policy. It does not execute tests, start an
    agent or prove write access. Select **Queue run**, or allow spec runs and
    select **Start run** when the worker is free.
-3. Use **Inbox** to review generated specs and candidates, reconcile verified
-   usage or uncertain PR publication, or open a replacement where available.
-   An approval records the exact saved tree; resume the run to continue.
-   Failure reasons and the last configured limits stay with the run after a restart.
+3. Open **Specification and decisions** in a run workspace. A highlighted card
+   records the actual blockage, affected requirement IDs, evidence and valid
+   options. Enter a decision reason, then approve, repair, change the specification,
+   or reject as permitted by the card. Approval and repair continue asynchronously
+   with the saved limits; there is no second start or budget prompt.
+   **Change specification** creates an immutable linked revision with fresh tests,
+   review and approvals. Original inputs and candidate evidence remain unchanged.
+   Agent-proposed requirement changes always need an explicit human decision.
+   **Resume saved decision** reconciles an interrupted choice without creating
+   another replacement or draft PR. Failure reasons and limits survive restarts.
    To retry a cancelled run, open it in **Runs** and select **Requeue saved
    request**. This queues a linked replacement with the saved inputs and current
    base. Enter a new premium-request budget before starting it.
-   When a candidate review requests changes, the blocker displays its findings.
-   Select **Prepare repair run** to queue a linked run using the reviewed tree
-   and findings, then choose an attempt budget and start it. Repairs share the
+   **Automatically repair fixable failures** continues from a failed independent
+   review or a failed read-only test command. It never approves failing work.
+   The saved policy is opt-in; older runs retain manual repair behavior.
+   Legacy runs can still use **Prepare repair run** and their existing start controls.
+   Repairs and specification revisions share the
    original premium-request and active-runtime ceilings: a new attempt or dashboard
    restart cannot replenish the chain. **Maximum linked repairs** defaults to three
    (zero disables repairs; the maximum is twenty). Two consecutive repairs without
    product-code or test progress stop earlier. Unknown ancestor usage must be reconciled.
-   Mission Control shows the root run, attempts and cumulative consumption; exhausted
-   chains show an escalation reason instead of another repair button.
+   Mission Control groups linked attempts into one logical run, with links to
+   historical evidence. Exhausted chains show an escalation reason instead of
+   another repair button.
    The original evidence is
    retained, and the repair must pass validation and independent review before
-   publication. This is not a human approval request: approve and deny controls
-   appear only after the candidate passes review. You can instead reject and
+   publication. Approve controls appear only for a generated-spec decision or
+   a candidate that passes review, never to override failed tests or review.
+   Unknown spend, protected paths and merge decisions remain human gates.
+   You can instead reject and
    cancel the failed run. The base must still match the original run.
    Code review checks current defects, regressions and prior findings, not unrelated
    historical trace gaps or a future publication commit. The controller independently
    verifies the proposed commit trailers before publication; **Verified publication
    message** appears under the Approval stage. One follow-up backlog item is retained
    per failed-review chain, rather than one new item for every repair.
+   **View specification and decision audit** displays the frozen input with a
+   controller-owned appendix; **Download specification and audit** exports it.
+   Every choice records its actor, reason, alternatives, policy, evidence,
+   exact candidate, cumulative budget snapshot and outcome before continuation.
+   The appendix does not rewrite the approved PRD.
 4. Open a run to see its stage timeline, each session's chosen model and the
    model that answered, budget,
    filtered conversation, and saved evidence. The artifact viewer displays
